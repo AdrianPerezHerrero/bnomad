@@ -49,6 +49,7 @@ issues = "https://github.com/AdrianPerezHerrero/bnomad/issues"
 
 [project.optional-dependencies]
 images = ["Pillow>=10,<13"]
+video = ["Pillow>=10,<13", "av>=14,<19", "ijson>=3.3,<4"]
 datasets = ["wfdb>=4.1.2,<4.2", "soundfile>=0.12.1,<0.14"]
 examples = ["jupyterlab>=4,<5", "PyYAML>=6,<7"]
 tutorials = ["nbformat>=5.10,<6", "nbclient>=0.10,<1", "ipykernel>=6.29,<7"]

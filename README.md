@@ -208,8 +208,8 @@ result shapes, streaming behavior, and supported combinations.
 ## Run a dataset experiment
 
 The repository includes runners for UCR time series, MIT-BIH ECG, Daphnet
-sensor windows, CAS-Colon frames, zebrafish/Xenopus expression snapshots, and synthetic
-image sequences. Dataset files
+sensor windows, CAS-Colon frames, CalMS21 behavior videos, zebrafish/Xenopus
+expression snapshots, and synthetic image sequences. Dataset files
 are obtained separately; inspect each runner's `--help` and data-layout guide.
 
 ```sh
@@ -238,6 +238,7 @@ Shared MFA currently requires CPU and offline batch updates.
 | Common script arguments and saved results | [Experiment workflows](docs/experiment_workflows.md) |
 | Complete sensor/ECG records | [Record workflow](docs/record_workflow.md) |
 | CAS-Colon observations and learned MFA | [Image workflow](docs/cas_colon_pca.md), [MFA](docs/mfa_emission.md) |
+| Discover recurring regimes in CalMS21 videos | [CalMS21 workflow](docs/calms21.md) |
 | All-gene zebrafish expression states, independent versus evolving factors | [Zebrafish workflow](docs/zebrafish_workflow.md) |
 | Denser Xenopus expression trajectories and independent clutches | [Xenopus workflow](docs/xenopus_workflow.md) |
 | Fixed PCA or autoencoder observations for either expression dataset | [Expression representations](docs/expression_representations.md) |

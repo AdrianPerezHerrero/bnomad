@@ -7,6 +7,7 @@ __all__ = ('MITBIHRecord', 'align_legacy_annotations',
            'window_daphnet_record', 'PreparedDataset', 'archive_datasets',
            'prepare_dataset', 'download_archive', 'CASColonFrames',
            'cas_colon_annotations', 'load_cas_colon_frames', 'CAS_COLON_REGIONS',
+           'CalMS21Frames', 'calms21_annotations', 'calms21_videos', 'load_calms21_frames',
            'SwitchingLDSImages', 'generate_switching_lds_images', 'load_switching_lds_images',
            'ZebrafishExpression', 'load_zebrafish_expression', 'download_zebrafish', 'ZEBRAFISH_STAGES',
            'load_xenopus_expression', 'download_xenopus', 'FlutterRecord', 'FlutterWindows',
@@ -36,6 +37,9 @@ def __getattr__(name):
     if name in ('CASColonFrames', 'cas_colon_annotations', 'load_cas_colon_frames', 'CAS_COLON_REGIONS'):
         from . import cas_colon
         return getattr(cas_colon, name)
+    if name in ('CalMS21Frames', 'calms21_annotations', 'calms21_videos', 'load_calms21_frames'):
+        from . import calms21
+        return getattr(calms21, name)
     if name in ('PreparedDataset', 'archive_datasets', 'prepare_dataset', 'download_archive'):
         from . import ucr
         return getattr(ucr, name)

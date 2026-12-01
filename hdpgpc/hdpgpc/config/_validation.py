@@ -276,8 +276,12 @@ def validate(c, *, for_build=False):
     if d.lds_update not in ('conjugate_sequential', 'conjugate_batch',
                             'natural_gradient', 'legacy'):
         raise ValueError('lds_update must be conjugate_sequential, conjugate_batch, natural_gradient, or legacy')
-    if d.clock not in ('cluster-clock', 'physical-clock'):
-        raise ValueError('dynamics.clock must be cluster-clock or physical-clock')
+    if d.clock not in ('cluster-clock', 'cluster-clock-jump', 'physical-clock'):
+        raise ValueError('dynamics.clock must be cluster-clock, cluster-clock-jump or physical-clock')
+    if d.clock == 'cluster-clock-jump' and (i.schedule != 'offline'
+            or i.offline_strategy != 'split_merge' or d.lds_update != 'conjugate_batch'
+            or d.lds_scoring != 'final' or i.warp or a.policy != 'none' or not d.bayesian_params):
+        raise ValueError('cluster-clock-jump requires offline split_merge, conjugate_batch, final scoring and no warping')
     boolean(d.constant_input, 'dynamics.constant_input')
     if (isinstance(d.constant_input_strength, bool)
             or not isinstance(d.constant_input_strength, Real)
@@ -363,6 +367,8 @@ def validate(c, *, for_build=False):
             if not np.all(np.isfinite(grid)):
                 raise ValueError(name + ' must contain finite coordinates')
     if for_build:
+        if d.clock == 'cluster-clock-jump' and (not pca_observation or policies['A'].mode != 'cluster'):
+            raise ValueError('cluster-clock-jump requires affine observations and a learned per-cluster A')
         if n.cuda:
             import torch
             if not torch.cuda.is_available():

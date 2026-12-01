@@ -10,7 +10,7 @@ from tqdm import trange
 import math
 from bisect import bisect_right
 from ..dynamics._models import _LINEAR, _STATIC
-from ..dynamics import _trajectory, _clock
+from ..dynamics import _bouts, _clock, _trajectory
 from ..dynamics._distributions import matrix_normal_inv_wishart, inv_wishart
 dtype = torch.float64
 torch.set_default_dtype(dtype)
@@ -425,8 +425,8 @@ class GaussianProcessEmission:
 
         mean_cur = self.f_star_sm[i + 1].reshape(-1, 1)
         cov_cur = self.cov_f_sm[i + 1]
-        if i == 0:
-            # The filtering code starts at the GP prior, without an A/Gamma step.
+        if i == 0 or (_bouts.enabled(self) and _bouts.starts_bout(self.indexes, i)):
+            # Initial states use the cluster's start prior without an A/Gamma step.
             prior_mean = self.f_star_sm[0].reshape(-1, 1)
             prior_cov = self.cov_f_sm[0] * h_ini
             residual = mean_cur - prior_mean
@@ -488,15 +488,21 @@ class GaussianProcessEmission:
         """ Method to include sample in the model, compute the posterior and add the data.
         """
         if posterior:
+            reset = _bouts.enabled(self) and (not self.indexes or index != self.indexes[-1] + 1)
             self.N = self.N + 1
             self.indexes.append(index)
             self.x_train.append(x_train)
             self.y_train.append(self.cond_to_torch(y))
-            f_star_, cov_f_ = self.gp.posterior(self.f_star_sm[-1], self.cov_f_sm[-1], self.y_train[-1], self.A[-1],
-                                                self.Gamma[-1], self.C[-1], self.Sigma[-1], x_train=x_train,
+            prior = 0 if reset else -1
+            A, Gamma = self.A[-1], self.Gamma[-1]
+            if reset:
+                A = self._eye_cached(len(A), A.device, A.dtype)
+                Gamma = torch.zeros_like(Gamma)
+            f_star_, cov_f_ = self.gp.posterior(self.f_star_sm[prior], self.cov_f_sm[prior], self.y_train[-1], A,
+                                                Gamma, self.C[-1], self.Sigma[-1], x_train=x_train,
                                                 x_warped=x_warped, embedding=embedding,
                                                 h=1. if self._independent_factors() else h,
-                                                **({'b': self.b[-1]} if self.constant_input and self.N > 1 else {}))
+                                                **({'b': self.b[-1]} if self.constant_input and self.N > 1 and not reset else {}))
             self.f_star.append(f_star_)
             self.f_star_sm.append(f_star_)
             self.cov_f.append(cov_f_)
@@ -856,6 +862,11 @@ class GaussianProcessEmission:
             closest_pos0 + 1,
         )
         first_mask = exact_mask & (i_vals == 1) & (not no_first)
+        if _bouts.enabled(self):
+            previous = idx_t[closest_pos0.clamp_min(0)]
+            i_vals = torch.where(exact_mask | (previous == sample_ids - 1), i_vals, 0)
+            starts = torch.cat((idx_t.new_ones(1, dtype=torch.bool), torch.diff(idx_t) != 1))
+            first_mask = exact_mask & starts[pos_of_sample.clamp_min(0)] & (not no_first)
 
         # Fast path only if all samples share the same x-grid
         shared_grid = torch.equal(x_trains, x_trains[0:1].expand_as(x_trains))

@@ -12,7 +12,7 @@ def add_common_arguments(parser, *, defaults=None, ordered=False):
     parser.add_argument('--offline-strategy', choices=('legacy', 'split_merge'), default='legacy',
                         help='Offline optimizer: sequential birth/deletion or transactional group split/merge.')
     from ..inference._proposal_quotas import canonical_name
-    parser.add_argument('--offline-candidate-search', type=canonical_name,
+    parser.add_argument('--offline-candidate-search', '--candidate-search', type=canonical_name,
                         choices=('score_guided', 'noise_aware', 'dynamics', 'combined'), default='combined',
                         help='Candidate screening family; combined shares quotas (default). legacy aliases score_guided.')
     parser.add_argument('--proposal-family-weights', type=float, nargs=3, default=(1.,1.,1.),
@@ -31,17 +31,19 @@ def add_common_arguments(parser, *, defaults=None, ordered=False):
     parser.add_argument('--hdp-preset', choices=(
         'less', 'less_extra_sticky', 'balanced', 'balanced_sticky', 'more', 'more_sticky',
         'more_extra_sticky', 'max'), default='max')
-    parser.add_argument('--transition-topology', choices=('ergodic', 'left_to_right'), default='ergodic',
+    parser.add_argument('--transition-topology', '--topology', choices=('ergodic', 'left_to_right'), default='ergodic',
                         help='Left-to-right requires HMM assignments and offline split_merge; regimes cannot recur.')
-    parser.add_argument('--ordered-hdp-solver', choices=('quadrature', 'row_ratio'), default='quadrature',
+    parser.add_argument('--ordered-hdp-solver', '--ordered-hpd-solver',
+                        choices=('quadrature', 'row_ratio'), default='quadrature',
                         help='Global stick update for left_to_right: finite differences or a direct row-ratio gradient.')
     parser.add_argument('--lds-degrees', '--lds-degrees-of-freedom', type=int, default=10)
     parser.add_argument('--lds-update', choices=('conjugate_batch', 'conjugate_sequential',
                                                'natural_gradient', 'legacy'), default=None)
     parser.add_argument('--lds-scoring', choices=('final', 'historical'), default='final')
     parser.add_argument('--lds-step-size', type=float, default=.2)
-    parser.add_argument('--dynamics-clock', choices=('cluster-clock','physical-clock'),
-                        default='cluster-clock', help='Retained observations or a shared regular sampling clock.')
+    parser.add_argument('--dynamics-clock', choices=('cluster-clock', 'cluster-clock-jump', 'physical-clock'),
+                        default='cluster-clock', help='Retained observations, contiguous bouts with independent starts, '
+                        'or a shared regular sampling clock.')
     parser.add_argument('--constant-input', '--latent-equilibrium', dest='constant_input',
                         action=argparse.BooleanOptionalAction, default=False,
                         help='Learn an affine latent transition A z + b; a stable A permits a learned equilibrium.')

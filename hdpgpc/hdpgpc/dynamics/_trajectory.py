@@ -9,7 +9,7 @@ emission or high-level model class and retain all existing mutation/update gates
 
 import numpy as np
 import torch
-from . import _clock
+from . import _bouts, _clock
 from ._distributions import matrix_normal_inv_wishart, inv_wishart
 
 
@@ -193,7 +193,17 @@ def backwards(self, h=1.0):
     if h > 0.0:
         mean = list(self.f_star[1:])
         covs = list(self.cov_f[1:])
-        if model_type == 'dynamic':
+        if _bouts.enabled(self) and model_type == 'dynamic':
+            starts = [i for i in range(len(mean)) if _bouts.starts_bout(self.indexes, i)]
+            aux_f_star, aux_cov_f = [], []
+            for start, end in zip(starts, starts[1:] + [len(mean)]):
+                inputs = {'b_prior': self.b[start + 1:end]} if self.constant_input else {}
+                smoothed, covariance = self.gp.backward(
+                    self.A[start + 1:end], self.Gamma[start + 1:end],
+                    mean[start:end], covs[start:end], **inputs)
+                aux_f_star.extend(smoothed)
+                aux_cov_f.extend(covariance)
+        elif model_type == 'dynamic':
             aux_f_star, aux_cov_f = self.gp.backward(self.A[1:], self.Gamma[1:], mean, covs,
                 **({'b_prior': self.b[1:]} if getattr(self, 'constant_input', False) else {}))
         else:
@@ -551,7 +561,8 @@ def bayesian_batch_params(self, resp, grid_samples=None, *,
             obs_cov = obs_cov + weight * covariance
         observation_mass += weight
 
-        if position == 0 or torch.count_nonzero(self.Gamma[0]) == 0:
+        if (position == 0 or (_bouts.enabled(self) and _bouts.starts_bout(self.indexes, position))
+                or torch.count_nonzero(self.Gamma[0]) == 0):
             continue
         previous_mean = self.f_star_sm[position].reshape(-1, 1)
         previous_cov = self.cov_f_sm[position]

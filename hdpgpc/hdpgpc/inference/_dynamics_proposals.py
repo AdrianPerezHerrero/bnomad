@@ -45,7 +45,7 @@ def statistics(state, resp, parent, values):
     """Respect retained-state transitions or adjacent physical ticks.
 
     Cluster-clock pairs follow consecutive observations retained by every
-    output's parent. Physical-clock screening uses only adjacent observed ticks:
+    output's parent. Physical and bout-reset screening use only adjacent observed ticks:
     a missing interval is never treated as one physical step. Soft endpoint
     responsibility products are explicit proxy weights, not posterior pair
     expectations. Insufficient transitions simply leave this pool unavailable.
@@ -58,7 +58,7 @@ def statistics(state, resp, parent, values):
         keep &= retained
     retained = torch.where(keep)[0]
     source, target = retained[:-1], retained[1:]
-    if getattr(state, 'dynamics_clock', 'cluster-clock') == 'physical-clock':
+    if getattr(state, 'dynamics_clock', 'cluster-clock') in ('physical-clock', 'cluster-clock-jump'):
         adjacent = target - source == 1
         source, target = source[adjacent], target[adjacent]
     if len(target) < 4:

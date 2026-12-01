@@ -209,7 +209,7 @@ def save_results(run, model, values, labels, grid, args, *, ordered,
                  metadata=None, codes=None, projection_name='Latent',
                  row_metadata=None, annotation_colors=None, extra_figures=None,
                  positive_label=None, summary_plotter=None, evaluation_mask=None,
-                 equal_duration_baseline=False, latent_trajectories=None):
+                 equal_duration_baseline=False, latent_trajectories=None, additional_metrics=None):
     """Common report/plot schema; optional diagnostics never refit the model."""
     import matplotlib.pyplot as plt
     from ..diagnostics import (cluster_label_statistics, format_confusion_matrix,
@@ -257,6 +257,8 @@ def save_results(run, model, values, labels, grid, args, *, ordered,
         scores.update(positive_label_precision_in_sample=tp / (tp + fp) if tp + fp else 0.,
                       positive_label_recall_in_sample=tp / (tp + fn) if tp + fn else None,
                       positive_label_f1_in_sample=2 * tp / (2 * tp + fp + fn) if 2 * tp + fp + fn else None)
+    if additional_metrics is not None:
+        scores.update(additional_metrics)
     if has_labels:
         print(f'{run.dataset}: clusters={model.n_clusters_}, purity={scores["purity"]:.3f}, '
               f'ARI={scores["adjusted_rand_index"]:.3f}, NMI={scores["normalized_mutual_information"]:.3f}')

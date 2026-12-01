@@ -1,6 +1,6 @@
-# Cluster-clock and physical-clock dynamics
+# Dynamics clocks
 
-Both clocks support the optional [constant latent input](latent_equilibrium.md),
+The clocks support the optional [constant latent input](latent_equilibrium.md),
 enabled with `--constant-input` or `--latent-equilibrium`. This adds an affine
 transition intercept without changing which observations define a clock step.
 
@@ -25,8 +25,8 @@ python examples/xjtu_sy_pca_clustering.py --records Bearing1_1 --dynamics-clock 
 
 Use `--dynamics-clock cluster-clock` to request the default explicitly. Existing
 recipes without a clock field retain their behavior. Default serialization
-omits this new default field so the pinned reference recipe/hash remains valid;
-physical-clock is recorded explicitly. The CLI settings, saved configuration,
+omits this default field so the pinned reference recipe/hash remains valid.
+Nondefault clocks are recorded explicitly. The CLI settings, saved configuration,
 and logs identify the selected clock.
 The XJTU-SY Fourier/Haar experiments explicitly default to physical-clock;
 their `--dynamics-clock cluster-clock` option still selects legacy evolution.
@@ -42,6 +42,25 @@ z[k, j] = A[k] z[k, j-1] + process_noise
 
 Here j counts observations retained by that component. If global observations
 1, 2 and 8 are retained, the last transition is one application of A.
+
+### Restart the latent state at each bout
+
+With `--dynamics-clock cluster-clock-jump`, the same cluster can be revisited
+and each contiguous bout has a fresh latent state drawn from the configured
+initial Gaussian prior. The first frame conditions that state and contributes
+to learning the observation model. A and Gamma are learned from transitions
+within bouts and shared by all bouts of the cluster. Smoothing stops at bout
+boundaries. For retained frames 1, 2 and 8, only 1 → 2 is a transition. Frame 8
+can start a new transition to frame 9 if the cluster retains it as well.
+
+This mode supports offline `split_merge` with affine observations, learned
+per-cluster A, `conjugate_batch`, final scoring and no warping. Gaps are based
+on retained sample indices. Hard assignments make these the runs of assigned
+labels. With soft assignments, a retained fractional responsibility can bridge
+an apparent gap in the MAP labels. The saved image trajectories mark the first
+frame of each bout with `bout_start`.
+
+### Advance on the global sampling clock
 
 In physical-clock mode, each component has a state at every global sampling tick:
 

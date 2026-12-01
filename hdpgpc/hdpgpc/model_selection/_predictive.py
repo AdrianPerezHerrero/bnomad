@@ -91,6 +91,8 @@ def validate_predictive(model, observations, grid):
                 noise[-1].append(None); conditioners[-1].append(None)
     losses, assignments = [], []
     physical = model.config.dynamics.clock == 'physical-clock'
+    reset_at_jump = model.config.dynamics.clock == 'cluster-clock-jump'
+    previous = slots[int(labels[-1])]
     for observation in observations:
         prior = weights @ transition if hmm else weights
         component_scores, predictions = [], []
@@ -99,10 +101,13 @@ def validate_predictive(model, observations, grid):
             for output, gp in enumerate(models[j]):
                 mean, covariance = states[j][output]
                 A, Q, C, R = gp.A[-1], gp.Gamma[-1], gp.C[-1], gp.Sigma[-1]
-                mean = A @ mean
-                if gp.constant_input:
-                    mean = mean+gp.b[-1]
-                covariance = A @ covariance @ A.T+Q
+                if reset_at_jump and j != previous:
+                    mean, covariance = gp.f_star[0], gp.ini_cov_def
+                else:
+                    mean = A @ mean
+                    if gp.constant_input:
+                        mean = mean+gp.b[-1]
+                    covariance = A @ covariance @ A.T+Q
                 covariance = .5*(covariance+covariance.T)
                 predictions[-1].append((mean, covariance))
                 y = observation[:, output]
@@ -121,6 +126,7 @@ def validate_predictive(model, observations, grid):
         joint = log_prior+component_scores
         losses.append(float(-logsumexp(joint)/observation.size))
         selected = int(np.argmax(joint)); assignments.append(int(ids[selected]))
+        previous = selected
         if physical:
             states = predictions
         for output, gp in enumerate(models[selected]):
@@ -161,7 +167,8 @@ def gap_diagnostics(model, horizon=128):
             ratio = float(np.trace(P)/initial)
             growth.append(ratio if np.isfinite(ratio) else None)
     return {'horizon_ticks': horizon, 'spectral_radii': radii,
-            'step_unit': ('global_sampling_ticks' if model.config.dynamics.clock == 'physical-clock'
-                          else 'retained_cluster_observations'),
+            'step_unit': {'physical-clock': 'global_sampling_ticks',
+                          'cluster-clock-jump': 'consecutive_ticks_within_one_bout'}.get(
+                              model.config.dynamics.clock, 'retained_cluster_observations'),
             'latent_covariance_trace_growth': growth,
             'scope': 'Fixed fitted matrices; a diagnostic, not a stability constraint or ranking penalty'}

@@ -134,7 +134,7 @@ class DynamicsConfig:
     lds_step_size: float = 0.2
     reest_conditions: list[int] = field(default_factory=lambda: [1, 20, 5])
     # Physical mode advances all component states on the shared observation grid.
-    clock: Literal['cluster-clock', 'physical-clock'] = 'cluster-clock'
+    clock: Literal['cluster-clock', 'cluster-clock-jump', 'physical-clock'] = 'cluster-clock'
     # Affine latent transition z_next = A z + b; b is zero when disabled.
     # When I-A is invertible its equilibrium is solve(I-A, b).
     constant_input: bool = False
