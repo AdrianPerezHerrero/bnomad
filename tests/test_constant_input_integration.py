@@ -30,6 +30,21 @@ class ConstantInputIntegrationTests(unittest.TestCase):
     def tearDown(self):
         self.output.__exit__(None, None, None)
 
+    def test_fixed_identity_decoder_preserves_diagonal_cluster_process_noise(self):
+        grid = np.arange(2.)[:, None]
+        decoder = AffineGaussianObservation(np.eye(2), .01 * np.eye(2), grid, np.zeros(2), np.eye(2))
+        cfg = with_fixed_observation_model(enable(recipe("physical-clock", fixed=False)), decoder)
+        cfg = replace(cfg, dynamics=replace(cfg.dynamics, lds_update="conjugate_batch",
+            Gamma_policy=NoisePolicyConfig(mode="cluster_diagonal", value=.03 * np.eye(2))))
+        states = np.array([[0., .1], [.2, .4], [.1, .3], [.5, .1], [.2, -.1], [.05, -.16]])
+        model = HDPGPC(cfg).fit(states)
+        self.assert_affine_model(model, len(states))
+        for label in model.cluster_ids_:
+            gp = model._backend.gpmodels[0][label]
+            np.testing.assert_allclose(gp.Sigma[-1], .01 * np.eye(2))
+            for covariance in gp.Gamma:
+                np.testing.assert_allclose(covariance, torch.diag(torch.diag(covariance)))
+
     def assert_affine_model(self, model, count):
         self.assertEqual(len(model.labels_), count)
         for output in model._backend.gpmodels:

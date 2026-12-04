@@ -128,11 +128,11 @@ def validate(c, *, for_build=False):
         if ((policies['C'].mode != 'fixed' and not factor_analysis) or policies['Sigma'].mode not in (
                     'fixed', 'cluster', 'cluster_diagonal', 'shared', 'shared_diagonal')
                 or (policies['A'].mode, policies['Gamma'].mode) not in (
-                    ('cluster', 'cluster'), ('fixed', 'cluster'),
+                    ('cluster', 'cluster'), ('cluster', 'cluster_diagonal'), ('fixed', 'cluster'),
                     ('fixed', 'fixed'))
                 or d.model_type != 'dynamic' or o.n_outputs != 1 or i.warp or n.cuda
                  or e.fit_gp or not e.inducing_points or i.reestimate_initial_params):
-            raise ValueError('Affine observation requires a supported C/Sigma family, cluster A/Gamma or fixed A with cluster/fixed Gamma, one output, '
+            raise ValueError('Affine observation requires a supported C/Sigma family, cluster A with full or diagonal cluster Gamma or fixed A with cluster/fixed Gamma, one output, '
                              'fixed GP kernel, inducing mode, CPU and no warp/recalibration')
     for name in ('A', 'C'):
         policy = policies[name]
