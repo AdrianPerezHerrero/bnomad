@@ -5,6 +5,13 @@ import math
 NOISE_MODES = ('fixed', 'cluster', 'cluster_diagonal', 'shared', 'shared_diagonal')
 
 
+def add_dynamics_clock_argument(parser):
+    parser.add_argument('--dynamics-clock', '--dynamical-clock',
+                        choices=('cluster-clock', 'cluster-clock-jump', 'physical-clock'),
+                        default='cluster-clock', help='Retained observations, contiguous bouts with independent starts, '
+                        'or a shared regular sampling clock.')
+
+
 def add_common_arguments(parser, *, defaults=None, ordered=False):
     from ._prior_screen import add_screen_arguments
     add_screen_arguments(parser)
@@ -41,9 +48,7 @@ def add_common_arguments(parser, *, defaults=None, ordered=False):
                                                'natural_gradient', 'legacy'), default=None)
     parser.add_argument('--lds-scoring', choices=('final', 'historical'), default='final')
     parser.add_argument('--lds-step-size', type=float, default=.2)
-    parser.add_argument('--dynamics-clock', choices=('cluster-clock', 'cluster-clock-jump', 'physical-clock'),
-                        default='cluster-clock', help='Retained observations, contiguous bouts with independent starts, '
-                        'or a shared regular sampling clock.')
+    add_dynamics_clock_argument(parser)
     parser.add_argument('--constant-input', '--latent-equilibrium', dest='constant_input',
                         action=argparse.BooleanOptionalAction, default=False,
                         help='Learn an affine latent transition A z + b; a stable A permits a learned equilibrium.')
