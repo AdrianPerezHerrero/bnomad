@@ -231,7 +231,8 @@ Runs save configuration, logs, assignments, label metrics, and diagnostic
 artifacts. CAS-Colon also reports a matched-cluster-count equal-duration
 baseline beside model metrics. Anatomical majority labels are evaluated in
 sample; use independent evaluation before drawing application conclusions.
-Shared MFA currently requires CPU and offline batch updates.
+Shared MFA requires CPU and conjugate_batch updates, which online schedules
+apply one observation at a time.
 
 | Start from | Guide |
 | --- | --- |

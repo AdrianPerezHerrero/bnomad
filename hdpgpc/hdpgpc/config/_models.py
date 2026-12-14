@@ -91,7 +91,7 @@ class ObservationConfig:
     readable for existing recipes. ``family='factor_analysis'`` uses the same
     affine grids but learns the intercept, rectangular C and diagonal Sigma.
     Factor-analysis policies can pair shared C/shared_diagonal Sigma while
-    retaining cluster-specific intercepts (offline conjugate_batch only).
+    retaining cluster-specific intercepts (conjugate_batch, sequential online).
     """
     scope: Literal['cluster', 'shared', 'fixed'] = 'cluster'
     C: ndarray | None = None

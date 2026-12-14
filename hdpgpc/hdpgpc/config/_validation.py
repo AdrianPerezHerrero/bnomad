@@ -124,8 +124,8 @@ def validate(c, *, for_build=False):
             if (family not in (('cluster', 'cluster_diagonal'), ('shared', 'shared_diagonal'))
                     or d.lds_scoring != 'final' or d.lds_update == 'legacy'):
                 raise ValueError('Factor analysis requires cluster C/cluster_diagonal Sigma or shared C/shared_diagonal Sigma, final scoring and a conjugate update')
-            if family[0] == 'shared' and (i.schedule != 'offline' or d.lds_update != 'conjugate_batch'):
-                raise ValueError('Shared MFA currently requires offline conjugate_batch updates')
+            if family[0] == 'shared' and d.lds_update != 'conjugate_batch':
+                raise ValueError('Shared MFA requires conjugate_batch updates (sequential online)')
         if ((policies['C'].mode != 'fixed' and not factor_analysis) or policies['Sigma'].mode not in (
                     'fixed', 'cluster', 'cluster_diagonal', 'shared', 'shared_diagonal')
                 or (policies['A'].mode, policies['Gamma'].mode) not in (

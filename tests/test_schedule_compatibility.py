@@ -25,11 +25,8 @@ SCHEDULES = {
     'online': dict(schedule='online', offline_strategy='legacy'),
     'online_fast': dict(schedule='online_fast', offline_strategy='legacy'),
 }
-SHARED_MFA_ONLINE = 'Shared MFA currently requires offline conjugate_batch updates'
 LEFT_TO_RIGHT = 'left_to_right currently requires'
 REJECTED = {
-    ('mfa_shared', 'online'): SHARED_MFA_ONLINE,
-    ('mfa_shared', 'online_fast'): SHARED_MFA_ONLINE,
     ('left_to_right', 'legacy'): LEFT_TO_RIGHT,
     ('left_to_right', 'online'): LEFT_TO_RIGHT,
     ('left_to_right', 'online_fast'): LEFT_TO_RIGHT,

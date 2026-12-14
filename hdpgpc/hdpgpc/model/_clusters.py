@@ -204,6 +204,9 @@ def synchronize_cluster_slots(self, source_order, models):
             setattr(self, name, [values[int(index)] if int(index) < len(values)
                                  else values[0] for index in source_order])
     self.x_basis = [model.x_basis for model in models[0]]
+    for policy in getattr(self, 'observation_policies', ()):
+        if hasattr(policy, 'follow'):
+            policy.follow(source_order)
 
 
 def reorder(self, resp, respPair, q, q_lat):

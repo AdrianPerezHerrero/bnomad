@@ -106,8 +106,31 @@ class SharedMFAPosteriorTests(unittest.TestCase):
         torch.testing.assert_close(kl, policy.kl())  # An unused intercept retains its prior.
         self.assertEqual(policy.intercepts, 3)
         self.assertIs(empty.observation_policy, policy)
-        with self.assertRaisesRegex(ValueError, 'offline'):
-            policy.update(gps, r, online=True)
+
+    def test_online_beats_reproduce_the_offline_pooled_posterior(self):
+        # With fixed latents the normal/inverse-gamma update is exact beat by beat.
+        # Cluster 1 is born at beat 2 and the clusters swap places before beat 3.
+        policy, gps, r, _, _ = fixture()
+        reference, ref_gps, _, _, _ = fixture()
+        r = r.clone(); r[:2, 1] = 0
+        order = [0]
+        for t in range(4):
+            if t == 2:
+                order = [0, 1]; policy.follow([0, 1])
+            if t == 3:
+                order = [1, 0]; policy.follow([1, 0])
+            for k in order:
+                gps[k].indexes = list(range(t + 1))
+            policy.update([gps[k] for k in order], r[t, order], online=True, current_index=t)
+        reference.update([ref_gps[k] for k in order], r[:, order])
+        torch.testing.assert_close(policy.C, reference.C)
+        torch.testing.assert_close(policy.Sigma, reference.Sigma)
+        torch.testing.assert_close(policy.kl(), reference.kl())
+        self.assertAlmostEqual(float(policy.posterior.n0), float(reference.posterior.n0), places=12)
+        self.assertEqual(policy.slots, [1, 0])
+        for online, offline in zip(gps, ref_gps):
+            torch.testing.assert_close(online.observation_params.m_mean, offline.observation_params.m_mean)
+            torch.testing.assert_close(online.observation_params.m_r_cov, offline.observation_params.m_r_cov)
 
 
 def recipe(shared=True, dynamic=True):
@@ -160,6 +183,28 @@ class SharedMFAIntegrationTests(unittest.TestCase):
                     self.assertIsInstance(gp.observation_params, FactorAnalysisPosterior)
                     np.testing.assert_allclose(reloaded.predictive(int(k)).mean, model.predictive(int(k)).mean)
 
+    def test_online_fit_keeps_one_intercept_slot_per_cluster(self):
+        from test_schedule_compatibility import PRESETS, recipe as schedule_recipe, switching
+        data = switching()
+        model = HDPGPC(PRESETS['mfa_shared'](schedule_recipe('online', data), data))
+        model.fit(data[:12])
+        reloaded = pickle.loads(pickle.dumps(model))
+        for model in (model, reloaded):
+            for sample in data[12:]:
+                model.update(sample)
+            backend = model._backend; owner = backend.observation_policies[0]
+            emissions = backend.gpmodels[0]
+            self.assertGreaterEqual(len(emissions), 2)
+            self.assertEqual(len(set(owner.slots)), len(emissions))
+            inverse = torch.cholesky_inverse(torch.linalg.cholesky(owner.posterior.m_r_cov))
+            for gp, slot in zip(emissions, owner.slots):
+                joint = [slot] + list(range(owner.intercepts, owner.posterior.m_mean.shape[1]))
+                torch.testing.assert_close(gp.observation_params.m_mean, owner.posterior.m_mean[:, joint])
+                torch.testing.assert_close(torch.linalg.inv(gp.observation_params.m_r_cov),
+                                           inverse[joint][:, joint])
+                np.testing.assert_array_equal(gp.fixed_observation_model.C, owner.C)
+        np.testing.assert_array_equal(reloaded.labels_, model.labels_)
+
     def test_cli_shared_modes_and_existing_shared_affine_noise(self):
         from hdpgpc.experiments.cas_colon import build_parser, _validate, make_config
         initial = AffineGaussianObservation(np.ones((4, 1)), np.eye(4)*.1,
@@ -191,7 +236,6 @@ class SharedMFAIntegrationTests(unittest.TestCase):
         self.assertEqual(model.observation_parameters_['scope'], 'cluster')
         shared, _ = recipe()
         for bad in (lambda: replace(shared, dynamics=replace(shared.dynamics, lds_update='conjugate_sequential')),
-                    lambda: replace(shared, inference=replace(shared.inference, schedule='online')),
                     lambda: replace(shared, observation=replace(shared.observation,
                         Sigma_policy=NoisePolicyConfig(mode='cluster_diagonal', value=np.eye(4))))):
             with self.assertRaisesRegex(ValueError, 'Shared MFA|Factor analysis'):

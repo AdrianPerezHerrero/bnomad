@@ -22,6 +22,7 @@ class SharedFactorAnalysisPolicy:
         self.mean_precision = mean_precision
         self.loading_precision = loading_precision
         self.intercepts = 0
+        self.slots = []  # posterior intercept slot of each cluster position
         self.prior = self._prior(0)
         self.posterior = self.prior
         self.C, self.Sigma = self.initial_C.clone(), self.initial_Sigma.clone()
@@ -38,7 +39,11 @@ class SharedFactorAnalysisPolicy:
         # Preserve the local mean on proposal copies/reordering. A new cluster
         # starts at its own original mean prior, not an existing cluster's slot.
         previous_owner = getattr(emission, 'observation_policy', None)
-        local = emission.observation_params
+        local = getattr(emission, 'observation_params', None)
+        if local is None:
+            # An online birth copy carries no local posterior yet.
+            local = FactorAnalysisPosterior.prior(self.initial_C, self.initial_Sigma, self.degrees,
+                                                  self.mean_precision, self.loading_precision)
         mean = torch.as_tensor(local.m_mean).clone()
         mean[:, 1:] = self.C
         inverse = torch.cholesky_inverse(torch.linalg.cholesky(
@@ -86,51 +91,99 @@ class SharedFactorAnalysisPolicy:
         self.C = self.posterior.m_mean[:, self.intercepts:]
         self.Sigma = self.posterior.get_scale()
 
+    def follow(self, source_order):
+        """Keep each cluster's intercept slot when clusters are reordered, kept or born.
+
+        source_order[k] is the previous position of the cluster now at k; a
+        position past the known clusters is a new cluster without a slot yet.
+        """
+        slots = self._slots()
+        self.slots = [slots[int(s)] if int(s) < len(slots) else None for s in source_order]
+
+    def _slots(self):
+        # Policies saved before slots were tracked hold one slot per cluster, in order.
+        return list(getattr(self, 'slots', range(self.intercepts)))
+
+    def _with_slots(self, count):
+        """The posterior with a fresh prior intercept slot for each cluster lacking one."""
+        slots = self._slots()[:count]
+        slots += [None] * (count - len(slots))
+        new = [k for k, slot in enumerate(slots) if slot is None]
+        if not new:
+            return self.posterior, slots
+        old, added = self.intercepts, len(new)
+        mean, precision = self.posterior.m_mean, self.posterior.m_r_cov
+        size = mean.shape[1] + added
+        keep = torch.tensor(list(range(old)) + list(range(old + added, size)))
+        joint_mean = mean.new_zeros((mean.shape[0], size))
+        joint_mean[:, keep] = mean
+        joint_precision = precision.new_zeros((size, size))
+        joint_precision[keep[:, None], keep] = precision
+        joint_precision[old:old + added, old:old + added] = self.mean_precision * torch.eye(
+            added, dtype=precision.dtype, device=precision.device)
+        for offset, cluster in enumerate(new):
+            slots[cluster] = old + offset
+        return ConstrainedPairPosterior(joint_mean, joint_precision, self.posterior.n0,
+                                        self.posterior.scale, noise='diagonal'), slots
+
     def update(self, emissions, responsibilities, *, online=False, current_index=None):
+        """Pooled normal/inverse-gamma update of the intercepts, loadings and noise.
+
+        Offline responsibilities have shape (beats, clusters) and the update is
+        recomputed from the prior with every retained beat. Online
+        responsibilities have shape (clusters,) and the current beat is added to
+        the posterior; each cluster keeps its intercept slot (see follow).
+        """
+        latent = self.C.shape[1]
         if online:
-            raise ValueError('Shared MFA currently requires offline conjugate_batch updates')
-        count, latent = len(emissions), self.C.shape[1]
-        dimension = count + latent
-        prior = self._prior(count)
+            base, slots = self._with_slots(len(emissions))
+        else:
+            base, slots = self._prior(len(emissions)), list(range(len(emissions)))
+        dimension = base.m_mean.shape[1]
+        intercepts = dimension - latent
         data, design = [], []
         latent_cov = self.C.new_zeros((dimension, dimension))
         mass = 0.
         for cluster, emission in enumerate(emissions):
-            for position, index in enumerate(emission.indexes):
-                weight = float(responsibilities[index, cluster])
+            positions = range(len(emission.indexes))
+            if online:
+                positions = [p for p in positions[-1:] if emission.indexes[p] == current_index]
+            for position in positions:
+                index = emission.indexes[position]
+                weight = float(responsibilities[cluster] if online else responsibilities[index, cluster])
                 if weight <= 0:
                     continue
                 root = weight**.5
                 observation = emission.y_train[position].reshape(-1, 1) - emission.direct_observation_offset
                 column = self.C.new_zeros((dimension, 1))
-                column[cluster] = root
-                column[count:] = root * emission.f_star_sm[position+1].reshape(-1, 1)
+                column[slots[cluster]] = root
+                column[intercepts:] = root * emission.f_star_sm[position+1].reshape(-1, 1)
                 data.append(root * observation)
                 design.append(column)
-                latent_cov[count:, count:] += weight * emission.cov_f_sm[position+1]
+                latent_cov[intercepts:, intercepts:] += weight * emission.cov_f_sm[position+1]
                 mass += weight
         if not mass:
             return
         Y, U = torch.cat(data, 1), torch.cat(design, 1)
-        precision = prior.m_r_cov + U @ U.T + latent_cov
+        precision = base.m_r_cov + U @ U.T + latent_cov
         precision = .5*(precision+precision.T)
-        information = prior.m_mean @ prior.m_r_cov + Y @ U.T
+        information = base.m_mean @ base.m_r_cov + Y @ U.T
         mean = torch.cholesky_solve(information.T, torch.linalg.cholesky(precision)).T
-        error, delta = Y - mean @ U, mean-prior.m_mean
+        error, delta = Y - mean @ U, mean-base.m_mean
         residual = (error.square().sum(1) + ((mean @ latent_cov)*mean).sum(1)
-                    + ((delta @ prior.m_r_cov)*delta).sum(1))
-        scale = torch.diag((prior.n0*prior.scale.diag()+residual)/(prior.n0+mass))
-        self.prior = prior
-        self.posterior = ConstrainedPairPosterior(mean, precision, prior.n0+mass,
+                    + ((delta @ base.m_r_cov)*delta).sum(1))
+        scale = torch.diag((base.n0*base.scale.diag()+residual)/(base.n0+mass))
+        self.prior = self._prior(intercepts) if online else base
+        self.posterior = ConstrainedPairPosterior(mean, precision, base.n0+mass,
                                                    scale, noise='diagonal')
-        self.intercepts = count
-        self.C, self.Sigma = mean[:, count:], scale
+        self.intercepts, self.slots = intercepts, slots
+        self.C, self.Sigma = mean[:, intercepts:], scale
         inverse = torch.cholesky_inverse(torch.linalg.cholesky(precision))
         for cluster, emission in enumerate(emissions):
-            slots = [cluster] + list(range(count, dimension))
-            covariance = inverse[slots][:, slots]
+            joint = [slots[cluster]] + list(range(intercepts, dimension))
+            covariance = inverse[joint][:, joint]
             emission.observation_params = FactorAnalysisPosterior(
-                mean[:, slots], torch.linalg.inv(covariance), self.posterior.n0,
+                mean[:, joint], torch.linalg.inv(covariance), self.posterior.n0,
                 scale, noise='diagonal')
             emission.observation_policy = self
             emission.C = ObservationHistory(self, 'C', emission)

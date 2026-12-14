@@ -175,8 +175,9 @@ def with_mfa_emission(config: HDPGPCConfig, initialization, *, dynamic=False,
     PCA decoder). It initializes the prior, not a frozen projection. Each
     cluster learns its intercept, rectangular loading matrix and diagonal noise.
     With shared=True, loadings and diagonal noise are pooled while intercepts
-    stay cluster-specific. This mode selects conjugate_batch and requires
-    offline inference; its joint posterior counts the shared prior only once.
+    stay cluster-specific. This mode selects conjugate_batch (applied one
+    observation at a time online); its joint posterior counts the shared prior
+    only once.
     Static defaults fix A=0, Gamma=I, prior state covariance I and disable HMM
     assignments, except that explicit left_to_right topology retains its required
     HMM switch. ``dynamic=True`` learns cluster A/Gamma and retains the input

@@ -640,6 +640,10 @@ def bayesian_new_params(self, h, model_type='dynamic', full_data=False, q=None, 
                             annealing=self.annealing,
                         )
                         _require_spd_posterior(new_obs_dist, 'observation')
+                    elif getattr(self.observation_policy, 'factor_analysis', False):
+                        # The pooled policy publishes this cluster's [mu, C] marginal after
+                        # every cluster has seen the beat (update_shared_observation).
+                        new_obs_dist = self.observation_params
                     else:
                         new_obs_dist = self.observation_policy.posterior
                 except torch.linalg.LinAlgError as exc:
