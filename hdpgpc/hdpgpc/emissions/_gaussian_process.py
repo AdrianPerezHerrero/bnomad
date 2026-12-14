@@ -488,7 +488,7 @@ class GaussianProcessEmission:
         """ Method to include sample in the model, compute the posterior and add the data.
         """
         if posterior:
-            reset = _bouts.enabled(self) and (not self.indexes or index != self.indexes[-1] + 1)
+            reset = _bouts.resets(self, index)
             self.N = self.N + 1
             self._retained_weights.append(float(h))
             self.indexes.append(index)
@@ -990,8 +990,10 @@ class GaussianProcessEmission:
             sq_err[index] = self.log_lat_error(j, h_ini)
         return sq_err
 
-    def posterior_weighted(self, x_train, y, h, t=None):
+    def posterior_weighted(self, x_train, y, h, t=None, index=None):
         """ Method to compute the posterior depending on the responsibility h.
+        index is the sample index of an appended observation: a jump-clock bout
+        then starts from the cluster prior, as in condition_observation.
         """
         if _clock.enabled(self):
             mean,covariance=_clock.state_at(self)
@@ -1005,9 +1007,15 @@ class GaussianProcessEmission:
         if h > 0.0:
             if self._independent_factors():
                 h = 1.
+            reset = t is None and _bouts.resets(self, index)
             if t is not None and len(self.indexes) > t:
                 f_star_sm_, cov_f_sm_ = self.f_star[t], self.cov_f[t]
                 A, Gamma, C, Sigma = self.get_params(t)
+            elif reset:
+                f_star_sm_, cov_f_sm_ = self.f_star_sm[0], self.cov_f_sm[0]
+                A = self._eye_cached(len(self.A[-1]), self.A[-1].device, self.A[-1].dtype)
+                Gamma = torch.zeros_like(self.Gamma[-1])
+                C, Sigma = self.C[-1], self.Sigma[-1]
             else:
                 f_star_sm_ = self.f_star[-1]
                 cov_f_sm_ = self.cov_f[-1]
@@ -1021,7 +1029,7 @@ class GaussianProcessEmission:
                                                 Gamma / h, C, observation_noise,
                                                 x_train=x_train, h=h,
                                                 **({'b': self.b[min(t, len(self.b)-1)] if t is not None else self.b[-1]}
-                                                   if self.constant_input and self.N > 0 and t != 0 else {}))
+                                                   if self.constant_input and self.N > 0 and t != 0 and not reset else {}))
         else:
             f_star_ = torch.clone(self.f_star[-1])
             cov_f_ = torch.clone(self.cov_f[-1])
@@ -1199,10 +1207,10 @@ class GaussianProcessEmission:
         """
         return _trajectory.backwards_pair(self, h, snr)
 
-    def smoother_weighted(self, x_train, y, h):
+    def smoother_weighted(self, x_train, y, h, index=None):
         """ Method to compute the conditioned posterior and distribution if a sample is added.
         """
-        f_star_aux, cov_f_aux = self.posterior_weighted(x_train, y, h)
+        f_star_aux, cov_f_aux = self.posterior_weighted(x_train, y, h, index=index)
         means = self.f_star.copy()
         means.append(f_star_aux)
         covs = self.cov_f.copy()

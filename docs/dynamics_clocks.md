@@ -53,8 +53,11 @@ within bouts and shared by all bouts of the cluster. Smoothing stops at bout
 boundaries. For retained frames 1, 2 and 8, only 1 → 2 is a transition. Frame 8
 can start a new transition to frame 9 if the cluster retains it as well.
 
-This mode supports offline `split_merge` with affine observations, learned
-per-cluster A, `conjugate_batch`, final scoring and no warping. Gaps are based
+This mode needs affine observations, learned per-cluster A, Bayesian LDS
+parameters, final scoring and no warping. It runs under every schedule: offline
+(`legacy` or `split_merge`) and online. Batch and sequential updates skip the
+same cross-bout transitions, and online scoring predicts the first frame of a
+new bout from the cluster's initial prior. Gaps are based
 on retained sample indices. Hard assignments make these the runs of assigned
 labels. With soft assignments, a retained fractional responsibility can bridge
 an apparent gap in the MAP labels. The saved image trajectories mark the first

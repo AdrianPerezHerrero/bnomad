@@ -7,6 +7,7 @@ Numerical expressions and mutation order are preserved from the executable speci
 import numpy as np
 import torch
 from ..emissions import _gaussian_process as gp
+from ..dynamics import _bouts
 
 
 def _lds_point_dimension(self, gpmodels):
@@ -131,14 +132,12 @@ def estimate_new(self, t, gpmodel, x_train, y, h=1.0):
     Auxiliary function, reestimate new variational parameters.
 
     """
-    mean_, cov_, C_, Sigma_ = gpmodel.smoother_weighted(x_train, y, h)
-    if len(gpmodel.indexes) == 1:
-        q_new = gpmodel.log_sq_error(x_train, y, mean=mean_[-1], cov=cov_[-1], C=C_[-1], Sigma=Sigma_[-1],
-                                     i=-1, first=True)
-    else:
-        q_new = gpmodel.log_sq_error(x_train, y, mean=mean_[-1], cov=cov_[-1], C=C_[-1], Sigma=Sigma_[-1],
-                                     i=-1)  # , first=True)
-    return q_new
+    index = t if t >= 0 else None
+    mean_, cov_, C_, Sigma_ = gpmodel.smoother_weighted(x_train, y, h, index=index)
+    # A jump-clock bout start is scored like an initial observation, as in batch scoring.
+    first = len(gpmodel.indexes) == 1 or _bouts.resets(gpmodel, index)
+    return gpmodel.log_sq_error(x_train, y, mean=mean_[-1], cov=cov_[-1], C=C_[-1], Sigma=Sigma_[-1],
+                                i=-1, first=first)
 
 
 def compute_q(self, x_train=None, y=None, gpmodels=None, mean=None, cov=None, C=None, Sigma=None, liks=None,

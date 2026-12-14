@@ -3,6 +3,7 @@
 import numpy as np
 import torch
 from ..alignment import _components as _alignment
+from ..dynamics import _bouts
 from ..model._clusters import copy_emission
 from ._assignments import append_hard, force_last, from_labels, hard_pairs
 
@@ -69,7 +70,7 @@ def _refresh_shared_point_scores(self, q, weights, reorder, observations, sample
             grid = _flow_grid(self, candidate, self.x_train[-1])
             score = emission.log_sq_error(
                 grid, _flow_observation(self, observation, output), i=-1,
-                first=emission.N == 1)
+                first=emission.N == 1 or _bouts.latest_starts_bout(emission))
             if warp_scores is not None:
                 score = score + _warp_score(warp_scores, candidate, output)
             q[-1, cluster, output] = _flow_score(
@@ -102,6 +103,11 @@ def _report_online_objective(self, sample_index, label, q, elbo, components,
           f"HDP={float(components['hdp'].item()):.6g}, "
           f"LDS={float(components['lds'].item()):.6g}{raw_lds}, "
           f"chain_entropy={float(components['chain_entropy'].item()):.6g}{warp_term}", flush=True)
+
+
+def _last_state(gp, index):
+    """State that predicts a new observation: the last one, or the prior at a jump-clock bout."""
+    return 0 if _bouts.resets(gp, index) else -1
 
 
 def _warp_score(scores, candidate, output):
@@ -150,7 +156,8 @@ def _classify(self, grid, observation, warp):
     for ld, models in enumerate(work.gpmodels):
         for k, gp in enumerate(models):
             point[0, k, ld] = gp.log_sq_error(
-                _flow_grid(work, k, grid), _flow_observation(work, histories[k][-1], ld), i=-1
+                _flow_grid(work, k, grid), _flow_observation(work, histories[k][-1], ld),
+                i=_last_state(gp, work.T)
             ) + _warp_score(scores, k, ld)
     work.snr_norm = torch.cat((work.snr_norm, point.new_ones((1, work.n_outputs))))
     resp, _, _, _ = work.variational_local_terms(torch.cat((prefix, point)))
@@ -210,7 +217,8 @@ def _commit_step(self, resp, pairs, q, latent, observations, scores, order,
                 gp.bayesian_new_params(h, model_type=self.model_type[m], first_observation=True)
             else:
                 _update_ml_component(self, gp, h, m, minibatch)
-            first = self.bayesian_params and self.model_type[m] == 'dynamic' and gp.N == 1
+            first = (self.bayesian_params and self.model_type[m] == 'dynamic'
+                     and (gp.N == 1 or _bouts.latest_starts_bout(gp)))
             if h > 0 and (not self.hard_assignments or first):
                 point = gp.log_sq_error(_flow_grid(self, source, grid),
                                          _flow_observation(self, observation, ld), i=-1, first=first)
@@ -277,7 +285,8 @@ def update(self, x_train, y, warp=False, force_model=None, minibatch=0, classify
                 q_aux[-1, m, ld] = self.estimate_new(
                     t, gp, proposal_grid, _flow_observation(self, y_mod[m][-1], ld), h=1.0) + _warp_score(liks, m, ld)
             else:
-                q_aux[-1, m, ld] = gp.log_sq_error(self.x_train[-1], _flow_observation(self, y_mod[m][-1], ld), i=-1) + _warp_score(liks, m, ld)
+                q_aux[-1, m, ld] = gp.log_sq_error(self.x_train[-1], _flow_observation(self, y_mod[m][-1], ld),
+                                                   i=_last_state(gp, t)) + _warp_score(liks, m, ld)
             if t > 0 and not self.hard_assignments and self.model_type[m] == 'dynamic':
                 latent_gp = self.gpmodel_deepcopy(gp)
                 _include_with_alignment(self, latent_gp, t, m, self.x_train[-1],
@@ -587,7 +596,7 @@ def update_fast(self, x_train, y, warp=False, force_model=None, minibatch=0, cla
             else:
                 q_aux[-1, m, ld] = gp.log_sq_error(
                     self.x_train[-1], _flow_observation(self, y_mod[m][-1], ld),
-                    i=-1
+                    i=_last_state(gp, t)
                 )
             if t > 0 and not self.hard_assignments and self.model_type[m] == 'dynamic':
                 latent_gp = self.gpmodel_deepcopy(gp)

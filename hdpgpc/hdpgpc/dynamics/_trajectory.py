@@ -219,6 +219,8 @@ def backwards_pair(self, h, snr=None):
     """
     if _clock.enabled(self):
         return _clock.smooth(self)
+    if _bouts.latest_starts_bout(self):
+        return  # No transition links a new bout to the previous state.
     if len(self.indexes) > 1:
         if h > 0.0:
             if snr is None:
@@ -531,13 +533,16 @@ def bayesian_new_params(self, h, model_type='dynamic', full_data=False, q=None, 
         model_type = 'static'
     first_observation_update = (first_observation and model_type == 'dynamic'
                                 and self.N == 1 and not full_data)
+    # A first observation, or the start of a jump-clock bout, has no A/Gamma transition.
+    no_transition = first_observation_update or (
+        model_type == 'dynamic' and _bouts.latest_starts_bout(self))
     if h > 0.0:
         if snr > 0.5:
             if (1 < self.N < self.estimation_limit
                     or force or first_observation_update):
                 failure_stage = 'internal predictive covariance'
                 try:
-                    if model_type == 'dynamic' and not first_observation_update:
+                    if model_type == 'dynamic' and not no_transition:
                         A, Gamma = self.A[-1], self.Gamma[-1]
                         samples_A = self.f_star_sm[-1]
                         samples_A_ = self.f_star_sm[-2]
@@ -571,7 +576,7 @@ def bayesian_new_params(self, h, model_type='dynamic', full_data=False, q=None, 
                         else:
                             new_int_dist = self.transition_policy.posterior
                     elif model_type == 'dynamic':
-                        # One beat has an observation but no state transition.
+                        # The beat has an observation but no state transition.
                         N_k = h
                         new_int_dist = self.internal_params
                     elif model_type == 'static':
@@ -655,7 +660,7 @@ def bayesian_new_params(self, h, model_type='dynamic', full_data=False, q=None, 
                 from ..emissions._factor_analysis import refresh_factor_observation
                 refresh_factor_observation(self)
             if 1 < self.N or first_observation_update:
-                Gamma_ = (self.Gamma[-1] if first_observation_update else
+                Gamma_ = (self.Gamma[-1] if no_transition else
                           _lds_scale(self, new_int_dist, final=full_data))
                 Sigma_ = _lds_scale(self, new_obs_dist, final=full_data)
             else:
@@ -666,7 +671,7 @@ def bayesian_new_params(self, h, model_type='dynamic', full_data=False, q=None, 
                     factor_S = self.Sigma[0] / (self.N ** 2)
                     factor_G = self.Gamma[0]
                 else:
-                    factor_G = (torch.zeros_like(self.Gamma[0]) if first_observation_update
+                    factor_G = (torch.zeros_like(self.Gamma[0]) if no_transition
                                 else self.Gamma[0] / (self.N ** 2))
                     factor_S = self.Sigma[0] / (self.N ** 2)
                 Gamma_ = Gamma_ + factor_G
