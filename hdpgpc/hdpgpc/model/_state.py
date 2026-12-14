@@ -20,6 +20,11 @@ torch.manual_seed(42)
 torch.use_deterministic_algorithms(True)
 
 
+def _per_cluster(value, M):
+    """One setting per initial cluster: lists and arrays pass through, a single value is repeated."""
+    return value if isinstance(value, (list, np.ndarray)) else [value] * M
+
+
 class ModelState:
     """Private mutable scientific state with directly bound component operations.
 
@@ -140,34 +145,13 @@ class ModelState:
             x_basis_warp = x_basis
         elif not isinstance(x_basis_warp, list):
             x_basis_warp = [x_basis_warp] * M
-        if not isinstance(bound_sigma, list) and not isinstance(bound_sigma, np.ndarray):
-            bound_sigma = [bound_sigma] * M
-        if not isinstance(bound_gamma, list) and not isinstance(bound_gamma, np.ndarray):
-            bound_gamma = [bound_gamma] * M
-        if not isinstance(bound_noise_warp, list) and not isinstance(bound_noise_warp, np.ndarray):
-            bound_noise_warp = [bound_noise_warp] * M
-        if not isinstance(ini_lengthscale, list) and not isinstance(ini_lengthscale, np.ndarray):
-            ini_lengthscale = [ini_lengthscale] * M
-        if not isinstance(ini_outputscale, list) and not isinstance(ini_outputscale, np.ndarray):
-            ini_outputscale = [ini_outputscale] * M
-        if not isinstance(bound_lengthscale, list) and not isinstance(bound_lengthscale, np.ndarray):
-            bound_lengthscale = [bound_lengthscale] * M
-        if not isinstance(inducing_points, list) and not isinstance(inducing_points, np.ndarray):
-            inducing_points = [inducing_points] * M
-        if not isinstance(estimation_limit, list) and not isinstance(estimation_limit, np.ndarray):
-            estimation_limit = [estimation_limit] * M
-        if not isinstance(ini_gamma, list) and not isinstance(ini_gamma, np.ndarray):
-            ini_gamma = [ini_gamma] * M
-        if not isinstance(ini_sigma, list) and not isinstance(ini_sigma, np.ndarray):
-            ini_sigma = [ini_sigma] * M
-        if not isinstance(model_type, list) and not isinstance(model_type, np.ndarray):
-            model_type = [model_type] * M
-        if not isinstance(annealing, list) and not isinstance(annealing, np.ndarray):
-            annealing = [annealing] * M
-        if not isinstance(warp_updating, list) and not isinstance(warp_updating, np.ndarray):
-            warp_updating = [warp_updating] * M
-        if not isinstance(recursive_warp, list) and not isinstance(recursive_warp, np.ndarray):
-            recursive_warp = [recursive_warp] * M
+        # Lists and arrays already give one value per cluster; a single value is repeated.
+        (bound_sigma, bound_gamma, bound_noise_warp, ini_lengthscale, ini_outputscale, bound_lengthscale,
+         inducing_points, estimation_limit, ini_gamma, ini_sigma, model_type, annealing, warp_updating,
+         recursive_warp) = (_per_cluster(value, M) for value in (
+            bound_sigma, bound_gamma, bound_noise_warp, ini_lengthscale, ini_outputscale, bound_lengthscale,
+            inducing_points, estimation_limit, ini_gamma, ini_sigma, model_type, annealing, warp_updating,
+            recursive_warp))
         if ini_outputscale[0] is None:
             ini_outputscale = ini_sigma.copy()
         if kernels is None:
