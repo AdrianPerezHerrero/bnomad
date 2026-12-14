@@ -159,6 +159,15 @@ class StreamingInvariants(unittest.TestCase):
                         self.assertEqual(len(getattr(b, field)), size, field)
                     self.assertAlmostEqual(float(b.respPair_last[1:].sum()), size - 1)
 
+    def test_unlimited_learning_stops_when_assignments_repeat(self):
+        # Without it_limit, learning ends at the repeated-assignment stop, which used to
+        # read a variable that was never set in classify_batch.
+        x = waveforms()
+        b = HDPGPC(config(cap=1)).fit(x)._backend
+        b.offline.classify_batch(np.repeat(np.arange(5.0)[None, :, None], 2, 0), x[:2], learning=True)
+        self.assertEqual(b.T, 8)
+        self.assertEqual(len(b.y_train), 8)
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_cuda_end_to_end(self):
         for schedule, strategy in [

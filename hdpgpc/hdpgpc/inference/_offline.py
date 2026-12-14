@@ -1177,6 +1177,7 @@ def classify_batch(self, x_trains, y_trains, learning=False, it_limit=None, warp
     reallocate = False
     elbo = self.elbo_last
     iteration = 0
+    warp_computed = False
     while True:
         self._proposal_iteration = iteration
         resp, respPair, q, q_lat, snr, end = self.refill(resp, respPair, startStateCount, transStateCount, q,
@@ -1229,7 +1230,7 @@ def classify_batch(self, x_trains, y_trains, learning=False, it_limit=None, warp
         else:
             # Stopped once without warps: warp the current state and run one more round.
             elbo = elbo_
-            q, q_lat, warp_computed = self.compute_warp_actual_state(x_trains, y_trains, q=q, q_lat=q_lat)
+            q, q_lat, warp_computed, _ = self.compute_warp_actual_state(x_trains, y_trains, q=q, q_lat=q_lat)
 
 
 def _fit_labelled_clusters(self, x_trains, y_trains, resp, q, q_lat, snr, M):
