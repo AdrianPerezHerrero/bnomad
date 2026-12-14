@@ -114,7 +114,8 @@ figures explain that no cluster meets the minimum. Counts use final assignments,
 including ambiguous-label observations, rather than soft responsibility sums.
 
 By default, offline uses `conjugate_batch`, and online schedules use
-`conjugate_sequential`. An explicit batch request online is rejected. Fixed
+`conjugate_sequential`. An explicit batch request runs sequentially online
+(the same conjugate posterior, one observation at a time). Fixed
 affine observations require CPU, one output, final scoring, no warp, no GP
 kernel fitting and a non-legacy LDS update. They use the exact existing affine
 Gaussian likelihood; encoder coordinates are not treated as noiseless states.

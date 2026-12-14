@@ -175,7 +175,7 @@ class ConfigurationTests(unittest.TestCase):
             {'multi_output': MultiOutputConfig(n_outputs=0)},
             {'multi_output': MultiOutputConfig(n_outputs=2, reduce_outputs=True, reduce_outputs_ratio=.01)},
             {'inference': InferenceConfig(schedule='offline', classify=True)},
-            {'inference': InferenceConfig(schedule='online', it_limit=3)},
+            {'inference': InferenceConfig(schedule='offline', minibatch=2)},
             {'inference': InferenceConfig(it_limit=0)},
             {'numerics': NumericalConfig(dtype='float32')}, {'numerics': NumericalConfig(seed=-1)},
             {'alignment': AlignmentConfig(policy='unknown')},
@@ -229,6 +229,24 @@ class ConfigurationTests(unittest.TestCase):
                 states.append(encode(model_state(model)))
             self.assertEqual(*states, name)
 
+
+    def test_online_schedules_ignore_offline_optimizer_options(self):
+        """A recipe switches schedule without editing its offline-only settings."""
+        x, y = recipe().x_basis, waveform_data()[:3]
+        for name in ('online', 'online_fast'):
+            plain = replace(recipe(), inference=InferenceConfig(schedule=name, warp=False, n_explore_steps=2))
+            tuned = replace(plain, dynamics=replace(plain.dynamics, lds_update='conjugate_batch'),
+                            inference=replace(plain.inference, offline_strategy='split_merge', it_limit=3))
+            states = []
+            for config in (plain, tuned):
+                reset_runtime()
+                model = config.build_model()
+                self.assertEqual(model.gpmodels[0][0].lds_update, 'conjugate_sequential')
+                with redirect_stdout(io.StringIO()):
+                    for sample in y:
+                        config.inference.run(model, x, sample)
+                states.append(encode(model_state(model)))
+            self.assertEqual(*states, name)
 
 class SerializedConfigurationCharacterizationTests(unittest.TestCase):
     """Real serialized construction, compared to all frozen inference boundaries."""

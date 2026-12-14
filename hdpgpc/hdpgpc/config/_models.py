@@ -127,6 +127,8 @@ class DynamicsConfig:
     # None selects a schedule-aware prior: 5 offline, 20 online.
     # An integer is always used exactly as supplied.
     free_deg_MNIV: int | None = None
+    # conjugate_batch needs the whole sequence; online schedules apply the same
+    # conjugate posterior one observation at a time (conjugate_sequential).
     lds_update: Literal['conjugate_sequential', 'conjugate_batch',
                         'natural_gradient', 'legacy'] = 'conjugate_sequential'
     lds_scoring: Literal['final', 'historical'] = 'final'
@@ -175,6 +177,11 @@ class InferenceConfig:
     schedule=None means select at the call site, as legacy experiments do.
     One warp flag controls alignment for either inference schedule.
     offline_strategy selects the batch optimizer independently of LDS updates.
+    Options that tune the offline optimizer (offline_strategy, it_limit,
+    n_explore_steps, the candidate-search and split_merge settings) are ignored by
+    the online schedules, so one recipe runs under every schedule. Online-only
+    requests (force_model, minibatch, classify, online_history_limit) are errors
+    offline, because they cannot be honoured there.
     """
     batch: int | None = None
     reestimate_initial_params: bool = False
@@ -411,10 +418,6 @@ def _initialization_options(config, *, schedule=None):
         raise ValueError('Unknown inference schedule')
     if config.inference.online_history_limit is not None and schedule == 'offline':
         raise ValueError('online_history_limit requires an online schedule')
-    if config.dynamics.lds_update == 'conjugate_batch' and schedule != 'offline':
-        raise ValueError('conjugate_batch LDS updates require offline inference')
-    if config.inference.offline_strategy == 'split_merge' and schedule != 'offline':
-        raise ValueError('split_merge strategy requires offline inference')
     if config.hdp.transition_topology == 'left_to_right' and schedule != 'offline':
         raise ValueError('left_to_right currently requires offline split_merge inference')
     result = {'x_basis': config.x_basis, 'verbose': config.verbose}
@@ -422,8 +425,11 @@ def _initialization_options(config, *, schedule=None):
         section = getattr(config, name)
         result.update({f.name: getattr(section, f.name) for f in fields(section)
                        if f.name not in NON_CONSTRUCTOR.get(name, ())})
+    # Schedule-aware resolution of model options whose form depends on the schedule.
     if result['free_deg_MNIV'] is None:
         result['free_deg_MNIV'] = 5 if schedule == 'offline' else 20
+    if schedule != 'offline' and result['lds_update'] == 'conjugate_batch':
+        result['lds_update'] = 'conjugate_sequential'
     from ..alignment import GPAlignment, NoAlignment
     if config.alignment.policy == 'none':
         result['alignment'] = NoAlignment()

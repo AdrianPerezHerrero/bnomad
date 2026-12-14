@@ -154,10 +154,9 @@ def with_fixed_observation_model(config: HDPGPCConfig, model, *,
         config.dynamics, model_type='dynamic', bayesian_params=True,
         A_policy=MatrixPolicyConfig(mode='cluster'),
         Gamma_policy=NoisePolicyConfig(mode='cluster'), lds_scoring='final',
-        lds_update=('conjugate_sequential' if (
-            config.dynamics.lds_update == 'legacy' or
-            (config.dynamics.lds_update == 'conjugate_batch' and
-             config.inference.schedule not in (None, 'offline')))
+        # The affine engine needs a conjugate update; online schedules run
+        # conjugate_batch sequentially (see DynamicsConfig.lds_update).
+        lds_update=('conjugate_sequential' if config.dynamics.lds_update == 'legacy'
                     else config.dynamics.lds_update),
     )
     return replace(

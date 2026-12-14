@@ -48,13 +48,11 @@ def validate_inference(c):
     if (isinstance(c.split_merge_score_rtol, bool) or not isinstance(c.split_merge_score_rtol, Real)
             or not math.isfinite(c.split_merge_score_rtol) or c.split_merge_score_rtol < 0):
         raise ValueError('split_merge_score_rtol must be finite and nonnegative')
-    if c.offline_strategy == 'split_merge' and c.schedule in ('online', 'online_fast'):
-        raise ValueError('split_merge strategy requires offline inference')
     integer(c.it_limit, 'it_limit', 1, optional=True)
+    # Offline optimizer options (strategy, it_limit, ...) are ignored online; online-only
+    # requests cannot be honoured offline.
     if c.schedule == 'offline' and (c.force_model is not None or c.minibatch != 0 or c.classify):
         raise ValueError('force_model/minibatch/classify apply only to online inference')
-    if c.schedule in ('online', 'online_fast') and c.it_limit is not None:
-        raise ValueError('it_limit applies only to offline inference')
 
 
 def validate_numerics(n):
@@ -294,11 +292,8 @@ def validate(c, *, for_build=False):
         raise ValueError('lds_scoring must be final or historical')
     if d.lds_update == 'conjugate_batch' and not d.bayesian_params:
         raise ValueError('conjugate_batch requires Bayesian LDS parameters')
-    if (d.lds_update == 'conjugate_batch'
-            and c.inference.schedule in ('online', 'online_fast')):
-        raise ValueError('conjugate_batch LDS updates require offline inference')
     if (d.lds_update == 'conjugate_batch' and c.inference.warp
-            and a.policy == 'gp_flow'):
+            and a.policy == 'gp_flow' and i.schedule not in ('online', 'online_fast')):
         raise ValueError('conjugate_batch does not support GP-flow input warps')
     if (isinstance(d.lds_step_size, bool) or not isinstance(d.lds_step_size, Real)
             or not math.isfinite(d.lds_step_size) or not 0 < d.lds_step_size <= 1):
