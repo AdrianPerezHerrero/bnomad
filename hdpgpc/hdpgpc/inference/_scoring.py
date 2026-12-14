@@ -132,12 +132,18 @@ def estimate_new(self, t, gpmodel, x_train, y, h=1.0):
     Auxiliary function, reestimate new variational parameters.
 
     """
-    index = t if t >= 0 else None
-    mean_, cov_, C_, Sigma_ = gpmodel.smoother_weighted(x_train, y, h, index=index)
-    # A jump-clock bout start is scored like an initial observation, as in batch scoring.
-    first = len(gpmodel.indexes) == 1 or _bouts.resets(gpmodel, index)
+    # A jump-clock bout start conditions on the cluster prior and is scored like an
+    # initial observation, as in batch scoring.
+    reset = _bouts.resets(gpmodel, t if t >= 0 else None)
+    if reset:
+        mean_, cov_, C_, Sigma_ = gpmodel.smoother_weighted(x_train, y, h, index=t)
+    else:
+        mean_, cov_, C_, Sigma_ = gpmodel.smoother_weighted(x_train, y, h)
+    if len(gpmodel.indexes) == 1 or reset:
+        return gpmodel.log_sq_error(x_train, y, mean=mean_[-1], cov=cov_[-1], C=C_[-1], Sigma=Sigma_[-1],
+                                    i=-1, first=True)
     return gpmodel.log_sq_error(x_train, y, mean=mean_[-1], cov=cov_[-1], C=C_[-1], Sigma=Sigma_[-1],
-                                i=-1, first=first)
+                                i=-1)
 
 
 def compute_q(self, x_train=None, y=None, gpmodels=None, mean=None, cov=None, C=None, Sigma=None, liks=None,
