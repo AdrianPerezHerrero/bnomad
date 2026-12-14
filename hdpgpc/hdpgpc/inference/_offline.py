@@ -1,6 +1,8 @@
 """Native offline fitting, classification and label-conditioned fitting schedules.
 Keep the global/local alternation and mutation order unchanged."""
 
+from typing import NamedTuple
+
 import numpy as np
 from ..model._clusters import synchronize_cluster_slots as _synchronize_cluster_slots
 import math
@@ -244,26 +246,54 @@ def _score_guided_birth_seeds(self, resp, q_simple, q_, q_lat_, f_ind_old, index
     return selected_candidates
 
 
-def fit(self, x_trains, y_trains, it_limit=None, warp=False):
-    """
-    Include the batch of samples received and restimate all the parameters of the
-    full model, including the state-space and the GPS.
-    Parameters
-    ----------
-    x_trains : time indexes of each sample (nxs_samples
-    y_trains : array sample of shape (nxs_samples)
+def _fit_hdp_theta(self, M, transStateCount, startStateCount):
+    """Refit the HDP start/transition posteriors: two rounds of theta and rho/omega updates."""
+    self.reinit_global_params(M, transStateCount, startStateCount)
+    for _ in range(2):
+        self.transTheta, self.startTheta = self._calcThetaFull(self.cond_cuda(transStateCount),
+                                                               self.cond_cuda(startStateCount), M + 1)
+        self.rho, self.omega = self.find_optimum_rhoOmega()
 
-    Returns
-    -------
-    self : returns an instance of self.
+
+def _update_hdp_globals(self, resp, respPair, M):
+    """HDP global update from responsibilities; returns the start and transition counts."""
+    startStateCount = self.cond_cuda(resp[0])
+    transStateCount = self.cond_cuda(self.hdp.transition_counts(respPair))
+    _fit_hdp_theta(self, M, transStateCount, startStateCount)
+    return startStateCount, transStateCount
+
+
+def _update_hdp_after_step(self, resp, respPair, M):
+    """HDP global update after a local step.
+
+    Returns start counts, transition counts and the log transition matrix; in
+    independent-mixture mode the transition counts are zero and every row is the
+    same mixture-weight vector.
     """
-    # # Redefine HDP hyperparams for batch inclusion
+    resp, respPair = torch.clone(resp), torch.clone(respPair)
+    if self.hmm_switch:
+        startStateCount, transStateCount = _update_hdp_globals(self, resp, respPair, M)
+        return startStateCount, transStateCount, self.hdp.stored_log_transitions(M, self.transTheta)
+    startStateCount = resp.sum(dim=0)
+    transStateCount = torch.zeros((M + 1, M + 1), device=resp.device, dtype=resp.dtype)
+    self.hdp.update_iid_weights(resp)
+    return startStateCount, transStateCount, self.hdp.iid_log_transitions(M)
+
+
+def fit(self, x_trains, y_trains, it_limit=None, warp=False):
+    """Fit the full model (HDP, LDS and emissions) to a batch with the legacy offline schedule.
+
+    Each iteration runs the local step (variational_local_terms_batch: one reallocation or
+    birth proposal, then refinement), refits the HDP global parameters and evaluates the
+    ELBO. It stops at ``it_limit`` iterations, at ``max_models`` clusters, when more than one
+    cluster slot is empty, or when responsibilities and ELBO converge with no accepted
+    reallocation or birth.
+
+    x_trains : observation grids, shape (n_samples, points, 1)
+    y_trains : observations, shape (n_samples, points, outputs)
+    """
     if getattr(self, 'transition_topology', 'ergodic') != 'ergodic':
         raise ValueError('Ordered topology requires offline split_merge, not the legacy optimizer')
-    # self.gamma = 0.1
-    # self.transAlpha = 0.1
-    # self.startAlpha = 0.1
-    # self.kappa = 0.0
     self.warp = _alignment.configured(self).enabled(warp)
     _log(self, "------ HDP Hyperparameters ------", flush=True)
     _log(self, "gamma: " + str(self.gamma))
@@ -275,7 +305,6 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False):
         y_trains = self.reduce_num_outputs(y_trains)
     n_samples = np.array(y_trains).shape[0]
     n_outputs = np.array(y_trains).shape[2]
-    t = self.T
     self.T = self.T + n_samples
     # Compute SNR to ponderate q on each lead.
     self.compute_snr_ini(y_trains)
@@ -288,9 +317,6 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False):
     # original observations for a later learning append.
     self.y_train = y_trains
     iteration = 0
-    reparam = True
-    # Start loop of EM
-    elbo = -np.inf
     resp = self.cond_cuda(torch.zeros((n_samples, M)))
     resp[:, 0] = resp[:, 0] + 1.0
     respPair = hard_pairs(resp)
@@ -298,7 +324,6 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False):
     q_lat = self.cond_cuda(torch.zeros((n_samples, M, n_outputs)))
     snr = self.snr_norm
     y_trains_w = torch.clone(y_trains)
-    warp_computed = False
     previous_elbo = None
     previous_resp = previous_pair = None
     # Initial estimation of full group and conditioning the covariance matrices.
@@ -312,16 +337,11 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False):
                                                          snr)
         M = self.M
         if resp.shape[1] == 1:
-            startStateCount = self.cond_cuda(resp[0])
-            transStateCount = self.cond_cuda(self.hdp.transition_counts(respPair))
             if self.hmm_switch:
-                self.reinit_global_params(M, transStateCount, startStateCount)
-                nIters = 2
-                for giter in range(nIters):
-                    self.transTheta, self.startTheta = self._calcThetaFull(self.cond_cuda(transStateCount),
-                                                                           self.cond_cuda(startStateCount), M + 1)
-                    self.rho, self.omega = self.find_optimum_rhoOmega()
+                startStateCount, transStateCount = _update_hdp_globals(self, resp, respPair, M)
             else:
+                startStateCount = self.cond_cuda(resp[0])
+                transStateCount = self.cond_cuda(self.hdp.transition_counts(respPair))
                 self.hdp.update_iid_weights(resp)
         if end:
             break
@@ -331,145 +351,116 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False):
         self._birth_iteration = iteration + 1
         self._proposal_iteration = iteration
         _log(self, f'\n=== Offline iteration {iteration + 1} ===', flush=True)
-        resp, respPair, q, q_lat, snr, y_trains_w, reallocate = self.variational_local_terms_batch(M, x_trains,
-                                                                                                   y_trains,
-                                                                                                   y_trains_w,
-                                                                                                   self.transTheta,
-                                                                                                   self.startTheta,
-                                                                                                   resp, respPair,
-                                                                                                   q, q_lat, snr,
-                                                                                                   reallocate)
+        resp, respPair, q, q_lat, snr, y_trains_w, reallocate = self.variational_local_terms_batch(
+            M, x_trains, y_trains, y_trains_w, self.transTheta, self.startTheta, resp, respPair, q, q_lat, snr,
+            reallocate)
         if self.observation_scope == 'shared' or self.transition_policies:
-            self.update_shared_observation(resp)
-            point_warp = (self.warp and getattr(
-                self.alignment, 'supports_batch_lds_input_warp', False))
-            if point_warp:
-                y_trains_w, x_w, liks = self.warp_batch_by_resp_amtgp_cached(
-                    x_trains=x_trains, y_trains=y_trains, resp_temp=resp,
-                    f_ind_old=self.f_ind_old)
-                self.x_w, self.y_w, self.liks = x_w, y_trains_w, liks
-            for output, models in enumerate(self.gpmodels):
-                for cluster, emission in enumerate(models[:resp.shape[1]]):
-                    if emission.indexes:
-                        observations = (y_trains_w[:, :, [output], cluster]
-                                        if y_trains_w.ndim == 4 else y_trains_w[:, :, [output]])
-                        grids = (_flow_inputs(self, x_trains, self.x_w, output, cluster)
-                                 if point_warp else x_trains)
-                        score = emission.compute_sq_err_all(grids, observations)
-                        q[:, cluster, output] = (_flow_score(
-                            self, emission, score, y_trains, output, cluster)
-                            if point_warp else score)
-                        if self.transition_policies:
-                            q_lat[:, cluster, output] = emission.compute_q_lat_all(grids)
+            y_trains_w = _rescore_shared_observation(self, x_trains, y_trains, y_trains_w, resp, q, q_lat)
         birth_accepted = resp.shape[1] > M
         if birth_accepted:
             self.M = M + 1
             M = self.M
-        resp__ = torch.clone(resp)
-        respPair__ = torch.clone(respPair)
-        # Update HDP variational params.
-        if self.hmm_switch:
-            startStateCount = self.cond_cuda(resp__[0])
-            transStateCount = self.cond_cuda(self.hdp.transition_counts(respPair__))
-            self.reinit_global_params(M, transStateCount, startStateCount)
-            nIters = 2
-            for giter in range(nIters):
-                self.transTheta, self.startTheta = self._calcThetaFull(self.cond_cuda(transStateCount),
-                                                                       self.cond_cuda(startStateCount), M + 1)
-                self.rho, self.omega = self.find_optimum_rhoOmega()
-            transPi = self.hdp.stored_log_transitions(M, self.transTheta)
-        else:
-            startStateCount = resp__.sum(dim=0)
-            transStateCount = torch.zeros((M + 1, M + 1), device=resp.device,
-                                          dtype=resp.dtype)
-            self.hdp.update_iid_weights(resp__)
-            transPi = self.hdp.iid_log_transitions(M)
-
-        # Update transition matrix (identical rows in independent-mixture mode).
-        self.trans_A = transPi
+        startStateCount, transStateCount, self.trans_A = _update_hdp_after_step(self, resp, respPair, M)
         resp_group = torch.sum(resp, dim=0).detach().cpu().tolist()
         if self.progress and not self.verbose:
             print(f"Iteration {iteration + 1}: responsibilities="
                   f"{[round(float(value), 2) for value in resp_group]}", flush=True)
             if birth_accepted:
                 print(f"Iteration {iteration + 1}: created cluster {self.M}", flush=True)
-        # Compute ELBO and start steps of EM
-        # TODO: adapt this option to full cuda implementation.
-        if self.T > 1:
-            elbo_ = self.calcELBO_NonlinearTerms(resp=self.cond_to_numpy(self.cond_cpu(resp)),
-                                                 respPair=self.cond_to_numpy(self.cond_cpu(respPair)))
-            q_obs, elbo_lin = self.compute_q_elbo(resp, respPair, self.weight_mean(q), self.weight_mean(q_lat),
-                                                  self.gpmodels, self.M, snr='saved', post=False,
-                                                  birth_score=False)
-            elbo_ = elbo_ + elbo_lin + q_obs
-            birth_search_complete = self._iteration_birth_search_complete
-            reallocation_accepted = self._iteration_reallocation_accepted
-            converged = _offline_converged(
-                previous_resp, resp, previous_pair, respPair, previous_elbo, elbo_,
-                reallocation_accepted=reallocation_accepted, birth_accepted=birth_accepted)
-            if self.verbose:
-                delta = "n/a" if previous_elbo is None else f"{(elbo_ - previous_elbo).item():+.6g}"
-                proposed = getattr(self, '_iteration_birth_candidates', [])
-                print(f"Iteration {iteration + 1}: clusters={self.M}, "
-                      f"responsibility sums={resp_group}, "
-                      f"proposed birth samples (1-based)={[i + 1 for i in proposed]}, "
-                      f"birth_accepted={birth_accepted}, "
-                      f"reallocation_accepted={reallocation_accepted}, "
-                      f"birth_search_complete={birth_search_complete}, "
-                      f"converged={converged}, "
-                      f"ELBO={elbo_.item():.6g}, delta_ELBO={delta}", flush=True)
-            previous_elbo = elbo_.detach().clone()
-            previous_resp = resp.detach().clone()
-            previous_pair = respPair.detach().clone()
-            del self._iteration_birth_candidates
-            del self._iteration_birth_search_complete
-            del self._iteration_reallocation_accepted
-            iteration = iteration + 1
-            # Keep classification/continuation state even when a configured
-            # iteration or cluster limit ends this fit immediately.
-            self.q_last, self.q_lat_last, self.snr_last = q, q_lat, snr
-            self.startStateCount_last, self.transStateCount_last = startStateCount, transStateCount
-            self.resp_last, self.respPair_last = resp, respPair
-            self.elbo_last = elbo_
-            if it_limit is not None and iteration >= it_limit:
-                _log(self, 'Stopping offline inference: configured iteration limit reached.')
-                self.train_elbo.append(elbo_)
-                self.resp_assigned.append(torch.argmax(resp, dim=1))
-                break
-            if self.max_models is not None and self.M >= self.max_models:
-                _log(self, 'Stopping offline inference: configured cluster limit reached.')
-                self.train_elbo.append(elbo_)
-                self.resp_assigned.append(torch.argmax(resp, dim=1))
-                break
-            resp_group = torch.sum(resp, dim=0)
-            self.train_elbo.append(elbo_)
-            self.resp_assigned.append(torch.argmax(resp, axis=1))
-            self.q.append(q)
-            if torch.where(resp_group == 0.0)[0].shape[0] > 1.0 or converged:
-                _log(self, 'Stopping offline inference: responsibilities and ELBO converged '
-                     'without an accepted reallocation or birth.' if converged else
-                     'Stopping offline inference: multiple empty cluster slots.')
-                break
-            else:
-                elbo = elbo_
-        else:
+        if self.T <= 1:
             break
+        # TODO: adapt this option to full cuda implementation.
+        elbo_ = self.calcELBO_NonlinearTerms(resp=self.cond_to_numpy(self.cond_cpu(resp)),
+                                             respPair=self.cond_to_numpy(self.cond_cpu(respPair)))
+        q_obs, elbo_lin = self.compute_q_elbo(resp, respPair, self.weight_mean(q), self.weight_mean(q_lat),
+                                              self.gpmodels, self.M, snr='saved', post=False,
+                                              birth_score=False)
+        elbo_ = elbo_ + elbo_lin + q_obs
+        birth_search_complete = self._iteration_birth_search_complete
+        reallocation_accepted = self._iteration_reallocation_accepted
+        converged = _offline_converged(
+            previous_resp, resp, previous_pair, respPair, previous_elbo, elbo_,
+            reallocation_accepted=reallocation_accepted, birth_accepted=birth_accepted)
+        if self.verbose:
+            delta = "n/a" if previous_elbo is None else f"{(elbo_ - previous_elbo).item():+.6g}"
+            proposed = getattr(self, '_iteration_birth_candidates', [])
+            print(f"Iteration {iteration + 1}: clusters={self.M}, "
+                  f"responsibility sums={resp_group}, "
+                  f"proposed birth samples (1-based)={[i + 1 for i in proposed]}, "
+                  f"birth_accepted={birth_accepted}, "
+                  f"reallocation_accepted={reallocation_accepted}, "
+                  f"birth_search_complete={birth_search_complete}, "
+                  f"converged={converged}, "
+                  f"ELBO={elbo_.item():.6g}, delta_ELBO={delta}", flush=True)
+        previous_elbo = elbo_.detach().clone()
+        previous_resp = resp.detach().clone()
+        previous_pair = respPair.detach().clone()
+        del self._iteration_birth_candidates
+        del self._iteration_birth_search_complete
+        del self._iteration_reallocation_accepted
+        iteration = iteration + 1
+        # Keep classification/continuation state even when a configured
+        # iteration or cluster limit ends this fit immediately.
+        self.q_last, self.q_lat_last, self.snr_last = q, q_lat, snr
+        self.startStateCount_last, self.transStateCount_last = startStateCount, transStateCount
+        self.resp_last, self.respPair_last = resp, respPair
+        self.elbo_last = elbo_
+        self.train_elbo.append(elbo_)
+        self.resp_assigned.append(torch.argmax(resp, dim=1))
+        if it_limit is not None and iteration >= it_limit:
+            _log(self, 'Stopping offline inference: configured iteration limit reached.')
+            break
+        if self.max_models is not None and self.M >= self.max_models:
+            _log(self, 'Stopping offline inference: configured cluster limit reached.')
+            break
+        self.q.append(q)
+        if converged:
+            _log(self, 'Stopping offline inference: responsibilities and ELBO converged '
+                 'without an accepted reallocation or birth.')
+            break
+        if torch.where(torch.sum(resp, dim=0) == 0.0)[0].shape[0] > 1.0:
+            _log(self, 'Stopping offline inference: multiple empty cluster slots.')
+            break
+
+
+def _rescore_shared_observation(self, x_trains, y_trains, y_trains_w, resp, q, q_lat):
+    """Refit the shared observation model and rescore every fitted cluster in place.
+
+    Returns the (possibly re-warped) observations for the next iteration."""
+    self.update_shared_observation(resp)
+    point_warp = (self.warp and getattr(
+        self.alignment, 'supports_batch_lds_input_warp', False))
+    if point_warp:
+        y_trains_w, x_w, liks = self.warp_batch_by_resp_amtgp_cached(
+            x_trains=x_trains, y_trains=y_trains, resp_temp=resp,
+            f_ind_old=self.f_ind_old)
+        self.x_w, self.y_w, self.liks = x_w, y_trains_w, liks
+    for output, models in enumerate(self.gpmodels):
+        for cluster, emission in enumerate(models[:resp.shape[1]]):
+            if emission.indexes:
+                observations = (y_trains_w[:, :, [output], cluster]
+                                if y_trains_w.ndim == 4 else y_trains_w[:, :, [output]])
+                grids = (_flow_inputs(self, x_trains, self.x_w, output, cluster)
+                         if point_warp else x_trains)
+                score = emission.compute_sq_err_all(grids, observations)
+                q[:, cluster, output] = (_flow_score(
+                    self, emission, score, y_trains, output, cluster)
+                    if point_warp else score)
+                if self.transition_policies:
+                    q_lat[:, cluster, output] = emission.compute_q_lat_all(grids)
+    return y_trains_w
 
 
 def variational_local_terms_batch(self, M, x_trains, y_trains, y_trains_w, transTheta, startTheta, resp, respPair,
                                   q, q_lat, snr, reallocate):
+    """One local step of the offline schedule.
+
+    When the partition can change (a single cluster, an occupied newest slot or an
+    unfitted first emission), estimate_q_first tries a reallocation or a birth. Unless
+    that proposal ended the step, estimate_q_all then alternates assignments and refits
+    until two consecutive scores agree to rtol 1e-5 or the round counter reaches 10.
+    Returns ``(resp, respPair, q, q_lat, snr, y_trains_w, reallocate)``.
     """
-    Compute variational terms of the SLDS for a batch of examples. Iterates over q_first and q_all until convergence is reached.
-    Parameters
-    ----------
-    y : vector double
-        observation vector (or warped versions).
-    liks : vector, optional
-        likelihoods of the warpings.
-    """
-    # Parameters of model
-    t = self.T - 1
-    # Compute the initial values
     if transTheta is None:
         transTheta = self.transTheta
     if startTheta is None:
@@ -477,7 +468,6 @@ def variational_local_terms_batch(self, M, x_trains, y_trains, y_trains_w, trans
     transPi = (self.hdp.batch_log_transitions(M, transTheta) if self.hmm_switch
                else self.hdp.iid_log_transitions(M + 1))
     self.trans_A = transPi
-    # Calculate LOG of start state prob vector
     startPi = (self.hdp.batch_log_start(M, startTheta) if self.hmm_switch
                else self.hdp.expected_log_iid_weights(M + 1))
     i = 0
@@ -489,17 +479,12 @@ def variational_local_terms_batch(self, M, x_trains, y_trains, y_trains_w, trans
                                      startPi=startPi, transPi=transPi, reallocate_=reallocate, reparam=reparam)
         if reallocate and resp.shape[1] != M:
             return resp, respPair, q, q_lat, snr, y_trains_w, reallocate
-        if resp.shape[1] > self.M:
-            q_bas, elbo_bas = self.compute_q_elbo(resp, respPair, self.weight_mean(q), self.weight_mean(q_lat),
-                                                  self.gpmodels, self.M, snr='saved', post=True)
-        else:
-            q_bas, elbo_bas = self.compute_q_elbo(resp, respPair, self.weight_mean(q), self.weight_mean(q_lat),
-                                                  self.gpmodels, self.M, snr='saved', post=False)
+        q_bas, elbo_bas = _score(self, _Fit(resp, respPair, q, q_lat, 'saved'), self.gpmodels, self.M,
+                                 post=resp.shape[1] > self.M)
         i = i + 1
         _log(self, "First resp: " + str(torch.sum(resp, dim=0).int().cpu().numpy()))
     else:
-        q_bas, elbo_bas = self.compute_q_elbo(resp, respPair, self.weight_mean(q), self.weight_mean(q_lat),
-                                              self.gpmodels, self.M, snr='saved', post=False)
+        q_bas, elbo_bas = _score(self, _Fit(resp, respPair, q, q_lat, 'saved'), self.gpmodels, self.M, post=False)
         _log(self, "Not first estimated q.")
     q_def__, elbo_def__ = torch.clone(q_bas), torch.clone(elbo_bas)
     if not reallocate:
@@ -516,574 +501,448 @@ def variational_local_terms_batch(self, M, x_trains, y_trains, y_trains_w, trans
             self.gpmodels = gpmodels
             if resp.shape[1] != M:
                 return resp, respPair, q, q_lat, snr, y_trains_w, True
-            if resp.shape[1] > self.M:
-                q_post, elbo_post = self.compute_q_elbo(resp, respPair, self.weight_mean(q),
-                                                        self.weight_mean(q_lat), self.gpmodels, self.M, snr='saved',
-                                                        post=True)
-            else:
-                q_post, elbo_post = self.compute_q_elbo(resp, respPair, self.weight_mean(q),
-                                                        self.weight_mean(q_lat), self.gpmodels, self.M, snr='saved',
-                                                        post=False)
-            score_name = "birth_score_change" if self.birth_lds_kl_per_dimension else "ELBO_reduction"
-            _log(self, score_name + ": " + str(((q_post + elbo_post) - (q_bas + elbo_bas)).item()))
-            if (torch.isclose(q_bas + elbo_bas, q_post + elbo_post, rtol=1e-5) and i > 0) or i == 10:  # or reparam:
-                if not reparam:
-                    reparam = True
-                else:
-                    break
+            q_post, elbo_post = _score(self, _Fit(resp, respPair, q, q_lat, 'saved'), self.gpmodels, self.M,
+                                       post=resp.shape[1] > self.M)
+            _log(self, _score_name(self) + ": " + str(((q_post + elbo_post) - (q_bas + elbo_bas)).item()))
+            if (torch.isclose(q_bas + elbo_bas, q_post + elbo_post, rtol=1e-5) and i > 0) or i == 10:
+                break
             q_bas = q_post
             elbo_bas = elbo_post
             i = i + 1
-    # q_obs = torch.sum(torch.sum(q_)).item()/len(y_trains)
-    # self.update_initial_sigma()
     return resp, respPair, q, q_lat, snr, y_trains_w, reallocate
 
 
+# ---------------------------------------------------------------------------
+# Proposal search of the legacy offline schedule (estimate_q_first).
+#
+# A proposal is a candidate partition (responsibilities) with its refitted
+# emissions and per-observation scores. It is built by re-running the HMM
+# messages on cheap scores, refitting only the clusters whose responsibilities
+# changed, refining with estimate_q_all and then comparing its score with the
+# current model. The helpers below keep the original order, arguments and
+# keyword form of every model and emission call, so the inference traces and
+# the numerical results are unchanged.
+# ---------------------------------------------------------------------------
+class _Data(NamedTuple):
+    """Observations and fixed HDP log-probabilities for one proposal round."""
+    x: torch.Tensor
+    y: torch.Tensor
+    start: torch.Tensor  # log start-state probabilities
+    trans: torch.Tensor  # log transition probabilities
+    reparam: bool
+
+
+class _Warp(NamedTuple):
+    """Observations warped towards every candidate cluster, warp offsets and warp log-likelihoods."""
+    y: torch.Tensor
+    x: torch.Tensor
+    liks: torch.Tensor
+
+
+class _Fit(NamedTuple):
+    """A partition and the per-observation, per-cluster, per-output scores under it."""
+    resp: torch.Tensor
+    pair: torch.Tensor
+    q: torch.Tensor
+    q_lat: torch.Tensor
+    snr: object  # tensor, or 'saved' to use the model's stored SNR
+
+
+def _score_name(self):
+    return "birth_score_change" if self.birth_lds_kl_per_dimension else "ELBO_reduction"
+
+
+def _score(self, fit, gpmodels, M, *, post):
+    """Objective of a partition: observation score and the remaining ELBO terms."""
+    snr = None if isinstance(fit.snr, str) else fit.snr
+    return self.compute_q_elbo(fit.resp, fit.pair, self.weight_mean(fit.q, snr),
+                               self.weight_mean(fit.q_lat, snr), gpmodels, M,
+                               snr=fit.snr, post=post)
+
+
+def _assign(self, scores, startPi, transPi):
+    """Forward-backward responsibilities and pair responsibilities for output-weighted scores."""
+    q_norm, _ = self.LogLik(scores)
+    alpha, beta, margprob = assignment_messages(self, startPi, transPi, q_norm)
+    resplog, _ = self.LogLik(state_log_weights(alpha, beta, margprob), axis=1)
+    pairlog, _ = self.LogLik(self.coupled_state_coef(alpha, beta, transPi, q_norm, margprob), axis=1)
+    return from_log_marginals(self, resplog, pairlog)
+
+
+def _sort_by_mass(resp, resp_pair):
+    """Order cluster columns by decreasing responsibility mass; also return that order."""
+    reorder = torch.argsort(torch.sum(resp, axis=0), descending=True)
+    return resp[:, reorder], resp_pair[:, reorder, :][:, :, reorder], reorder
+
+
+def _reset(gp, **lds_options):
+    """Clear a fitted emission so it can be refitted from scratch."""
+    if gp.fitted:
+        gp.reinit_LDS(save_last=False, **lds_options)
+        gp.reinit_GP(save_last=False)
+    return gp
+
+
+def _score_observations(self, gp, data, warp, output, source):
+    """Score every observation under ``gp`` as candidate ``source``, with flow and warp terms."""
+    q = gp.compute_sq_err_all(_flow_inputs(self, data.x, warp.x, output, source),
+                              warp.y[:, :, [output], source])
+    return _flow_score(self, gp, q, data.y, output, source) + warp.liks[:, source, output]
+
+
+def _refit_and_score(self, gp, data, warp, weights, output, source, **seeds):
+    """Refit ``gp`` on the weighted observations; return emission score, latent score and SNR."""
+    q, q_lat = _fit_emission(self, gp, data.x, warp.y[:, :, [output], source], weights, warp.x,
+                             output, source, **seeds, snr=self.snr_norm[:, output])
+    q = _flow_score(self, gp, q, data.y, output, source) + warp.liks[:, source, output]
+    return q, q_lat, self.compute_snr(warp.y[:, :, output, source], gp)
+
+
+def _fit_first_cluster(self, data, warp, resp, q, q_lat, M):
+    """Fit cluster 0 on every observation; write its scores into ``q``/``q_lat`` and return the SNR."""
+    snr = torch.zeros(data.y.shape[0], M, self.n_outputs)
+    for ld in range(self.n_outputs):
+        if not self.share_gp or ld == 0:
+            gp = self.create_gp_default()
+        else:
+            gp = _reset(self.gpmodel_deepcopy(self.gpmodels[ld - 1][0]), warm_start=False)
+        q[:, 0, ld], q_lat[:, 0, ld], snr[:, 0, ld] = _refit_and_score(self, gp, data, warp, resp[:, 0], ld, 0)
+        self.gpmodels[ld][0] = gp
+    return snr
+
+
+def _cluster_members(self, resp, M):
+    """Observations owned by each cluster (the emission's own record under hard assignments)."""
+    members = []
+    for m in range(M):
+        owned = (torch.tensor(self.gpmodels[0][m].indexes, device=resp.device).long()
+                 if self.hard_assignments else _owned_indices(resp, m).long())
+        members.append(owned if owned.shape[0] != 0 else _owned_indices(resp, m).long())
+    return members
+
+
+def _representer_scores(self, data, warp, members, representers, q, M):
+    """Score observations against each cluster conditioned only on its representer observation."""
+    scores = torch.clone(q)
+    for ld in range(self.n_outputs):
+        for m in range(M):
+            gp = _reset(self.gpmodel_deepcopy(self.gpmodels[ld][m]))
+            if len(members[m]) > 0:
+                seed = representers[m]
+                gp.include_weighted_sample(0, data.x[seed], data.x[seed], data.y[seed, :, [ld]], h=1.0)
+            scores[:, m, ld] = _score_observations(self, gp, data, warp, ld, m)
+    return scores
+
+
+def _refit_proposal(self, data, warp, previous_resp, resp, reorder, q, q_lat, snr, seeds, kept, newborn=None):
+    """Emissions of a reordered proposal; its scores are written into ``q``, ``q_lat`` and ``snr``.
+
+    Proposal cluster ``m`` comes from slot ``reorder[m]``. An unchanged cluster keeps its
+    emission and copies its scores from ``kept`` (``q``, ``q_lat`` or None, ``snr``). A changed
+    cluster is refitted from a reset copy, warm scores taken from ``seeds``. When given,
+    ``newborn = (slot, make)`` builds the new cluster's emission with ``make(output)``.
+    """
+    seed_q, seed_q_lat = seeds
+    kept_q, kept_q_lat, kept_snr = kept
+    gpmodels = [[] for _ in range(self.n_outputs)]
+    for ld in range(self.n_outputs):
+        for m in range(len(reorder)):
+            source = reorder[m]
+            if newborn is not None and source == newborn[0]:
+                gp, refit = newborn[1](ld), True
+            elif not torch.allclose(previous_resp[:, source], resp[:, m]):
+                gp, refit = _reset(self.gpmodel_deepcopy(self.gpmodels[ld][source])), True
+            else:
+                gp, refit = self.gpmodels[ld][source], False
+            if refit:
+                q[:, m, ld], q_lat[:, m, ld], snr[:, m, ld] = _refit_and_score(
+                    self, gp, data, warp, resp[:, m], ld, source,
+                    q=seed_q[:, source, ld], q_lat=seed_q_lat[:, source, ld])
+            else:
+                q[:, m, ld] = torch.clone(kept_q[:, source, ld])
+                if kept_q_lat is not None:
+                    q_lat[:, m, ld] = torch.clone(kept_q_lat[:, source, ld])
+                snr[:, m, ld] = torch.clone(kept_snr[:, source, ld])
+            gpmodels[ld].append(gp)
+    return gpmodels
+
+
+def _refine(self, M, data, y_w, proposal, gpmodels, score, incumbent, *, limit, score_post, **options):
+    """Alternate assignments and refits (estimate_q_all) until the proposal's score settles.
+
+    Stops when two consecutive scores agree to rtol 1e-5 or after ``limit`` rounds.
+    Returns ``(proposal, gpmodels, y_w, previous_score, deleted)``; ``deleted`` means
+    refinement removed a cluster, which ends this proposal.
+    """
+    q_def, elbo_def = incumbent
+    q_bas, elbo_bas = score
+    step = 0
+    while True:
+        resp, pair, q, q_lat, snr, y_w, gpmodels = self.estimate_q_all(
+            M, x_trains=data.x, y_trains=data.y, y_trains_w_=y_w, resp=proposal.resp,
+            respPair=proposal.pair, q_=proposal.q, q_lat_=proposal.q_lat, snr_=proposal.snr,
+            startPi=data.start, transPi=data.trans, q_def=q_def, elbo_def=elbo_def,
+            gpmodels=gpmodels, reparam=data.reparam, **options)
+        proposal = _Fit(resp, pair, q, q_lat, snr)
+        if resp.shape[1] != M:
+            return proposal, gpmodels, y_w, (q_bas, elbo_bas), True
+        q_post, elbo_post = _score(self, proposal, gpmodels, M, post=score_post)
+        _log(self, _score_name(self) + ": " + str(((q_post + elbo_post) - (q_bas + elbo_bas)).item()))
+        if (torch.isclose(q_bas + elbo_bas, q_post + elbo_post, rtol=1e-5) and step > 0) or step == limit:
+            return proposal, gpmodels, y_w, (q_bas, elbo_bas), False
+        q_bas, elbo_bas = q_post, elbo_post
+        step += 1
+
+
+def _try_emergency_deletion(self, current, proposal, gpmodels, proposal_score, y_w, warp, reorder,
+                            representers):
+    """Accept a proposal that leaves its last cluster empty by deleting that cluster, if it scores better."""
+    _log(self, ">>> Possible emergency reallocation. Prev ----")
+    q_bas, elbo_bas = _score(self, current, self.gpmodels, self.M, post=False)
+    if (_reallocation_improves(q_bas + elbo_bas, proposal_score[0] + proposal_score[1])
+            and not torch.count_nonzero(proposal.resp[:, -1])):
+        _log(self, "Emergency reallocation and removing last group.")
+        resp, pair, q, q_lat, snr, y_w, _ = _commit_emergency_deletion(
+            self, proposal.resp, proposal.pair, proposal.q, proposal.q_lat, proposal.snr,
+            gpmodels, y_w, warp.x, warp.liks, reorder, representers)
+        return resp, pair, q, q_lat, snr, y_w, True
+    _log(self, "Bad estimation")
+    return None
+
+
+def _best_scoring_representers(resp, scores, template):
+    """For each cluster, its best-scoring MAP-owned observation not already used by an earlier cluster."""
+    representers = torch.full_like(template, -1)
+    used = set()
+    for k in range(resp.shape[1]):
+        owned = _owned_indices(resp, k)
+        ranked = owned[torch.argsort(scores[owned, k], descending=True)]
+        chosen = next((int(index.item()) for index in ranked if int(index.item()) not in used), None)
+        if chosen is None:  # every owned observation already represents another cluster
+            chosen = int(ranked[0].item())
+        representers[k] = chosen
+        used.add(chosen)
+    return representers
+
+
+def _commit(self, proposal, gpmodels, reorder, y_w, warp, representer_scores, representers,
+            birth_source=None):
+    """Make an accepted proposal the live model state; return its reordered warped observations."""
+    self.gpmodels = gpmodels
+    _synchronize_cluster_slots(self, reorder, gpmodels)
+    self.x_w = warp.x[:, :, :, reorder]
+    self.liks = warp.liks[:, reorder, :]
+    y_w = y_w[:, :, :, reorder]
+    self.y_w = y_w
+    self.y_train = self.select_assigned_warp(y_w, proposal.resp)
+    scores = self.weight_mean(representer_scores, proposal.snr)
+    if self.offline_representer_selection == 'fixed':
+        self.f_ind_old = _fixed_representers(proposal.resp, scores, representers, reorder,
+                                             birth_source=birth_source)
+    else:
+        self.f_ind_old = _best_scoring_representers(proposal.resp, scores, representers)
+    self.snr_norm = self.normalize_snr(proposal.snr)
+    return y_w
+
+
+def _try_reallocation(self, M, data, warp, current, representer_scores, representers):
+    """Reassign observations among the existing clusters from their representer scores.
+
+    Returns the estimate_q_first result when the reallocation, or an emergency
+    deletion of a cluster it empties, is accepted; otherwise None.
+    """
+    q_aux, snr_aux = torch.clone(representer_scores), torch.clone(current.snr)
+    if torch.sum(current.resp, dim=0)[-1] == 0:
+        q_aux[:, -1, :] = torch.zeros_like(q_aux[:, -1, :]) + torch.min(q_aux) * 2.0
+        snr_aux[:, -1, :] = torch.zeros_like(snr_aux[:, -1, :]) + torch.min(snr_aux) * 2.0
+    resp, pair, reorder = _sort_by_mass(*_assign(self, self.weight_mean(q_aux, snr_aux), data.start, data.trans))
+    q, q_lat = torch.clone(current.q), torch.clone(current.q_lat)
+    gpmodels = _refit_proposal(self, data, warp, current.resp, resp, reorder, q, q_lat, snr_aux,
+                               seeds=(q, q_lat), kept=(current.q, None, current.snr))
+    proposal = _Fit(resp, pair, q, q_lat, snr_aux)
+    score = _score(self, proposal, gpmodels, M, post=False)
+    incumbent = _score(self, current, self.gpmodels, M, post=False)
+    proposal, gpmodels, y_w, score, deleted = _refine(self, M, data, warp.y, proposal, gpmodels, score,
+                                                      incumbent, limit=20, score_post=False, post=False)
+    if deleted:
+        return (*proposal, y_w, True)
+    _log(self, ">>> Prev -------")
+    q_bas, elbo_bas = _score(self, current, self.gpmodels, M, post=False)
+    _log(self, ">>> Post -------")
+    q_post, elbo_post = _score(self, proposal, gpmodels, M, post=False)
+    if not torch.all(_cluster_occupied(self, proposal.resp)):
+        return _try_emergency_deletion(self, current, proposal, gpmodels, score, y_w, warp, reorder,
+                                       representers)
+    if q_bas < q_post and not _reallocation_improves(q_bas + elbo_bas, q_post + elbo_post):
+        _log(self, "Possibly better q_obs but worse elbo.")
+    if not _reallocation_improves(q_bas + elbo_bas, q_post + elbo_post):
+        _log(self, "Not reallocating, trying to generate new group.")
+        return None
+    _log(self, "Reallocating beats into existing groups.")
+    if hasattr(self, '_iteration_reallocation_accepted'):
+        self._iteration_reallocation_accepted = True
+    y_w = _commit(self, proposal, gpmodels, reorder, y_w, warp, representer_scores, representers)
+    return (*proposal, y_w, True)
+
+
+def _birth_seeds(self, current, representer_scores, representers, members, M):
+    """Observations at which to seed a new cluster, from the configured candidate search."""
+    from ._proposal_quotas import canonical_name
+    mode = canonical_name(getattr(self, 'offline_candidate_search', 'combined'))
+    original = (_score_guided_birth_seeds(self, current.resp, representer_scores, current.q, current.q_lat,
+                                          representers, members, M)
+                if mode in ('score_guided', 'combined') or self._offline_proposal_geometry is None else [])
+    selected = _proposal_search.birth_seeds(self, current.resp, current.q_lat, current.snr, representers,
+                                            original_seeds=original)
+    return original if selected is None else selected
+
+
+def _try_birth(self, M, data, current, seeded, widened, representers, seed, parent, progress,
+               baseline_warp_results):
+    """Propose a new cluster (slot ``M - 1``) seeded at observation ``seed`` taken from ``parent``.
+
+    ``seeded`` and ``widened`` hold the representer scores and the current scores with an
+    empty slot for the newborn. Returns the estimate_q_first result when the birth, or an
+    emergency deletion, is accepted; otherwise None.
+    """
+    beat = int(seed.item())
+    representers = representers.clone()
+    representers[-1] = seed
+    seed_scores = torch.clone(seeded.q)
+    birth_record = None
+    warp = _Warp(*self.warp_batch_by_resp_amtgp_cached(
+        x_trains=data.x, y_trains=data.y, resp_temp=seeded.resp, f_ind_old=representers))
+    q, q_lat, snr = torch.clone(seeded.q), torch.clone(seeded.q_lat), torch.clone(seeded.snr)
+    kept = (torch.clone(widened.q), torch.clone(widened.q_lat), torch.clone(widened.snr))
+    _log(self, f'Exploring step {progress}: trying to divide cluster {int(parent)} with beat {int(seed)}',
+         flush=True)
+    for ld in range(self.n_outputs):
+        gp = _reset(self.gpmodel_deepcopy(self.gpmodels[ld][parent]), warm_start=False)
+        gp.include_weighted_sample(0, data.x[seed], data.x[seed], data.y[seed, :, [ld]], h=1.0)
+        seed_scores[:, -1, ld] = _score_observations(self, gp, data, warp, ld, -1)
+        snr[:, -1, ld] = self.compute_snr(warp.y[:, :, ld, -1], gp)
+        if ld == 0:
+            provisional_birth_gp = gp
+    partition = self._offline_birth_allocations.get(beat)
+    if partition is not None:
+        # The proposal search supplies the initial split; refinement still uses the messages.
+        source, allocation = partition
+        resp, pair = _proposal_search.split_partition(current.resp, current.pair, source, allocation)
+    else:
+        resp, pair = _assign(self, self.weight_mean(seed_scores, snr), data.start, data.trans)
+    if getattr(self, '_birth_diagnostic_limit', 0):
+        birth_record = capture_seed(self, data.x, data.y, beat, int(parent), provisional_birth_gp,
+                                    seed_scores, resp, M - 1, baseline_warp_results)
+    resp, pair, reorder = _sort_by_mass(resp, pair)
+    if not self.hard_assignments:
+        birth_position = int(torch.where(reorder == M - 1)[0][0].item())
+        if not torch.any(torch.argmax(resp, dim=1) == birth_position):
+            return None
+
+    def newborn(ld):
+        # With share_gp the newborn starts from its parent's emission, otherwise from the default.
+        gp = self.gpmodel_deepcopy(self.gpmodels[ld][parent]) if self.share_gp else self.create_gp_default()
+        return _reset(gp, warm_start=False)
+
+    gpmodels = _refit_proposal(self, data, warp, current.resp, resp, reorder, q, q_lat, snr,
+                               seeds=kept[:2], kept=kept, newborn=(M - 1, newborn))
+    proposal = _Fit(resp, pair, q, q_lat, snr)
+    score = _score(self, proposal, gpmodels, M, post=True)
+    if birth_record is not None:
+        capture_refit(self, birth_record, data.x, data.y, beat, int(parent), M - 1, reorder,
+                      current.resp, resp, current.q, q, gpmodels, baseline_warp_results)
+    if torch.argmax(torch.sum(resp, dim=0)).item() == resp.shape[1] - 1:
+        _log(self, "Bad estimation")
+        return None
+    if not torch.all(_cluster_occupied(self, resp)):
+        return _try_emergency_deletion(self, current, proposal, gpmodels, score, warp.y, warp, reorder,
+                                       representers)
+    incumbent = _score(self, current, self.gpmodels, self.M, post=False)
+    proposal, gpmodels, y_w, _, deleted = _refine(self, M, data, warp.y, proposal, gpmodels, score, incumbent,
+                                                  limit=10, score_post=True, f_ind_old=representers)
+    if deleted:
+        # The old start/transition matrices still have M columns.
+        return (*proposal, y_w, True)
+    _log(self, "- Trying to divide: " + str(parent) + " with beat " + str(seed.item()))
+    _log(self, ">>> Prev -------")
+    q_bas, elbo_bas = _score(self, current, self.gpmodels, self.M, post=False)
+    _log(self, ">>> Post -------")
+    q_post, elbo_post = _score(self, proposal, gpmodels, M, post=True)
+    if birth_record is not None:
+        birth_record['decision_baseline_score'] = float((q_bas + elbo_bas).item())
+        birth_record['decision_proposal_score'] = float((q_post + elbo_post).item())
+    if (not torch.all(_cluster_occupied(self, proposal.resp))
+            or torch.argmax(torch.sum(proposal.resp, dim=0)).item() == proposal.resp.shape[1] - 1):
+        _log(self, "Bad estimation")
+        return None
+    if q_bas < q_post and not q_bas + elbo_bas < q_post + elbo_post:
+        _log(self, "Possibly better q_obs but worse elbo.")
+    if not q_bas + elbo_bas < q_post + elbo_post:
+        return None
+    if birth_record is not None:
+        birth_record['accepted'] = True
+    _log(self, "Chosen to divide: " + str(parent) + " with beat " + str(seed.item()))
+    y_w = _commit(self, proposal, gpmodels, reorder, y_w, warp, seed_scores, representers, birth_source=M - 1)
+    return (*proposal, y_w, False)
+
+
 def estimate_q_first(self, M, x_trains, y_trains, y_trains_w_, resp, respPair, q_, q_lat_, snr_, startPi, transPi, reallocate_=False, reparam=False):
-    """ Smart and complex computation of new group assignation and compare with the last iteration then decides if generate group or not.
-        First, it computes if a reallocation of the samples is better, if not, proposes a new birth group and computes the ELBO to measure the goodness.
+    """Try to improve the current partition: first by reallocating observations among the
+    existing clusters, otherwise by proposing a new cluster seeded at one observation.
+
+    Returns ``(resp, respPair, q, q_lat, snr, y_trains_w, reallocate)`` of the accepted
+    proposal (``reallocate`` is False only for an accepted birth), or the unchanged inputs
+    with ``reallocate=True`` when no proposal was accepted. ``reallocate_`` is unused.
     """
     if (getattr(self, '_offline_observations', None) is None
             or len(self._offline_observations) != len(y_trains)):
         _proposal_search.initialize(self, y_trains)
-    empty_estimation = False
-    y_trains_w, x_w, liks = self.warp_batch_by_resp_amtgp_cached(
-        x_trains=x_trains,
-        y_trains=y_trains,
-        resp_temp=resp,
-        f_ind_old=self.f_ind_old,
-    )
+    data = _Data(x_trains, y_trains, startPi, transPi, reparam)
+    warp = _Warp(*self.warp_batch_by_resp_amtgp_cached(
+        x_trains=x_trains, y_trains=y_trains, resp_temp=resp, f_ind_old=self.f_ind_old))
     if torch.mean(q_) == 0.0:
-        snr_ = torch.zeros(y_trains.shape[0], M, self.n_outputs)
-        for ld in range(self.n_outputs):
-            if not self.share_gp:
-                gp = self.create_gp_default()
-            else:
-                if ld == 0:
-                    gp = self.create_gp_default()
-                else:
-                    gp = self.gpmodel_deepcopy(self.gpmodels[ld - 1][0])
-                    if gp.fitted:
-                        gp.reinit_LDS(save_last=False, warm_start=False)
-                        gp.reinit_GP(save_last=False)
-            q_[:, 0, ld], q_lat_[:, 0, ld]= _fit_emission(self, gp, x_trains, y_trains_w[:, :, [ld], 0], resp[:, 0],
-                                                          x_w, ld, 0, snr=self.snr_norm[:, ld])
-            q_[:, 0, ld] = _flow_score(self, gp, q_[:, 0, ld], y_trains, ld, 0)
-            q_[:, 0, ld] = q_[:, 0, ld] + liks[:, 0, ld]
-            snr_[:, 0, ld] = self.compute_snr(y_trains_w[:, :, ld, 0], gp)
-            self.gpmodels[ld][0] = gp
-    reallocate = False
-
-    q_simple = torch.clone(q_)
-
-    indexes_ = []
-    for m in range(M):
-        indexes_.append(torch.tensor(self.gpmodels[0][m].indexes, device=resp.device).long()
-                        if self.hard_assignments else _owned_indices(resp, m).long())
-        if indexes_[m].shape[0] == 0:
-            indexes_[m] = _owned_indices(resp, m).long()
-    f_ind_old = torch.clone(self.f_ind_old)
-
-    # Compute q with best index of the old model.
-    snr_temp = torch.zeros(y_trains.shape[0], M, self.n_outputs)
-    for ld in range(self.n_outputs):
-        for m in range(M):
-            gp = self.gpmodel_deepcopy(self.gpmodels[ld][m])
-            if gp.fitted:
-                gp.reinit_LDS(save_last=False)
-                gp.reinit_GP(save_last=False)
-            if len(indexes_[m]) > 0:
-                gp.include_weighted_sample(0, x_trains[f_ind_old[m]], x_trains[f_ind_old[m]], y_trains[f_ind_old[m],:,[ld]], h=1.0)
-            q_simple[:, m, ld] = gp.compute_sq_err_all(_flow_inputs(self, x_trains, x_w, ld, m), y_trains_w[:,:, [ld],m])
-            q_simple[:, m, ld] = _flow_score(self, gp, q_simple[:, m, ld], y_trains, ld, m)
-            q_simple[:, m, ld] = q_simple[:, m, ld] + liks[:, m, ld]
-            snr_temp[:, m, ld] = self.compute_snr(y_trains[:,:,ld], gp)
-
+        snr_ = _fit_first_cluster(self, data, warp, resp, q_, q_lat_, M)
+    current = _Fit(resp, respPair, q_, q_lat_, snr_)
+    members = _cluster_members(self, resp, M)
+    representers = torch.clone(self.f_ind_old)
+    representer_scores = _representer_scores(self, data, warp, members, representers, q_, M)
     if M > 1:
-        q_aux = torch.clone(q_simple)
-        snr_aux = torch.clone(snr_)
-        if torch.sum(resp, dim=0)[-1] == 0:
-            q_aux[:, -1, :] = torch.zeros_like(q_aux[:, -1, :]) + torch.min(q_aux) * 2.0
-            snr_aux[:, -1, :] = torch.zeros_like(snr_aux[:, -1, :]) + torch.min(snr_aux) * 2.0
-
-        q_norm, _ = self.LogLik(self.weight_mean(q_aux, snr_aux))
-        alpha, beta, margprob = assignment_messages(self, startPi, transPi, q_norm)
-        resplog_temp, _ = self.LogLik(state_log_weights(alpha, beta, margprob), axis=1)
-        respPairlog_temp, _ = self.LogLik(self.coupled_state_coef(alpha, beta, transPi, q_norm, margprob), axis=1)
-        resp_temp, respPair_temp = from_log_marginals(self, resplog_temp, respPairlog_temp)
-        # resp_temp, respPair_temp = self.refill_resp(resp_temp, respPair_temp)
-
-        resp_per_group_temp = torch.sum(resp_temp, axis=0)
-        reorder = torch.argsort(resp_per_group_temp, descending=True)
-        resp_temp = resp_temp[:, reorder]
-        respPair_temp = respPair_temp[:, reorder, :][:, :, reorder]
-
-        # First, try to reallocate beats, if this not works then generate new group.
-        q = torch.clone(q_)
-        q_lat = torch.clone(q_lat_)
-        gpmodels_temp = [[] for _ in range(self.n_outputs)]
-        for ld in range(self.n_outputs):
-            for m in range(M):
-                if not torch.allclose(resp[:, reorder[m]], resp_temp[:, m]):
-                    gp = self.gpmodel_deepcopy(self.gpmodels[ld][reorder[m]])
-                    if gp.fitted:
-                        gp.reinit_LDS(save_last=False)
-                        gp.reinit_GP(save_last=False)
-                    q[:, m, ld], q_lat[:, m, ld] = _fit_emission(self, gp, x_trains, y_trains_w[:,:,[ld],reorder[m]],
-                                                                  resp_temp[:, m], x_w, ld, reorder[m],
-                                                                  q=q[:,reorder[m], ld],
-                                                                  q_lat=q_lat[:, reorder[m], ld],
-                                                                  snr=self.snr_norm[:,ld])
-                    q[:, m, ld] = _flow_score(self, gp, q[:, m, ld], y_trains, ld, reorder[m])
-                    q[:, m, ld] = q[:, m, ld] + liks[:, reorder[m], ld]
-                    snr_aux[:, m, ld] = self.compute_snr(y_trains_w[:, :, ld, reorder[m]], gp)
-                else:
-                    gp = self.gpmodels[ld][reorder[m]]
-                    q[:, m, ld] = torch.clone(q_[:, reorder[m], ld])
-                    snr_aux[:, m, ld] = torch.clone(snr_[:, reorder[m], ld])
-                gpmodels_temp[ld].append(gp)
-
-        q_bas_, elbo_bas_ = self.compute_q_elbo(resp_temp, respPair_temp, self.weight_mean(q, snr_aux),
-                                                self.weight_mean(q_lat, snr_aux), gpmodels_temp, M,
-                                                snr=snr_aux, post=False)
-        q_def__, elbo_def__ = self.compute_q_elbo(resp, respPair, self.weight_mean(q_, snr_),
-                                                  self.weight_mean(q_lat_, snr_),
-                                                  self.gpmodels, M, snr=snr_, post=False)
-        i__ = 0
-        while True:
-            resp_temp, respPair_temp, q, q_lat, snr_aux, y_trains_w, gpmodels_temp = self.estimate_q_all(M,
-                                                                                                         x_trains=x_trains,
-                                                                                                         y_trains=y_trains,
-                                                                                                         y_trains_w_=y_trains_w,
-                                                                                                         resp=resp_temp,
-                                                                                                         respPair=respPair_temp,
-                                                                                                         q_=q,
-                                                                                                         q_lat_=q_lat,
-                                                                                                         snr_=snr_aux,
-                                                                                                         startPi=startPi,
-                                                                                                         transPi=transPi,
-                                                                                                         q_def=q_def__,
-                                                                                                         elbo_def=elbo_def__,
-                                                                                                         gpmodels=gpmodels_temp,
-                                                                                                         reparam=reparam,
-                                                                                                         post=False)
-            if resp_temp.shape[1] != M:
-                return resp_temp, respPair_temp, q, q_lat, snr_aux, y_trains_w, True
-            q_post, elbo_post = self.compute_q_elbo(resp_temp, respPair_temp, self.weight_mean(q, snr_aux),
-                                                    self.weight_mean(q_lat, snr_aux), gpmodels_temp, M, snr=snr_aux,
-                                                    post=False)
-            score_name = "birth_score_change" if self.birth_lds_kl_per_dimension else "ELBO_reduction"
-            _log(self, score_name + ": " + str(((q_post + elbo_post) - (q_bas_ + elbo_bas_)).item()))
-            if (torch.isclose(q_bas_ + elbo_bas_, q_post + elbo_post,
-                              rtol=1e-5) and i__ > 0) or i__ == 20:  # or reparam:
-                break
-            q_bas_ = q_post
-            elbo_bas_ = elbo_post
-            i__ = i__ + 1
-
-        _log(self, ">>> Prev -------")
-        q_bas, elbo_bas = self.compute_q_elbo(resp, respPair, self.weight_mean(q_, snr_),
-                                              self.weight_mean(q_lat_, snr_),
-                                              self.gpmodels, M, snr=snr_, post=False)
-        _log(self, ">>> Post -------")
-        q_bas_post, elbo_post = self.compute_q_elbo(resp_temp, respPair_temp, self.weight_mean(q, snr_aux),
-                                                    self.weight_mean(q_lat, snr_aux),
-                                                    gpmodels_temp, M, snr=snr_aux, post=False)
-        update_snr = True
-        if torch.all(_cluster_occupied(self, resp_temp)):
-            if q_bas < q_bas_post:
-                if not _reallocation_improves(q_bas + elbo_bas, q_bas_post + elbo_post):
-                    _log(self, "Possibly better q_obs but worse elbo.")
-            if _reallocation_improves(q_bas + elbo_bas, q_bas_post + elbo_post):
-                _log(self, "Reallocating beats into existing groups.")
-                if hasattr(self, '_iteration_reallocation_accepted'):
-                    self._iteration_reallocation_accepted = True
-                reallocate = True
-                self.gpmodels = gpmodels_temp
-                _synchronize_cluster_slots(self, reorder, gpmodels_temp)
-                self.x_w = x_w[:, :, :, reorder]
-                self.liks = liks[:, reorder, :]
-                y_trains_w = y_trains_w[:, :, :, reorder]
-                self.y_w = y_trains_w
-                self.y_train = self.select_assigned_warp(y_trains_w, resp_temp)
-                if self.offline_representer_selection == 'fixed':
-                    self.f_ind_old = _fixed_representers(
-                        resp_temp, self.weight_mean(q_simple, snr_aux),
-                        f_ind_old, reorder)
-                else:
-                    f_ind_old_new = torch.full_like(f_ind_old, -1)
-                    used_representers = set()
-
-                    for k in range(M):
-                        # Samples assigned to cluster k
-                        indexes_k = _owned_indices(resp_temp, k)
-
-                        # Rank candidates by weight, best first
-                        order = torch.argsort(self.weight_mean(q_simple, snr_aux)[indexes_k, k],
-                                              descending=True)
-                        sorted_candidates = indexes_k[order]
-
-                        candidate = None
-                        for idx in sorted_candidates:
-                            idx_val = int(idx.item())
-                            if idx_val not in used_representers:
-                                candidate = idx_val
-                                break
-
-                        # Fallback if all candidates were already used
-                        if candidate is None:
-                            candidate = int(sorted_candidates[0].item())
-
-                        f_ind_old_new[k] = candidate
-                        used_representers.add(candidate)
-                    self.f_ind_old = torch.clone(f_ind_old_new)
-
-                if update_snr:
-                    self.snr_norm = self.normalize_snr(snr_aux)
-                else:
-                    snr_aux = snr_
-                return resp_temp, respPair_temp, q, q_lat, snr_aux, y_trains_w, reallocate
-            else:
-                _log(self, "Not reallocating, trying to generate new group.")
-        else:
-            _log(self, ">>> Possible emergency reallocation. Prev ----")
-            q_bas, elbo_bas = self.compute_q_elbo(resp, respPair, self.weight_mean(q_, snr_),
-                                                  self.weight_mean(q_lat_, snr_), self.gpmodels, self.M,
-                                                  snr=snr_, post=False)
-            if (_reallocation_improves(q_bas + elbo_bas, q_bas_ + elbo_bas_)
-                    and not torch.count_nonzero(resp_temp[:, -1])):
-                _log(self, "Emergency reallocation and removing last group.")
-                reallocate = True
-                resp_temp, respPair_temp, q, q_lat, snr_aux, y_trains_w, _ = (
-                    _commit_emergency_deletion(
-                        self, resp_temp, respPair_temp, q, q_lat, snr_aux,
-                        gpmodels_temp, y_trains_w, x_w, liks, reorder, f_ind_old))
-                return resp_temp, respPair_temp, q, q_lat, snr_aux, y_trains_w, reallocate
-            else:
-                _log(self, "Bad estimation")
-                empty_estimation = False
+        result = _try_reallocation(self, M, data, warp, current, representer_scores, representers)
+        if result is not None:
+            return result
     if self.max_models is not None and M >= self.max_models:
         self._iteration_birth_search_complete = True
         return resp, respPair, q_, q_lat_, snr_, y_trains_w_, True
-    # f_ind_new_potential = torch.argsort(self.weight_mean(q_simple)[torch.where(resp == 1.0)])
-    from ._proposal_quotas import canonical_name
-    mode = canonical_name(getattr(self, 'offline_candidate_search', 'combined'))
-    original_seeds = (_score_guided_birth_seeds(self, resp, q_simple, q_, q_lat_, f_ind_old, indexes_, M)
-                      if mode in ('score_guided', 'combined') or self._offline_proposal_geometry is None else [])
-    selected_candidates = _proposal_search.birth_seeds(
-        self, resp, q_lat_, snr_, f_ind_old, original_seeds=original_seeds)
-    if selected_candidates is None:
-        selected_candidates = original_seeds
-    q_aux = torch.clone(q_simple)
-    f_ind_new_potential_def = torch.tensor(
-        selected_candidates, dtype=torch.long, device=resp.device)
+    seeds = _birth_seeds(self, current, representer_scores, representers, members, M)
     baseline_warp_results = (dict(getattr(self, '_flow_offline_posteriors', {}))
                              if getattr(self, '_birth_diagnostic_limit', 0) else {})
-    n_steps = len(selected_candidates)
-    # -----------------------------------------
-    # ord_ = torch.argsort(potential_q[f_ind_new_potential_def[:n_steps]])#, descending=True)
-    # f_ind_new_potential_def[:n_steps] = f_ind_new_potential_def[ord_]
-    # Adding 5 possible potential indexes not by q.
-    # f_ind_new_potential_def = torch.concatenate([f_ind_new_potential_def,f_ind_new_q_def])
-    # n_steps = n_steps + 5
-    step = 0
-    q = torch.clone(q_aux)
-    q_lat = torch.clone(q_lat_)
-    snr_aux = torch.clone(snr_)
-    resp_, respPair_, q_def, q_lat_def, snr_aux_def = self.new_group(resp, respPair, torch.clone(q),
-                                                                     torch.clone(q_lat), torch.clone(snr_aux))
-    _, _, q__def, q_lat__def, snr__def = self.new_group(resp, respPair, torch.clone(q_),
-                                                        torch.clone(q_lat_), torch.clone(snr_))
+    # Each proposal adds an empty slot (the newborn) to the representer and current scores.
+    resp_, respPair_, *seeded = self.new_group(resp, respPair, torch.clone(representer_scores),
+                                               torch.clone(q_lat_), torch.clone(snr_))
+    _, _, *widened = self.new_group(resp, respPair, torch.clone(q_), torch.clone(q_lat_), torch.clone(snr_))
+    seeded, widened = _Fit(resp_, respPair_, *seeded), _Fit(resp_, respPair_, *widened)
     M = M + 1
-    f_ind_old = torch.zeros(M, device=resp.device).long()
-    f_ind_old[:self.f_ind_old.shape[0]] = torch.clone(self.f_ind_old)
-    attempted_beats = set()
-    for j, f_ind_new in enumerate(f_ind_new_potential_def):
-        if step == n_steps:
+    representers = torch.zeros(M, device=resp.device).long()
+    representers[:self.f_ind_old.shape[0]] = torch.clone(self.f_ind_old)
+    attempted = set()
+    for seed in torch.tensor(seeds, dtype=torch.long, device=resp.device):
+        if len(attempted) == len(seeds):
             break
-        m_chosen = -1
-        for m in range(M - 1):
-            if f_ind_new in indexes_[m]:
-                m_chosen = m
-                break
-        if m_chosen == -1:
-            m_chosen = torch.argmax(resp[f_ind_new])
-        f_ind_old_chosen = f_ind_old[m_chosen]
-        ld_belong = torch.argmax(self.snr_norm[f_ind_new])
-        if f_ind_new != f_ind_old_chosen:
-            beat = int(f_ind_new.item())
-            some_new_index = beat not in attempted_beats
-            if some_new_index:
-                attempted_beats.add(beat)
-                if hasattr(self, '_iteration_birth_candidates'):
-                    self._iteration_birth_candidates.append(beat)
-                f_ind_old_temp = f_ind_old.clone()
-                f_ind_old_temp[-1] = f_ind_new
-                q_simple_ = torch.clone(q_def)
-                birth_record = None
-                if not empty_estimation:
-                    y_trains_w, x_w, liks = self.warp_batch_by_resp_amtgp_cached(
-                        x_trains=x_trains,
-                        y_trains=y_trains,
-                        resp_temp=resp_,
-                        f_ind_old=f_ind_old_temp)
-                    q, q_lat, snr_aux = torch.clone(q_def), torch.clone(q_lat_def), torch.clone(snr_aux_def)
-                    q__, q_lat__, snr__ = torch.clone(q__def), torch.clone(q_lat__def), torch.clone(snr__def)
-                    _log(self, f'Exploring step {step + 1}/{n_steps}: '
-                         f'trying to divide cluster {int(m_chosen)} with beat {int(f_ind_new)}',
-                         flush=True)
-                    step = step + 1
-                    for ld in range(self.n_outputs):
-                        gp = self.gpmodel_deepcopy(self.gpmodels[ld][m_chosen])
-                        if gp.fitted:
-                            gp.reinit_LDS(save_last=False, warm_start=False)
-                            gp.reinit_GP(save_last=False)
-                        gp.include_weighted_sample(0, x_trains[f_ind_new], x_trains[f_ind_new],
-                                                   y_trains[f_ind_new, :, [ld]], h=1.0)
-                        q_simple_[:, -1, ld] = gp.compute_sq_err_all(_flow_inputs(self, x_trains, x_w, ld, -1), y_trains_w[:, :, [ld], -1])
-                        q_simple_[:, -1, ld] = _flow_score(self, gp, q_simple_[:, -1, ld], y_trains, ld, -1)
-                        q_simple_[:, -1, ld] = q_simple_[:, -1, ld] + liks[:, -1, ld]
-                        snr_aux[:, -1, ld] = self.compute_snr(y_trains_w[:, :, ld, -1], gp)
-                        if ld == 0:
-                            provisional_birth_gp = gp
-                    partition = self._offline_birth_allocations.get(beat)
-                    if partition is not None:
-                        # This is the proposed group's initialization, not a
-                        # replacement for the native messages in refinement.
-                        parent, allocation = partition
-                        resp_temp, respPair_temp = _proposal_search.split_partition(
-                            resp, respPair, parent, allocation)
-                    else:
-                        # Compute resp
-                        q_mean = self.weight_mean(q_simple_, snr_aux)
-                        q_norm, _ = self.LogLik(q_mean)
-                        alpha, beta, margprob = assignment_messages(self, startPi, transPi, q_norm)
-                        resplog_temp, _ = self.LogLik(state_log_weights(alpha, beta, margprob), axis=1)
-                        respPairlog_temp, _ = self.LogLik(
-                            self.coupled_state_coef(alpha, beta, transPi, q_norm, margprob), axis=1)
-                        resp_temp, respPair_temp = from_log_marginals(self, resplog_temp, respPairlog_temp)
-                    if getattr(self, '_birth_diagnostic_limit', 0):
-                        birth_record = capture_seed(
-                            self, x_trains, y_trains, beat, int(m_chosen),
-                            provisional_birth_gp, q_simple_, resp_temp, M - 1,
-                            baseline_warp_results)
-                    # resp_temp, respPair_temp = self.refill_resp(resp_temp, respPair_temp)
-                else:
-                    q, q_lat, snr_aux = torch.clone(q__def), torch.clone(q_lat__def), torch.clone(snr__def)
-                    q__, q_lat__, snr__ = torch.clone(q__def), torch.clone(q_lat__def), torch.clone(snr__def)
-                    q[:, -1, :] = torch.zeros_like(q[:, -1, :]) + torch.min(q) * 2.0
-                    q__[:, -1, :] = torch.zeros_like(q__[:, -1, :]) + torch.min(q__) * 2.0
-                    snr_aux[:, -1, :] = torch.zeros_like(snr_aux[:, -1, :]) + torch.min(snr_aux) * 2.0
-                    q__[f_ind_new, -1, :] = 0.0
-                    q_mean = self.weight_mean(q__, snr_aux)
-                    q_norm, _ = self.LogLik(q_mean)
-                    alpha, beta, margprob = assignment_messages(self, startPi, transPi, q_norm)
-                    resplog_temp, _ = self.LogLik(state_log_weights(alpha, beta, margprob), axis=1)
-                    respPairlog_temp, _ = self.LogLik(
-                        self.coupled_state_coef(alpha, beta, transPi, q_norm, margprob), axis=1)
-                    resp_temp, respPair_temp = from_log_marginals(self, resplog_temp, respPairlog_temp)
-
-                # Reallocating resp to preserve order.
-                resp_per_group_temp = torch.sum(resp_temp, axis=0)
-                reorder = torch.argsort(resp_per_group_temp, descending=True)
-                # reorder = torch.arange(resp_per_group_temp.shape[0])
-                resp_temp = resp_temp[:, reorder]
-                respPair_temp = respPair_temp[:, reorder, :][:, :, reorder]
-                if not self.hard_assignments:
-                    birth_position = int(torch.where(reorder == M - 1)[0][0].item())
-                    if not torch.any(torch.argmax(resp_temp, dim=1) == birth_position):
-                        continue
-
-                # Compute chosen model conditioned on new resp
-                # Update all models conditioned on new resp if it has changed
-                gpmodels_temp = [[] for _ in range(self.n_outputs)]
-                for ld in range(self.n_outputs):
-                    for m in range(M):
-                        if reorder[m] == M - 1:
-                            if self.share_gp:
-                                gp = self.gpmodel_deepcopy(self.gpmodels[ld][m_chosen])
-                            else:
-                                # If not share_gp then new GP is used for a new model, more expensive but official model.
-                                gp = self.create_gp_default()
-                            if gp.fitted:
-                                gp.reinit_LDS(save_last=False, warm_start=False)
-                                gp.reinit_GP(save_last=False)
-                            q[:, m, ld], q_lat[:, m, ld] = _fit_emission(self, gp, x_trains,
-                                                                                 y_trains_w[:, :, [ld], reorder[m]],
-                                                                                 resp_temp[:, m], x_w, ld, reorder[m],
-                                                                                 q=q__[:, reorder[m], ld],
-                                                                                 q_lat=q_lat__[:, reorder[m], ld],
-                                                                                 snr=self.snr_norm[:, ld])
-                            q[:, m, ld] = _flow_score(self, gp, q[:, m, ld], y_trains, ld, reorder[m])
-                            q[:, m, ld] = q[:, m, ld] + liks[:, reorder[m], ld]
-                            snr_aux[:, m, ld] = self.compute_snr(y_trains_w[:, :, ld, reorder[m]], gp)
-                        else:
-                            if not torch.allclose(resp[:, reorder[m]], resp_temp[:, m]):
-                                gp = self.gpmodel_deepcopy(self.gpmodels[ld][reorder[m]])
-                                if gp.fitted:
-                                    gp.reinit_LDS(save_last=False)
-                                    gp.reinit_GP(save_last=False)
-                                q[:, m, ld], q_lat[:, m, ld] = _fit_emission(self, gp, x_trains,
-                                                                                     y_trains_w[:, :, [ld], reorder[m]],
-                                                                                     resp_temp[:, m], x_w, ld, reorder[m],
-                                                                                     q=q__[:, reorder[m], ld],
-                                                                                     q_lat=q_lat__[:, reorder[m],
-                                                                                           ld],
-                                                                                     snr=self.snr_norm[:, ld])
-                                q[:, m, ld] = _flow_score(self, gp, q[:, m, ld], y_trains, ld, reorder[m])
-                                q[:, m, ld] = q[:, m, ld] + liks[:, reorder[m], ld]
-                                snr_aux[:, m, ld] = self.compute_snr(y_trains_w[:, :, ld, reorder[m]], gp)
-                            else:
-                                gp = self.gpmodels[ld][reorder[m]]
-                                q[:, m, ld] = torch.clone(q__[:, reorder[m], ld])
-                                q_lat[:, m, ld] = torch.clone(q_lat__[:, reorder[m], ld])
-                                snr_aux[:, m, ld] = torch.clone(snr__[:, reorder[m], ld])
-                        gpmodels_temp[ld].append(gp)
-
-                update_snr = True
-
-                q_bas_, elbo_bas_ = self.compute_q_elbo(resp_temp, respPair_temp, self.weight_mean(q, snr_aux),
-                                                        self.weight_mean(q_lat, snr_aux), gpmodels_temp, M,
-                                                        snr=snr_aux, post=True)
-                if birth_record is not None:
-                    capture_refit(
-                        self, birth_record, x_trains, y_trains, beat,
-                        int(m_chosen), M - 1, reorder, resp, resp_temp,
-                        q_, q, gpmodels_temp, baseline_warp_results)
-                if torch.argmax(
-                        torch.sum(resp_temp, dim=0)).item() == resp_temp.shape[1] - 1:
-                    _log(self, "Bad estimation")
-                    continue
-                if not torch.all(_cluster_occupied(self, resp_temp)):
-                    _log(self, ">>> Possible emergency reallocation. Prev ----")
-                    q_bas, elbo_bas = self.compute_q_elbo(resp, respPair, self.weight_mean(q_, snr_),
-                                                          self.weight_mean(q_lat_, snr_), self.gpmodels, self.M,
-                                                          snr=snr_, post=False)
-                    if (_reallocation_improves(q_bas + elbo_bas, q_bas_ + elbo_bas_)
-                            and not torch.count_nonzero(resp_temp[:, -1])):
-                        _log(self, "Emergency reallocation and removing last group.")
-                        reallocate = True
-                        resp_temp, respPair_temp, q, q_lat, snr_aux, y_trains_w, _ = (
-                            _commit_emergency_deletion(
-                                self, resp_temp, respPair_temp, q, q_lat, snr_aux,
-                                gpmodels_temp, y_trains_w, x_w, liks, reorder,
-                                f_ind_old_temp))
-                        return resp_temp, respPair_temp, q, q_lat, snr_aux, y_trains_w, reallocate
-                    else:
-                        _log(self, "Bad estimation")
-                        continue
-                q_def__, elbo_def__ = self.compute_q_elbo(resp, respPair, self.weight_mean(q_, snr_),
-                                                          self.weight_mean(q_lat_, snr_), self.gpmodels, self.M,
-                                                          snr=snr_, post=False)
-                i__ = 0
-                post_ = True
-                while True:
-                    resp_temp, respPair_temp, q, q_lat, snr_aux, y_trains_w, gpmodels_temp = self.estimate_q_all(M,
-                                                                                                             x_trains=x_trains,
-                                                                                                             y_trains=y_trains,
-                                                                                                             y_trains_w_=y_trains_w,
-                                                                                                             resp=resp_temp,
-                                                                                                             respPair=respPair_temp,
-                                                                                                             q_=q,
-                                                                                                             q_lat_=q_lat,
-                                                                                                             snr_=snr_aux,
-                                                                                                             startPi=startPi,
-                                                                                                             transPi=transPi,
-                                                                                                             q_def=q_def__,
-                                                                                                             elbo_def=elbo_def__,
-                                                                                                             gpmodels=gpmodels_temp,
-                                                                                                             reparam=reparam,
-                                                                                                             f_ind_old=f_ind_old_temp)
-                    if resp_temp.shape[1] != M:
-                        # Emergency deletion ended this birth proposal. The
-                        # old start/transition matrices still have M columns.
-                        return resp_temp, respPair_temp, q, q_lat, snr_aux, y_trains_w, True
-                    q_post, elbo_post = self.compute_q_elbo(resp_temp, respPair_temp, self.weight_mean(q, snr_aux),
-                                                            self.weight_mean(q_lat, snr_aux), gpmodels_temp, M,
-                                                            snr=snr_aux, post=post_)
-                    score_name = "birth_score_change" if self.birth_lds_kl_per_dimension else "ELBO_reduction"
-                    _log(self, score_name + ": " + str(((q_post + elbo_post) - (q_bas_ + elbo_bas_)).item()))
-                    if (torch.isclose(q_bas_ + elbo_bas_, q_post + elbo_post,
-                                      rtol=1e-5) and i__ > 0) or i__ == 10:  # or reparam:
-                        break
-                    q_bas_ = q_post
-                    elbo_bas_ = elbo_post
-                    i__ = i__ + 1
-
-                # new_indexes = torch.where(torch.sum(np.abs(resp - resp_temp), dim=1) > 1.0)[0]
-                _log(self, "- Trying to divide: " + str(
-                    m_chosen) + " with beat " + str(f_ind_new.item()))
-                _log(self, ">>> Prev -------")
-                q_bas, elbo_bas = self.compute_q_elbo(resp, respPair, self.weight_mean(q_, snr_),
-                                                      self.weight_mean(q_lat_, snr_), self.gpmodels, self.M,
-                                                      snr=snr_, post=False)
-                _log(self, ">>> Post -------")
-                q_bas_post, elbo_post = self.compute_q_elbo(resp_temp, respPair_temp, self.weight_mean(q, snr_aux),
-                                                            self.weight_mean(q_lat, snr_aux), gpmodels_temp, M,
-                                                            snr=snr_aux, post=post_)
-                if birth_record is not None:
-                    birth_record['decision_baseline_score'] = float((q_bas + elbo_bas).item())
-                    birth_record['decision_proposal_score'] = float((q_bas_post + elbo_post).item())
-
-                update_snr = True
-
-                if torch.all(_cluster_occupied(self, resp_temp)) and not torch.argmax(
-                        torch.sum(resp_temp, dim=0)).item() == resp_temp.shape[1] - 1:
-                    if q_bas < q_bas_post:
-                        if not q_bas + elbo_bas < q_bas_post + elbo_post:
-                            _log(self, "Possibly better q_obs but worse elbo.")
-                    if q_bas + elbo_bas < q_bas_post + elbo_post:
-                        if birth_record is not None:
-                            birth_record['accepted'] = True
-                        _log(self, "Chosen to divide: " + str(m_chosen) + " with beat " + str(f_ind_new.item()))
-                        self.gpmodels = gpmodels_temp
-                        _synchronize_cluster_slots(self, reorder, gpmodels_temp)
-                        self.x_w = x_w[:,:,:,reorder]
-                        self.liks = liks[:,reorder,:]
-                        y_trains_w = y_trains_w[:,:,:,reorder]
-                        self.y_w = y_trains_w
-                        self.y_train = self.select_assigned_warp(y_trains_w, resp_temp)
-                        if self.offline_representer_selection == 'fixed':
-                            self.f_ind_old = _fixed_representers(
-                                resp_temp, self.weight_mean(q_simple_, snr_aux),
-                                f_ind_old_temp, reorder, birth_source=M - 1)
-                        else:
-                            f_ind_old_new = torch.full_like(f_ind_old, -1)
-                            used_representers = set()
-
-                            for k in range(M):
-                                # Samples assigned to cluster k
-                                indexes_k = _owned_indices(resp_temp, k)
-
-                                # Rank candidates by weight, best first
-                                order = torch.argsort(self.weight_mean(q_simple_, snr_aux)[indexes_k, k],
-                                                      descending=True)
-                                sorted_candidates = indexes_k[order]
-
-                                candidate = None
-                                for idx in sorted_candidates:
-                                    idx_val = int(idx.item())
-                                    if idx_val not in used_representers:
-                                        candidate = idx_val
-                                        break
-
-                                # Fallback if all candidates were already used
-                                if candidate is None:
-                                    candidate = int(sorted_candidates[0].item())
-
-                                f_ind_old_new[k] = candidate
-                                used_representers.add(candidate)
-                            self.f_ind_old = torch.clone(f_ind_old_new)
-                        if update_snr:
-                            self.snr_norm = self.normalize_snr(snr_aux)
-                        else:
-                            snr_aux = snr_
-                        return resp_temp, respPair_temp, q, q_lat, snr_aux, y_trains_w, reallocate
-                else:
-                    _log(self, "Bad estimation")
+        parent = next((m for m in range(M - 1) if seed in members[m]), None)
+        if parent is None:
+            parent = torch.argmax(resp[seed])
+        beat = int(seed.item())
+        if seed == representers[parent] or beat in attempted:
+            continue
+        attempted.add(beat)
+        if hasattr(self, '_iteration_birth_candidates'):
+            self._iteration_birth_candidates.append(beat)
+        result = _try_birth(self, M, data, current, seeded, widened, representers, seed, parent,
+                            f'{len(attempted)}/{len(seeds)}', baseline_warp_results)
+        if result is not None:
+            return result
     self._iteration_birth_search_complete = True
-    reallocate = True
-    return resp, respPair, q_, q_lat_, snr_, y_trains_w_, reallocate
+    return resp, respPair, q_, q_lat_, snr_, y_trains_w_, True
 
 
 def estimate_q_all(self, M, x_trains, y_trains, y_trains_w_, resp, respPair, q_, q_lat_, snr_, startPi, transPi,
@@ -1097,27 +956,15 @@ def estimate_q_all(self, M, x_trains, y_trains, y_trains_w_, resp, respPair, q_,
     q = torch.zeros((len(x_trains), M, self.n_outputs), device=self.device) + torch.min(q_) * 2.0
     q_lat = torch.zeros((len(x_trains), M, self.n_outputs), device=self.device)  # + torch.min(q_lat_) * 2.0
     snr_aux = torch.clone(snr_)
-
-    q_norm, _ = self.LogLik(self.weight_mean(q_, snr_aux))
-    alpha, beta, margprob = assignment_messages(self, startPi, transPi, q_norm)
-    logresp, _ = self.LogLik(state_log_weights(alpha, beta, margprob), axis=1)
-    logrespPair, _ = self.LogLik(self.coupled_state_coef(alpha, beta, transPi, q_norm, margprob), axis=1)
-    resp_temp, respPair_temp = from_log_marginals(self, logresp, logrespPair)
-
-    resp_per_group_temp = torch.sum(resp_temp, axis=0)
-    reorder = torch.argsort(resp_per_group_temp, descending=True)
-    resp_temp = torch.clone(resp_temp[:, reorder])
-    respPair_temp = respPair_temp[:, reorder, :][:, :, reorder]
-
-    # after resp_temp = resp_temp[:, reorder] (or clone thereof)
+    resp_temp, respPair_temp, reorder = _sort_by_mass(
+        *_assign(self, self.weight_mean(q_, snr_aux), startPi, transPi))
     y_trains_w, x_w, liks = self.warp_batch_by_resp_amtgp_cached(
         x_trains=x_trains,
         y_trains=y_trains,
-        resp_temp=resp_temp,  # the argument of estimate_q_all
+        resp_temp=resp_temp,
         f_ind_old=f_ind_old
     )
-
-    q__ = None
+    data, warp = _Data(x_trains, y_trains, startPi, transPi, reparam), _Warp(y_trains_w, x_w, liks)
     indexes_ = [[] for _ in range(self.n_outputs)]
     gpmodels_temp = [[] for _ in range(self.n_outputs)]
     for ld in range(self.n_outputs):
@@ -1138,14 +985,9 @@ def estimate_q_all(self, M, x_trains, y_trains, y_trains_w_, resp, respPair, q_,
                     else:
                         # No added indexes so createtemp
                         gp = self.create_gp_default(i=reorder[m])
-                    q[:, m, ld], q_lat[:, m, ld] = _fit_emission(self, gp, x_trains, y_trains_w[:, :, [ld], reorder[m]],
-                                                                         resp_temp[:, m], x_w, ld, reorder[m],
-                                                                         q=q_[:, reorder[m], ld],
-                                                                         q_lat=q_lat_[:, reorder[m], ld],
-                                                                         snr=self.snr_norm[:, ld])
-                    q[:, m, ld] = _flow_score(self, gp, q[:, m, ld], y_trains, ld, reorder[m])
-                    q[:, m, ld] = q[:, m, ld] + liks[:, reorder[m], ld]
-                    snr_aux[:, m, ld] = self.compute_snr(y_trains_w[:, :, ld, reorder[m]], gp)
+                    q[:, m, ld], q_lat[:, m, ld], snr_aux[:, m, ld] = _refit_and_score(
+                        self, gp, data, warp, resp_temp[:, m], ld, reorder[m],
+                        q=q_[:, reorder[m], ld], q_lat=q_lat_[:, reorder[m], ld])
                 else:
                     gp = gpmodels[ld][reorder[m]]
                     q[:, m, ld] = q_[:, reorder[m], ld]
@@ -1155,14 +997,9 @@ def estimate_q_all(self, M, x_trains, y_trains, y_trains_w_, resp, respPair, q_,
                 # New GP to add
                 gp = self.create_gp_default(i=reorder[m])
                 if len(indexes_[ld][m]) > 0.0:
-                    q[:, m, ld], q_lat[:, m, ld] = _fit_emission(self, gp, x_trains, y_trains_w[:, :, [ld], reorder[m]],
-                                                                         resp_temp[:, m], x_w, ld, reorder[m],
-                                                                         q=q_[:, reorder[m], ld],
-                                                                         q_lat=q_lat[:, reorder[m], ld],
-                                                                         snr=self.snr_norm[:, ld])
-                    q[:, m, ld] = _flow_score(self, gp, q[:, m, ld], y_trains, ld, reorder[m])
-                    q[:, m, ld] = q[:, m, ld] + liks[:, reorder[m], ld]
-                    snr_aux[:, m, ld] = self.compute_snr(y_trains_w[:, :, ld, reorder[m]], gp)
+                    q[:, m, ld], q_lat[:, m, ld], snr_aux[:, m, ld] = _refit_and_score(
+                        self, gp, data, warp, resp_temp[:, m], ld, reorder[m],
+                        q=q_[:, reorder[m], ld], q_lat=q_lat[:, reorder[m], ld])
                 else:
                     q[:, m, ld] = q_[:, m, ld]
                     q_lat[:, m, ld] = q_lat_[:, m, ld]
@@ -1175,9 +1012,6 @@ def estimate_q_all(self, M, x_trains, y_trains, y_trains_w_, resp, respPair, q_,
     q_bas_post, elbo_post = self.compute_q_elbo(resp_temp, respPair_temp, self.weight_mean(q, snr_aux),
                                                 self.weight_mean(q_lat, snr_aux), gpmodels_temp, M, snr=snr_aux,
                                                 post=post)
-    update_snr = True
-    if torch.any(torch.sum(resp_temp, dim=1) > 2.0):
-        _log(self, "STOP")
     if torch.all(_cluster_occupied(self, resp_temp)):
         if _reallocation_improves(q_bas + elbo_bas, q_bas_post + elbo_post):
             # self.gpmodels = gpmodels_temp
@@ -1190,10 +1024,7 @@ def estimate_q_all(self, M, x_trains, y_trains, y_trains_w_, resp, respPair, q_,
                 self.f_ind_old = f_ind_old[reorder]
                 self.y_w = y_trains_w
                 self.y_train = self.select_assigned_warp(y_trains_w, resp_temp)
-            if update_snr:
-                self.snr_norm = self.normalize_snr(snr_aux)
-            else:
-                snr_aux = snr_
+            self.snr_norm = self.normalize_snr(snr_aux)
             return resp_temp, respPair_temp, q, q_lat, snr_aux, y_trains_w, gpmodels_temp
         else:
             return resp, respPair, q_, q_lat_, snr_, y_trains_w_, gpmodels
@@ -1213,230 +1044,210 @@ def estimate_q_all(self, M, x_trains, y_trains, y_trains_w_, resp, respPair, q_,
             return resp, respPair, q_, q_lat_, snr_, y_trains_w, gpmodels
 
 
+def _current_cluster_scores(self, x_trains, y_trains, point_warp):
+    """Score observations against the current clusters without refitting them; also return their SNR."""
+    q = (_point_warp_classification_scores(self, x_trains, y_trains)
+         if point_warp else torch.zeros(y_trains.shape[0], self.M, self.n_outputs))
+    snr = torch.zeros(y_trains.shape[0], self.M, self.n_outputs)
+    for ld in range(self.n_outputs):
+        for m in range(self.M):
+            gp = self.gpmodels[ld][m]
+            if not point_warp:
+                for i in range(y_trains.shape[0]):
+                    q[i, m, ld] = gp.log_sq_error(x_trains[i], y_trains[i, :, [ld]], i=-1)
+            snr[:, m, ld] = self.compute_snr(y_trains[:, :, ld], gp)
+    return q, snr
+
+
+def _refresh_warp(self, x_trains, y_trains, resp, f_ind_old):
+    """Recompute the cached warps for ``resp`` and store them on the model; return (y_w, x_w)."""
+    y_w, x_w, liks = self.warp_batch_by_resp_amtgp_cached(
+        x_trains=x_trains, y_trains=y_trains, resp_temp=resp, f_ind_old=f_ind_old)
+    self.x_w, self.y_w, self.liks = x_w, y_w, liks
+    return y_w, x_w
+
+
+def _has_shared_terms(self):
+    """Whether emissions share an observation model or transition parameters across clusters."""
+    return self.observation_scope == 'shared' or self.transition_policies
+
+
+def _rescore_shared(self, x_trains, y_trains, q, q_lat, M):
+    """Rescore every cluster on the observation grids after a shared update."""
+    for ld in range(self.n_outputs):
+        for m in range(M):
+            q[:, m, ld] = self.gpmodels[ld][m].compute_sq_err_all(x_trains, y_trains[:, :, [ld]])
+            if self.transition_policies:
+                q_lat[:, m, ld] = self.gpmodels[ld][m].compute_q_lat_all(x_trains)
+
+
+def _update_shared_with_flow(self, x_trains, y_trains, resp, q, q_lat, M, f_ind_old):
+    """Shared update under point warps: re-warp, then rescore every cluster on its warped grids."""
+    self.update_shared_observation(resp)
+    y_w, x_w = _refresh_warp(self, x_trains, y_trains, resp, f_ind_old)
+    for ld in range(self.n_outputs):
+        for m in range(M):
+            gp = self.gpmodels[ld][m]
+            grids = _flow_inputs(self, x_trains, x_w, ld, m)
+            q[:, m, ld] = _flow_score(self, gp, gp.compute_sq_err_all(grids, y_trains[:, :, [ld]]), y_trains, ld, m)
+            if self.transition_policies:
+                q_lat[:, m, ld] = gp.compute_q_lat_all(grids)
+    return y_w
+
+
 def classify_batch(self, x_trains, y_trains, learning=False, it_limit=None, warp=False):
+    """Assign new observations to the fitted clusters.
+
+    With ``learning=False`` the model is unchanged and MAP labels are returned. With
+    ``learning=True`` the observations are appended to the training batch, every
+    cluster is refitted on the joint responsibilities and the offline schedule continues.
+    """
     if getattr(self, 'transition_topology', 'ergodic') != 'ergodic':
         raise ValueError('Ordered topology does not support legacy batch classification')
     warp = _alignment.configured(self).enabled(warp)
     point_warp = warp and getattr(self.alignment, 'supports_batch_lds_input_warp', False)
     if warp and getattr(self.alignment, 'uses_candidate_input_warp', False) and not point_warp:
         raise NotImplementedError('GP-flow input warps are supported by offline.fit, not classify_batch')
+    x_trains = self.cond_cuda(self.cond_to_torch(x_trains))
+    y_trains = self.cond_cuda(self.cond_to_torch(y_trains))
     if not learning:
-        x_trains = self.cond_cuda(self.cond_to_torch(x_trains))
-        y_trains = self.cond_cuda(self.cond_to_torch(y_trains))
-        q = (_point_warp_classification_scores(self, x_trains, y_trains)
-             if point_warp else torch.zeros(y_trains.shape[0], self.M, self.n_outputs))
-        snr = torch.zeros(y_trains.shape[0], self.M, self.n_outputs)
-        for ld in range(self.n_outputs):
-            for m in range(self.M):
-                gp = self.gpmodels[ld][m]
-                if not point_warp:
-                    for i in range(y_trains.shape[0]):
-                        q[i, m, ld] = gp.log_sq_error(x_trains[i], y_trains[i, :, [ld]], i=-1)
-                snr[:, m, ld] = self.compute_snr(y_trains[:, :, ld], gp)
-        transTheta = self.transTheta
-        startTheta = self.startTheta
-        transPi = (self.hdp.classification_log_transitions(self.M, transTheta)
+        q, snr = _current_cluster_scores(self, x_trains, y_trains, point_warp)
+        transPi = (self.hdp.classification_log_transitions(self.M, self.transTheta)
                    if self.hmm_switch else self.hdp.iid_log_transitions(self.M))
-        # Calculate LOG of start state prob vector
-        startPi = (self.hdp.classification_log_start(self.M, startTheta)
+        startPi = (self.hdp.classification_log_start(self.M, self.startTheta)
                    if self.hmm_switch else self.hdp.expected_log_iid_weights(self.M))
-
         q_norm, _ = self.LogLik(self.weight_mean(q, snr))
         alpha, beta, margprob = assignment_messages(self, startPi, transPi, q_norm)
-        resplog_temp, _ = self.LogLik(state_log_weights(alpha, beta, margprob), axis=1)
-        respPairlog_temp, _ = self.LogLik(self.coupled_state_coef(alpha, beta, transPi, q_norm, margprob), axis=1)
-        resp = self._safe_exp(resplog_temp)
-        return torch.argmax(resp, dim=1)
-    if learning:
-        x_trains = self.cond_cuda(self.cond_to_torch(x_trains))
-        y_trains = self.cond_cuda(self.cond_to_torch(y_trains))
-        q_new = (_point_warp_classification_scores(self, x_trains, y_trains)
-                 if point_warp else torch.zeros(y_trains.shape[0], self.M, self.n_outputs))
-        snr_new = torch.zeros(y_trains.shape[0], self.M, self.n_outputs)
-        for ld in range(self.n_outputs):
-            for m in range(self.M):
-                gp = self.gpmodels[ld][m]
-                if not point_warp:
-                    for i in range(y_trains.shape[0]):
-                        q_new[i, m, ld] = gp.log_sq_error(x_trains[i], y_trains[i, :, [ld]], i=-1)
-                snr_new[:, m, ld] = self.compute_snr(y_trains[:, :, ld], gp)
-        transTheta = self.transTheta
-        startTheta = self.startTheta
-        transPi = (self.hdp.batch_log_transitions(self.M, transTheta) if self.hmm_switch
-                   else self.hdp.iid_log_transitions(self.M))
-        # Calculate LOG of start state prob vector
-        startPi = (self.hdp.batch_log_start(self.M, startTheta) if self.hmm_switch
-                   else self.hdp.expected_log_iid_weights(self.M))
+        resplog, _ = self.LogLik(state_log_weights(alpha, beta, margprob), axis=1)
+        return torch.argmax(self._safe_exp(resplog), dim=1)
 
-        q_norm, _ = self.LogLik(self.weight_mean(q_new, snr_new))
-        alpha, beta, margprob = assignment_messages(self, startPi, transPi, q_norm)
-        resplog_temp, _ = self.LogLik(state_log_weights(alpha, beta, margprob), axis=1)
-        respPairlog_temp, _ = self.LogLik(self.coupled_state_coef(alpha, beta, transPi, q_norm, margprob), axis=1)
-        resp_new, respPair_new = from_log_marginals(self, resplog_temp, respPairlog_temp)
-        x_trains = torch.concatenate([self.x_train, x_trains])
-        y_trains = torch.concatenate([self.y_train, y_trains])
-        _proposal_search.initialize(self, y_trains)
-        y_trains_w = y_trains
-        self.T = y_trains.shape[0]
-        resp, respPair = torch.concatenate([self.resp_last, resp_new]), torch.concatenate(
-            [self.respPair_last, respPair_new])
-        if self.hard_assignments:
-            # The appended block now belongs to the same sequence: include its
-            # boundary transition and repair any pre-fix retained hard pairs.
-            respPair = hard_pairs(resp)
-        self.snr_norm = torch.concatenate([self.snr_norm, self.normalize_snr(snr_new)])
-        if point_warp:
-            self.warp = True
-            y_trains_w, x_w, liks = self.warp_batch_by_resp_amtgp_cached(
-                x_trains=x_trains, y_trains=y_trains, resp_temp=resp,
-                f_ind_old=self.f_ind_old)
-            self.x_w, self.y_w, self.liks = x_w, y_trains_w, liks
-        resp_per_group_temp = torch.sum(resp, dim=0)
-        reorder = torch.argsort(resp_per_group_temp, descending=True)
-        resp = resp[:, reorder]
-        respPair = respPair[:, reorder][:, :, reorder]
-        startPi = startPi[reorder]
-        transPi = transPi[reorder][:, reorder]
+    # Learning: score the new block against the current clusters, append it to the training batch.
+    q_new, snr_new = _current_cluster_scores(self, x_trains, y_trains, point_warp)
+    transPi = (self.hdp.batch_log_transitions(self.M, self.transTheta) if self.hmm_switch
+               else self.hdp.iid_log_transitions(self.M))
+    startPi = (self.hdp.batch_log_start(self.M, self.startTheta) if self.hmm_switch
+               else self.hdp.expected_log_iid_weights(self.M))
+    resp_new, respPair_new = _assign(self, self.weight_mean(q_new, snr_new), startPi, transPi)
+    x_trains = torch.concatenate([self.x_train, x_trains])
+    y_trains = torch.concatenate([self.y_train, y_trains])
+    _proposal_search.initialize(self, y_trains)
+    y_trains_w = y_trains
+    self.T = y_trains.shape[0]
+    resp = torch.concatenate([self.resp_last, resp_new])
+    respPair = torch.concatenate([self.respPair_last, respPair_new])
+    if self.hard_assignments:
+        # The appended block now belongs to the same sequence: include its
+        # boundary transition and repair any pre-fix retained hard pairs.
+        respPair = hard_pairs(resp)
+    self.snr_norm = torch.concatenate([self.snr_norm, self.normalize_snr(snr_new)])
+    if point_warp:
+        self.warp = True
+        y_trains_w, x_w = _refresh_warp(self, x_trains, y_trains, resp, self.f_ind_old)
+    resp, respPair, reorder = _sort_by_mass(resp, respPair)
+    startPi = startPi[reorder]
+    transPi = transPi[reorder][:, reorder]
 
-        q = torch.zeros(y_trains.shape[0], self.M, self.n_outputs)
-        q_lat = torch.zeros(y_trains.shape[0], self.M, self.n_outputs)
-        snr = torch.zeros(y_trains.shape[0], self.M, self.n_outputs)
+    # Refit every cluster from scratch on the joint batch.
+    q = torch.zeros(y_trains.shape[0], self.M, self.n_outputs)
+    q_lat = torch.zeros(y_trains.shape[0], self.M, self.n_outputs)
+    snr = torch.zeros(y_trains.shape[0], self.M, self.n_outputs)
+    gpmodels_temp = [[] for _ in range(self.n_outputs)]
+    for ld in range(self.n_outputs):
+        for m in range(self.M):
+            gp = _reset(self.gpmodel_deepcopy(self.gpmodels[ld][reorder[m]]))
+            if point_warp:
+                candidate = int(reorder[m])
+                q[:, m, ld], q_lat[:, m, ld] = _fit_emission(
+                    self, gp, x_trains, y_trains[:, :, [ld]], resp[:, m], x_w, ld, candidate)
+                q[:, m, ld] = _flow_score(self, gp, q[:, m, ld], y_trains, ld, candidate)
+            else:
+                q[:, m, ld], q_lat[:, m, ld] = gp.full_pass_weighted(x_trains, y_trains[:, :, [ld]], resp[:, m])
+            snr[:, m, ld] = self.compute_snr(y_trains[:, :, ld], gp)
+            gpmodels_temp[ld].append(gp)
+    self.gpmodels = gpmodels_temp
+    _synchronize_cluster_slots(self, reorder, gpmodels_temp)
+    self.f_ind_old = self.f_ind_old[reorder]
+    if point_warp and _has_shared_terms(self):
+        y_trains_w = _update_shared_with_flow(self, x_trains, y_trains, resp, q, q_lat, self.M, self.f_ind_old)
+    resp, respPair = _assign(self, self.weight_mean(q, snr), startPi, transPi)
 
-        gpmodels_temp = [[] for _ in range(self.n_outputs)]
-        for ld in range(self.n_outputs):
-            for m in range(self.M):
-                gp = self.gpmodel_deepcopy(self.gpmodels[ld][reorder[m]])
-                if gp.fitted:
-                    gp.reinit_LDS(save_last=False)
-                    gp.reinit_GP(save_last=False)
-                if point_warp:
-                    candidate = int(reorder[m])
-                    q[:, m, ld], q_lat[:, m, ld] = _fit_emission(
-                        self, gp, x_trains, y_trains[:, :, [ld]], resp[:, m],
-                        x_w, ld, candidate)
-                    q[:, m, ld] = _flow_score(self, gp, q[:, m, ld],
-                                               y_trains, ld, candidate)
-                else:
-                    q[:, m, ld], q_lat[:, m, ld] = gp.full_pass_weighted(
-                        x_trains, y_trains[:, :, [ld]], resp[:, m])
-                snr[:, m, ld] = self.compute_snr(y_trains[:, :, ld], gp)
-                gpmodels_temp[ld].append(gp)
-        self.gpmodels = gpmodels_temp
-        _synchronize_cluster_slots(self, reorder, gpmodels_temp)
-        self.f_ind_old = self.f_ind_old[reorder]
-        if point_warp and (self.observation_scope == 'shared' or self.transition_policies):
-            self.update_shared_observation(resp)
-            y_trains_w, x_w, liks = self.warp_batch_by_resp_amtgp_cached(
-                x_trains=x_trains, y_trains=y_trains, resp_temp=resp,
-                f_ind_old=self.f_ind_old)
-            self.x_w, self.y_w, self.liks = x_w, y_trains_w, liks
-            for ld in range(self.n_outputs):
-                for m in range(self.M):
-                    gp = self.gpmodels[ld][m]
-                    grids = _flow_inputs(self, x_trains, x_w, ld, m)
-                    q[:, m, ld] = _flow_score(
-                        self, gp, gp.compute_sq_err_all(
-                            grids, y_trains[:, :, [ld]]), y_trains, ld, m)
-                    if self.transition_policies:
-                        q_lat[:, m, ld] = gp.compute_q_lat_all(grids)
-        q_norm, _ = self.LogLik(self.weight_mean(q, snr))
-        alpha, beta, margprob = assignment_messages(self, startPi, transPi, q_norm)
-        resplog_temp, _ = self.LogLik(state_log_weights(alpha, beta, margprob), axis=1)
-        respPairlog_temp, _ = self.LogLik(self.coupled_state_coef(alpha, beta, transPi, q_norm, margprob), axis=1)
-        resp, respPair = from_log_marginals(self, resplog_temp, respPairlog_temp)
-
-        startStateCount = self.cond_cuda(resp[0])
-        transStateCount = self.cond_cuda(self.hdp.transition_counts(respPair))
-        reallocate = False
-        elbo = self.elbo_last
-        iteration = 0
-        while True:
-            self._proposal_iteration = iteration
-            resp, respPair, q, q_lat, snr, end = self.refill(resp, respPair, startStateCount, transStateCount, q,
-                                                             q_lat, snr)
+    # Continue the offline schedule on the joint batch.
+    startStateCount = self.cond_cuda(resp[0])
+    transStateCount = self.cond_cuda(self.hdp.transition_counts(respPair))
+    reallocate = False
+    elbo = self.elbo_last
+    iteration = 0
+    while True:
+        self._proposal_iteration = iteration
+        resp, respPair, q, q_lat, snr, end = self.refill(resp, respPair, startStateCount, transStateCount, q,
+                                                         q_lat, snr)
+        M = self.M
+        if end:
+            break
+        _log(self, f'\n=== Offline iteration {iteration + 1} (classification learning) ===', flush=True)
+        resp, respPair, q, q_lat, snr, y_trains_w, reallocate = self.variational_local_terms_batch(
+            M, x_trains, y_trains, y_trains_w, self.transTheta, self.startTheta, resp, respPair, q, q_lat, snr,
+            reallocate)
+        if resp.shape[1] > M:
+            self.M = M + 1
             M = self.M
-            if end:
-                break
-            _log(self, f'\n=== Offline iteration {iteration + 1} (classification learning) ===',
-                 flush=True)
-            resp, respPair, q, q_lat, snr, y_trains_w, reallocate = self.variational_local_terms_batch(M, x_trains,
-                                                                                                       y_trains,
-                                                                                                       y_trains_w,
-                                                                                                       self.transTheta,
-                                                                                                       self.startTheta,
-                                                                                                       resp,
-                                                                                                       respPair, q,
-                                                                                                       q_lat, snr,
-                                                                                                       reallocate)
-            if resp.shape[1] > M:
-                self.M = M + 1
-                M = self.M
-            resp__ = torch.clone(resp)
-            respPair__ = torch.clone(respPair)
-            # Update HDP variational params.
-            if self.hmm_switch:
-                startStateCount = self.cond_cuda(resp__[0])
-                transStateCount = self.cond_cuda(self.hdp.transition_counts(respPair__))
-                self.reinit_global_params(M, transStateCount, startStateCount)
-                nIters = 2
-                for giter in range(nIters):
-                    self.transTheta, self.startTheta = self._calcThetaFull(self.cond_cuda(transStateCount),
-                                                                           self.cond_cuda(startStateCount), M + 1)
-                    self.rho, self.omega = self.find_optimum_rhoOmega()
-                transPi = self.hdp.stored_log_transitions(M, self.transTheta)
-            else:
-                startStateCount = resp__.sum(dim=0)
-                transStateCount = torch.zeros((M + 1, M + 1), device=resp.device,
-                                              dtype=resp.dtype)
-                self.hdp.update_iid_weights(resp__)
-                transPi = self.hdp.iid_log_transitions(M)
+        startStateCount, transStateCount, self.trans_A = _update_hdp_after_step(self, resp, respPair, M)
+        if self.T <= 1:
+            break
+        elbo_ = self.calcELBO_NonlinearTerms(resp=self.cond_to_numpy(self.cond_cpu(resp)),
+                                             respPair=self.cond_to_numpy(self.cond_cpu(respPair)))
+        q_obs, elbo_lin = self.compute_q_elbo(resp, respPair, self.weight_mean(q), self.weight_mean(q_lat),
+                                              self.gpmodels, self.M, snr='saved', post=False,
+                                              birth_score=False)
+        elbo_ = elbo_ + elbo_lin + q_obs
+        if self.verbose:
+            _log(self, f'Iteration {iteration + 1}: ELBO={float(elbo_):.6g}, '
+                 f'delta_ELBO={float(elbo_ - elbo):+.6g}, '
+                 f'responsibilities={resp.sum(0).detach().cpu().tolist()}', flush=True)
+        iteration = iteration + 1
+        resp_group = torch.sum(resp, dim=0)
+        self.train_elbo.append(elbo_)
+        self.resp_assigned.append(torch.argmax(resp, dim=1))
+        self.q_last, self.q_lat_last, self.snr_last = q, q_lat, snr
+        self.startStateCount_last, self.transStateCount_last = startStateCount, transStateCount
+        self.resp_last, self.respPair_last = resp, respPair
+        self.x_train, self.y_train = x_trains, y_trains
+        self.y_w = y_trains_w
+        self.elbo_last = elbo_
+        if it_limit is not None and iteration >= it_limit:
+            break
+        repeated = (len(self.resp_assigned) > 1
+                    and self.resp_assigned[-2].shape[0] == self.resp_assigned[-1].shape[0]
+                    and torch.all(self.resp_assigned[-2] == self.resp_assigned[-1]))
+        if not (torch.where(resp_group == 0.0)[0].shape[0] > 1.0 or repeated):
+            elbo = elbo_
+            self.y_train = y_trains
+        elif warp_computed or not warp:
+            if not warp:
+                self.y_train = y_trains
+            break
+        else:
+            # Stopped once without warps: warp the current state and run one more round.
+            elbo = elbo_
+            q, q_lat, warp_computed = self.compute_warp_actual_state(x_trains, y_trains, q=q, q_lat=q_lat)
 
-            # Update transition matrix (identical rows in independent-mixture mode).
-            self.trans_A = transPi
-            # Compute ELBO and start steps of EM
-            if self.T > 1:
-                elbo_ = self.calcELBO_NonlinearTerms(resp=self.cond_to_numpy(self.cond_cpu(resp)),
-                                                     respPair=self.cond_to_numpy(self.cond_cpu(respPair)))
-                q_obs, elbo_lin = self.compute_q_elbo(resp, respPair, self.weight_mean(q), self.weight_mean(q_lat),
-                                                      self.gpmodels, self.M, snr='saved', post=False,
-                                                      birth_score=False)
-                elbo_ = elbo_ + elbo_lin + q_obs
-                if self.verbose:
-                    _log(self, f'Iteration {iteration + 1}: ELBO={float(elbo_):.6g}, '
-                         f'delta_ELBO={float(elbo_ - elbo):+.6g}, '
-                         f'responsibilities={resp.sum(0).detach().cpu().tolist()}', flush=True)
-                iteration = iteration + 1
-                resp_group = torch.sum(resp, dim=0)
-                self.train_elbo.append(elbo_)
-                self.resp_assigned.append(torch.argmax(resp, dim=1))
-                self.q_last, self.q_lat_last, self.snr_last = q, q_lat, snr
-                self.startStateCount_last, self.transStateCount_last = startStateCount, transStateCount
-                self.resp_last, self.respPair_last = resp, respPair
-                self.x_train, self.y_train = x_trains, y_trains
-                self.y_w = y_trains_w
-                self.elbo_last = elbo_
-                if it_limit is not None and iteration >= it_limit:
-                    break
-                if (torch.where(resp_group == 0.0)[0].shape[0] > 1.0 or
-                        (len(self.resp_assigned) > 1 and (
-                                self.resp_assigned[-2].shape[0] == self.resp_assigned[-1].shape[0])
-                         and torch.all(self.resp_assigned[-2] == self.resp_assigned[-1]))):
-                    if warp_computed or not warp:
-                        if not warp:
-                            self.y_train = y_trains
-                        break
-                    else:
-                        elbo = elbo_
-                        q, q_lat, warp_computed = self.compute_warp_actual_state(x_trains, y_trains, q=q,
-                                                                                 q_lat=q_lat)
-                else:
-                    elbo = elbo_
-                    self.y_train = y_trains
-            else:
-                break
+
+def _fit_labelled_clusters(self, x_trains, y_trains, resp, q, q_lat, snr, M):
+    """Fit every cluster, from a reset copy of the first emission, on its labelled observations."""
+    for ld in range(self.n_outputs):
+        for m in range(M):
+            gp = _reset(self.gpmodel_deepcopy(self.gpmodels[0][0]), warm_start=False)
+            q[:, m, ld], q_lat[:, m, ld] = gp.full_pass_weighted(x_trains, y_trains[:, :, [ld]], resp[:, m])
+            snr[:, m, ld] = self.compute_snr(y_trains[:, :, ld], gp)
+            self.gpmodels[ld][m] = gp
 
 
 def fit_labels(self, x_trains, y_trains, labels, M, warp=False):
+    """Fit the model to a given labelling with ``M`` clusters (no proposal search).
+
+    Every cluster is fitted on the observations with its label, then the HDP global
+    parameters, representers and ELBO are set from that partition.
+    """
     if getattr(self, 'transition_topology', 'ergodic') != 'ergodic':
         raise ValueError('Ordered topology does not support legacy label-conditioned fitting')
     warp = _alignment.configured(self).enabled(warp)
@@ -1464,105 +1275,48 @@ def fit_labels(self, x_trains, y_trains, labels, M, warp=False):
     q = torch.zeros(y_trains.shape[0], M, self.n_outputs)
     q_lat = torch.zeros(y_trains.shape[0], M, self.n_outputs)
     snr = torch.zeros(y_trains.shape[0], M, self.n_outputs)
-    for ld in range(self.n_outputs):
-        for m in range(M):
-            gp = self.gpmodel_deepcopy(self.gpmodels[0][0])
-            if gp.fitted:
-                gp.reinit_LDS(save_last=False, warm_start=False)
-                gp.reinit_GP(save_last=False)
-            q[:, m, ld], q_lat[:, m, ld] = gp.full_pass_weighted(x_trains, y_trains[:, :, [ld]],
-                                                                 resp[:, m])
-            snr[:, m, ld] = self.compute_snr(y_trains[:, :, ld], gp)
-            self.gpmodels[ld][m] = gp
-    if self.observation_scope == 'shared' or self.transition_policies:
+    _fit_labelled_clusters(self, x_trains, y_trains, resp, q, q_lat, snr, M)
+    if _has_shared_terms(self):
         self.update_shared_observation(resp)
-        for ld in range(self.n_outputs):
-            for m in range(M):
-                q[:, m, ld] = self.gpmodels[ld][m].compute_sq_err_all(
-                    x_trains, y_trains[:, :, [ld]])
-                if self.transition_policies:
-                    q_lat[:, m, ld] = self.gpmodels[ld][m].compute_q_lat_all(x_trains)
+        _rescore_shared(self, x_trains, y_trains, q, q_lat, M)
     if point_warp:
-        y_trains_w, x_w, liks = self.warp_batch_by_resp_amtgp_cached(
-            x_trains=x_trains, y_trains=y_trains, resp_temp=resp,
-            f_ind_old=getattr(self, 'f_ind_old', None))
-        self.x_w, self.y_w, self.liks = x_w, y_trains_w, liks
+        # Refit on the point-warped grids, starting from the label fit above.
+        _, x_w = _refresh_warp(self, x_trains, y_trains, resp, getattr(self, 'f_ind_old', None))
         for ld in range(self.n_outputs):
             for m in range(M):
-                gp = self.gpmodel_deepcopy(self.gpmodels[ld][m])
-                if gp.fitted:
-                    gp.reinit_LDS(save_last=False, warm_start=False)
-                    gp.reinit_GP(save_last=False)
+                gp = _reset(self.gpmodel_deepcopy(self.gpmodels[ld][m]), warm_start=False)
                 q[:, m, ld], q_lat[:, m, ld] = _fit_emission(
-                    self, gp, x_trains, y_trains[:, :, [ld]], resp[:, m],
-                    x_w, ld, m)
+                    self, gp, x_trains, y_trains[:, :, [ld]], resp[:, m], x_w, ld, m)
                 q[:, m, ld] = _flow_score(self, gp, q[:, m, ld], y_trains, ld, m)
                 snr[:, m, ld] = self.compute_snr(y_trains[:, :, ld], gp)
                 self.gpmodels[ld][m] = gp
-        if self.observation_scope == 'shared' or self.transition_policies:
-            self.update_shared_observation(resp)
-            y_trains_w, x_w, liks = self.warp_batch_by_resp_amtgp_cached(
-                x_trains=x_trains, y_trains=y_trains, resp_temp=resp,
-                f_ind_old=getattr(self, 'f_ind_old', None))
-            self.x_w, self.y_w, self.liks = x_w, y_trains_w, liks
-            for ld in range(self.n_outputs):
-                for m in range(M):
-                    gp = self.gpmodels[ld][m]
-                    grids = _flow_inputs(self, x_trains, x_w, ld, m)
-                    q[:, m, ld] = _flow_score(
-                        self, gp, gp.compute_sq_err_all(
-                            grids, y_trains[:, :, [ld]]), y_trains, ld, m)
-                    if self.transition_policies:
-                        q_lat[:, m, ld] = gp.compute_q_lat_all(grids)
+        if _has_shared_terms(self):
+            _update_shared_with_flow(self, x_trains, y_trains, resp, q, q_lat, M, getattr(self, 'f_ind_old', None))
     elif warp:
-        q, q_lat, warp_computed, y_trains = self.compute_warp_actual_state(x_trains, y_trains, q=q,
-                                                                           q_lat=q_lat)
-        for ld in range(self.n_outputs):
-            for m in range(M):
-                gp = self.gpmodel_deepcopy(self.gpmodels[0][0])
-                if gp.fitted:
-                    gp.reinit_LDS(save_last=False, warm_start=False)
-                    gp.reinit_GP(save_last=False)
-                q[:, m, ld], q_lat[:, m, ld] = gp.full_pass_weighted(x_trains, y_trains[:, :, [ld]],
-                                                                     resp[:, m])
-                snr[:, m, ld] = self.compute_snr(y_trains[:, :, ld], gp)
-                self.gpmodels[ld][m] = gp
-        if self.observation_scope == 'shared' or self.transition_policies:
+        # Warp every observation towards its labelled cluster, then refit on the warped data.
+        q, q_lat, _, y_trains = self.compute_warp_actual_state(x_trains, y_trains, q=q, q_lat=q_lat)
+        _fit_labelled_clusters(self, x_trains, y_trains, resp, q, q_lat, snr, M)
+        if _has_shared_terms(self):
             self.update_shared_observation(resp)
-            for ld in range(self.n_outputs):
-                for m in range(M):
-                    q[:, m, ld] = self.gpmodels[ld][m].compute_sq_err_all(
-                        x_trains, y_trains[:, :, [ld]])
-                    if self.transition_policies:
-                        q_lat[:, m, ld] = self.gpmodels[ld][m].compute_q_lat_all(x_trains)
+            _rescore_shared(self, x_trains, y_trains, q, q_lat, M)
     self.q.append(q)
-    resp__ = torch.clone(resp)
-    respPair__ = torch.clone(respPair)
-    # Update HDP variational params.
-    startStateCount = self.cond_cuda(resp__[0])
-    transStateCount = self.cond_cuda(self.hdp.transition_counts(respPair__))
+    # HDP global parameters from the label counts.
+    startStateCount = self.cond_cuda(torch.clone(resp)[0])
+    transStateCount = self.cond_cuda(self.hdp.transition_counts(torch.clone(respPair)))
     resp, respPair, q, q_lat, snr, end = self.refill(resp, respPair, startStateCount, transStateCount, q, q_lat,
                                                      snr)
-
     if self.hmm_switch:
-        self.reinit_global_params(M, transStateCount, startStateCount)
-        nIters = 2
-        for giter in range(nIters):
-            self.transTheta, self.startTheta = self._calcThetaFull(self.cond_cuda(transStateCount),
-                                                                   self.cond_cuda(startStateCount), M + 1)
-            self.rho, self.omega = self.find_optimum_rhoOmega()
+        _fit_hdp_theta(self, M, transStateCount, startStateCount)
     else:
         self.hdp.update_iid_weights(resp)
-    transTheta = self.transTheta
-    startTheta = self.startTheta
-    transPi = (self.hdp.batch_log_transitions(M, transTheta) if self.hmm_switch
-               else self.hdp.iid_log_transitions(M))
-    self.trans_A = transPi
+    self.trans_A = (self.hdp.batch_log_transitions(M, self.transTheta) if self.hmm_switch
+                    else self.hdp.iid_log_transitions(M))
     self.resp_assigned.append(torch.argmax(resp, dim=1))
     self.q_last, self.q_lat_last, self.snr_last = q, q_lat, snr
     self.startStateCount_last, self.transStateCount_last = startStateCount, transStateCount
     self.resp_last, self.respPair_last = resp, respPair
     self.snr_norm = self.normalize_snr(snr)
+    # Representer of each cluster: its best-scoring labelled observation.
     self.f_ind_old = torch.zeros(M, device=self.device).long()
     for m in range(self.M):
         ind = self.gpmodels[0][m].indexes
@@ -1575,4 +1329,3 @@ def fit_labels(self, x_trains, y_trains, labels, M, warp=False):
     elbo_ = elbo_ + elbo_lin + q_obs
     _log(self, '\n-------ELBO:' + str(elbo_) + '-------')
     self.elbo_last = elbo_
-
