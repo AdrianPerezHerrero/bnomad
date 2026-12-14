@@ -197,6 +197,44 @@ def _begin_step(self, x_train, y, warp, force_model, minibatch, *, fast):
     return grid, observations, scores, minibatch or None
 
 
+def _choose_cluster(self, t, resp, respPair, force_model, log_resp=None):
+    """Cluster of the new sample: its MAP assignment, the best existing cluster at
+    the max_models cap, or the forced cluster (which rewrites the last step).
+
+    Returns the cluster and the effective forced cluster (None if not forced).
+    """
+    weights = self.cond_to_numpy(self.cond_cpu(resp[-1]))
+    if log_resp is None:
+        log_resp = np.log(np.maximum(weights, 1e-12))
+    model = int(np.argmax(weights))
+    if self.max_models is not None and model >= self.max_models:
+        force_model = int(np.argmax(log_resp[:-1]))
+        model = force_model
+    if force_model is not None:
+        if self.verbose:
+            print(f"Sample {t + 1}: assignment overridden by forced cluster "
+                  f"{int(force_model) + 1}.", flush=True)
+        weights[:] = 0.0
+        weights[force_model] = 1.0
+        model = int(np.argmax(weights))
+        force_last(resp, respPair, model)
+    return model, force_model
+
+
+def _add_cluster(self, template, warp):
+    """Append an empty cluster; a fitted template (or None) lends its GP kernel."""
+    self.M = self.M + 1
+    for ld in range(self.n_outputs):
+        fitted_kernel = (self.gpmodels[ld][template].gp.kernel
+                         if template is not None and self.gpmodels[ld][template].fitted
+                         else None)
+        self.gpmodels[ld].append(self.create_gp_default(fitted_kernel=fitted_kernel))
+        self.wp_sys[ld].append(self.create_wp_sys_default())
+    if getattr(self.alignment, 'uses_candidate_input_warp', False) and warp:
+        self.alignment.bind_birth(self, self.M - 1)
+    self.x_basis.append(self.x_basis_ini)
+
+
 def _commit_step(self, resp, pairs, q, latent, observations, scores, order,
                  minibatch, warp, birth, *, fast):
     """Update each channel once in the accepted order and save one prefix."""
@@ -254,22 +292,51 @@ def _commit_step(self, resp, pairs, q, latent, observations, scores, order,
 
 
 def update(self, x_train, y, warp=False, force_model=None, minibatch=0, classify=False):
-    """
-    Include the sample received and restimate all the parameters of the
-    full model, including the state-space and the GPS.
-    Parameters
-    ----------
-    y : array sample of shape (s_samples)
+    """Include one sample and re-estimate the model.
 
-    Returns
-    -------
-    self : returns an instance of self.
+    The sample is scored under every cluster. From the second sample on, a
+    newborn cluster is compared with absorbing the sample into each existing
+    cluster, by the ELBO over all samples. The chosen assignment is committed.
     """
     if classify:
         return _classify(self, x_train, y, warp)
     t, M = self.T, self.M
     x_train, y_mod, liks, minibatch = _begin_step(
         self, x_train, y, warp, force_model, minibatch, fast=False)
+    q_aux, q_lat, grids, template = _score_sample(self, t, M, x_train, y_mod, liks)
+    if t > 0:
+        q_chos, q_lat_chos, resp, resplog, respPair, template = _compare_birth_and_absorb(
+            self, t, M, q_aux, q_lat, grids, y_mod, liks, warp, minibatch)
+    else:
+        if self.verbose:
+            print(f"Sample {t + 1}: initial cluster; birth and absorb ELBO "
+                  "comparisons need a previous sample.", flush=True)
+        q_chos = q_aux
+        q_lat_chos = q_lat
+        resp, resplog, respPair, respPairlog = self.variational_local_terms(q_aux, self.transTheta, self.startTheta)
+    model, force_model = _choose_cluster(
+        self, t, resp, respPair, force_model, self.cond_to_numpy(self.cond_cpu(resplog[-1])))
+    birth = model == self.M
+    if birth:
+        _add_cluster(self, None if self.hard_assignments else template, warp)
+    if force_model is None or birth:
+        resp, respPair, q_chos, q_lat_chos, reorder = self.reorder(resp, respPair, q_chos, q_lat_chos)
+    else:
+        reorder = torch.arange(self.M, device=resp.device)
+    if force_model is not None:
+        model = int(resp[-1].argmax())
+        q_chos[-1, model] = torch.max(q_chos[-1])
+        q_lat_chos[-1, model] = torch.max(q_lat_chos[-1])
+    _commit_step(self, resp, respPair, q_chos, q_lat_chos, y_mod, liks,
+                 reorder, minibatch, warp, birth, fast=False)
+
+
+def _score_sample(self, t, M, x_train, y_mod, liks):
+    """Score the new sample under each cluster (q_aux) with its latent terms (q_lat).
+
+    The last column is reserved for a newborn cluster. Also returns the stacked
+    grids and the last cluster index, the birth kernel template of a first sample.
+    """
     q_aux = x_train.new_full((self.T, self.M + 1, self.n_outputs), -np.inf)
     q_lat = torch.zeros_like(q_aux)
     if t > 0:
@@ -294,171 +361,126 @@ def update(self, x_train, y, warp=False, force_model=None, minibatch=0, classify
                 latent_gp.backwards_pair(1.0)
                 q_lat[:, m, ld] = self._update_q_lat_tail(
                     latent_gp, q_lat[:, m, ld], [t], h_ini=1.0)
-            #q_aux[[-1], m, ld] = self.estimate_new(t, gp, self.x_train[-1], y_mod[m][-1], h=1.0)
-    if t > 0:
-        resp, resp_log, respPair, respPair_log = self.variational_local_terms(q_aux, self.transTheta,
-                                                                              self.startTheta)
-        q_all, elbo, baseline_parts = _online_objective(
-            self, resp[:-1, :-1], respPair[:-1, :-1, :-1],
-            self.weight_mean(q_aux)[:-1, :-1],
-            self.weight_mean(q_lat)[:-1, :-1], self.gpmodels, self.M,
-            snr='saved', post=False, one_sample=True)
-    if t > 0:
-        # Define order
-        q_ord = torch.argsort(self.weight_mean(q_aux)[-1, :-1], descending=True)
-        m = q_ord[-1].item()
-        if getattr(self.alignment, 'uses_candidate_input_warp', False) and warp:
-            self.alignment.prepare_birth(self, m, self.x_train[-1], y_mod[-1][-1])
-        # m = q_ord[0].item()
-        q_prev = torch.clone(q_aux)
-        q_lat_prev = torch.clone(q_lat)
-        for ld in range(self.n_outputs):
-            prov_gp, q_prev[-1, -1, ld] = _birth_component(
-                self, t, m, ld, y_mod[-1][-1], liks)
-            self.gpmodels[ld].append(prov_gp)
-            # self.M = M + 1
-            q_lat_prev[:, -1, ld] = prov_gp.compute_q_lat_all(grids, h_ini=1.0)
-        resp_prev, resp_prev_log, respPair_prev, respPair_prev_log = self.variational_local_terms(q_prev,
-                                                                                                  self.transTheta,
-                                                                                                  self.startTheta)
-        q_prev_post, elbo_prev_post, birth_parts = _online_objective(
-            self, resp_prev, respPair_prev, self.weight_mean(q_prev),
-            self.weight_mean(q_lat_prev), self.gpmodels, self.M,
-            snr='saved', one_sample=True, post=True)
-        if self.verbose:
-            baseline_total = q_all + elbo
-            _report_online_objective(self, t, 'baseline before sample',
-                                     q_all, elbo, baseline_parts)
-            _report_online_objective(self, t, 'birth proposal',
-                                     q_prev_post, elbo_prev_post, birth_parts,
-                                     baseline_total, candidate=M)
-        elbo_prev_post = elbo_prev_post - elbo  # / np.log(self.T + 1)
-        q_prev_post = q_prev_post - q_all
-        for ld in range(self.n_outputs):
-            self.gpmodels[ld].pop()
-            self.M = M
-        birth_gate = (bool(torch.argmax(resp_prev[-1]).item() == M)
-                      if not self.hard_assignments else
-                      bool(torch.argmax(self.weight_mean(q_prev)[-1]) == self.M))
-        if self.verbose:
-            print(f"Sample {t + 1}: birth emission gate="
-                  f"{'passed' if birth_gate else 'failed'}; "
-                  f"candidate comparisons={'active' if birth_gate else 'diagnostic only'}.",
-                  flush=True)
-        if birth_gate or self.verbose:
-            q_post = torch.clone(q_aux)
-            q_lat_post = torch.clone(q_lat)
-            q_chos, q_lat_chos = q_prev, q_lat_prev
-            resp, resplog, respPair, respPairlog = resp_prev, resp_prev_log, respPair_prev, respPair_prev_log
-            absorb_chosen = False
-            for m in q_ord:
-                if absorb_chosen or not birth_gate:
-                    q_post = torch.clone(q_aux)
-                    q_lat_post = torch.clone(q_lat)
-                saved_gps = [self.gpmodels[ld][m] for ld in range(self.n_outputs)]
-                for ld in range(self.n_outputs):
-                    post_gp = self.gpmodel_deepcopy(self.gpmodels[ld][m])
-                    proposal_grid = _flow_grid(self, m, self.x_train[-1])
-                    point_score = self.estimate_new(t, post_gp, proposal_grid,
-                                                    _flow_observation(self, y_mod[m][-1], ld), h=1.0) + _warp_score(liks, m, ld)
-                    q_post[[-1], m, ld] = _flow_score(self, m, ld, post_gp,
-                                                       y_mod[m][-1], point_score)
-                    _include_with_alignment(self, post_gp, t, m,
-                                            self.x_train[-1], y_mod[m][-1], 1.0, ld)
-                    self.gpmodels[ld][m] = post_gp
-                    post_gp.backwards_pair(1.0)
-                    if self.bayesian_params and self.hard_assignments:
-                        post_gp.bayesian_new_params(1.0, first_observation=True)
-                    elif self.hard_assignments:
-                        _update_ml_component(self, post_gp, 1.0, m, minibatch)
-                    q_lat_post[:, m, ld] = post_gp.compute_q_lat_all(grids,
-                                                                     h_ini=1.0)
-                    # q_post[[-1], m, ld] = self.estimate_new(t, post_gp, self.x_train[-1], y_mod[m][-1], h=1.0)
-                resp_post, resp_post_log, respPair_post, respPair_post_log = self.variational_local_terms(q_post,
-                                                                                                          self.transTheta,
-                                                                                                          self.startTheta)
-                q_bas_post, elbo_bas_post, absorb_parts = _online_objective(
-                    self, resp_post[:, :-1], respPair_post[:, :-1, :-1],
-                    self.weight_mean(q_post)[:, :-1],
-                    self.weight_mean(q_lat_post)[:, :-1],
-                    self.gpmodels, self.M, snr='saved', post=False,
-                    one_sample=True)
-                if self.verbose:
-                    _report_online_objective(
-                        self, t, f'absorb into cluster {int(m) + 1}',
-                        q_bas_post, elbo_bas_post, absorb_parts,
-                        baseline_total, candidate=int(m))
-                elbo_bas_post = elbo_bas_post - elbo  # / np.log(self.T + 1)
-                q_bas_post = q_bas_post - q_all
+    return q_aux, q_lat, grids, m
 
-                if birth_gate and not absorb_chosen and q_bas_post + elbo_bas_post > q_prev_post + elbo_prev_post:
-                    resp, resplog, respPair, respPairlog = self.variational_local_terms(q_post, self.transTheta,
-                                                                                        self.startTheta)
-                    q_chos = torch.clone(q_post)
-                    q_lat_chos = torch.clone(q_lat_post)
-                    absorb_chosen = True
-                for ld in range(self.n_outputs):
-                    self.gpmodels[ld][m] = saved_gps[ld]
-                if absorb_chosen and not self.verbose:
-                    break
-            if not birth_gate:
-                q_chos, q_lat_chos = q_aux, q_lat
-                resp, resplog, respPair, respPairlog = self.variational_local_terms(
-                    q_aux, self.transTheta, self.startTheta)
-        else:
-            q_chos = q_aux
-            q_lat_chos = q_lat
-            resp, resplog, respPair, respPairlog = self.variational_local_terms(q_chos, self.transTheta,
-                                                                                self.startTheta)
+
+def _compare_birth_and_absorb(self, t, M, q_aux, q_lat, grids, y_mod, liks, warp, minibatch):
+    """Compare a newborn cluster with absorbing the sample into each cluster.
+
+    Returns the chosen scores and assignment messages, and the last candidate
+    examined, which lends its fitted kernel if a cluster is born.
+    """
+    resp, resp_log, respPair, respPair_log = self.variational_local_terms(q_aux, self.transTheta,
+                                                                          self.startTheta)
+    q_all, elbo, baseline_parts = _online_objective(
+        self, resp[:-1, :-1], respPair[:-1, :-1, :-1],
+        self.weight_mean(q_aux)[:-1, :-1],
+        self.weight_mean(q_lat)[:-1, :-1], self.gpmodels, self.M,
+        snr='saved', post=False, one_sample=True)
+    # Candidates in decreasing score order; the weakest lends its template to the birth.
+    q_ord = torch.argsort(self.weight_mean(q_aux)[-1, :-1], descending=True)
+    m = q_ord[-1].item()
+    if getattr(self.alignment, 'uses_candidate_input_warp', False) and warp:
+        self.alignment.prepare_birth(self, m, self.x_train[-1], y_mod[-1][-1])
+    q_prev = torch.clone(q_aux)
+    q_lat_prev = torch.clone(q_lat)
+    for ld in range(self.n_outputs):
+        prov_gp, q_prev[-1, -1, ld] = _birth_component(
+            self, t, m, ld, y_mod[-1][-1], liks)
+        self.gpmodels[ld].append(prov_gp)
+        q_lat_prev[:, -1, ld] = prov_gp.compute_q_lat_all(grids, h_ini=1.0)
+    resp_prev, resp_prev_log, respPair_prev, respPair_prev_log = self.variational_local_terms(q_prev,
+                                                                                              self.transTheta,
+                                                                                              self.startTheta)
+    q_prev_post, elbo_prev_post, birth_parts = _online_objective(
+        self, resp_prev, respPair_prev, self.weight_mean(q_prev),
+        self.weight_mean(q_lat_prev), self.gpmodels, self.M,
+        snr='saved', one_sample=True, post=True)
+    if self.verbose:
+        baseline_total = q_all + elbo
+        _report_online_objective(self, t, 'baseline before sample',
+                                 q_all, elbo, baseline_parts)
+        _report_online_objective(self, t, 'birth proposal',
+                                 q_prev_post, elbo_prev_post, birth_parts,
+                                 baseline_total, candidate=M)
+    elbo_prev_post = elbo_prev_post - elbo
+    q_prev_post = q_prev_post - q_all
+    for ld in range(self.n_outputs):
+        self.gpmodels[ld].pop()
+        self.M = M
+    birth_gate = (bool(torch.argmax(resp_prev[-1]).item() == M)
+                  if not self.hard_assignments else
+                  bool(torch.argmax(self.weight_mean(q_prev)[-1]) == self.M))
+    if self.verbose:
+        print(f"Sample {t + 1}: birth emission gate="
+              f"{'passed' if birth_gate else 'failed'}; "
+              f"candidate comparisons={'active' if birth_gate else 'diagnostic only'}.",
+              flush=True)
+    if birth_gate or self.verbose:
+        q_post = torch.clone(q_aux)
+        q_lat_post = torch.clone(q_lat)
+        q_chos, q_lat_chos = q_prev, q_lat_prev
+        resp, resplog, respPair, respPairlog = resp_prev, resp_prev_log, respPair_prev, respPair_prev_log
+        absorb_chosen = False
+        for m in q_ord:
+            if absorb_chosen or not birth_gate:
+                q_post = torch.clone(q_aux)
+                q_lat_post = torch.clone(q_lat)
+            saved_gps = [self.gpmodels[ld][m] for ld in range(self.n_outputs)]
+            for ld in range(self.n_outputs):
+                post_gp = self.gpmodel_deepcopy(self.gpmodels[ld][m])
+                proposal_grid = _flow_grid(self, m, self.x_train[-1])
+                point_score = self.estimate_new(t, post_gp, proposal_grid,
+                                                _flow_observation(self, y_mod[m][-1], ld), h=1.0) + _warp_score(liks, m, ld)
+                q_post[[-1], m, ld] = _flow_score(self, m, ld, post_gp,
+                                                   y_mod[m][-1], point_score)
+                _include_with_alignment(self, post_gp, t, m,
+                                        self.x_train[-1], y_mod[m][-1], 1.0, ld)
+                self.gpmodels[ld][m] = post_gp
+                post_gp.backwards_pair(1.0)
+                if self.bayesian_params and self.hard_assignments:
+                    post_gp.bayesian_new_params(1.0, first_observation=True)
+                elif self.hard_assignments:
+                    _update_ml_component(self, post_gp, 1.0, m, minibatch)
+                q_lat_post[:, m, ld] = post_gp.compute_q_lat_all(grids,
+                                                                 h_ini=1.0)
+            resp_post, resp_post_log, respPair_post, respPair_post_log = self.variational_local_terms(q_post,
+                                                                                                      self.transTheta,
+                                                                                                      self.startTheta)
+            q_bas_post, elbo_bas_post, absorb_parts = _online_objective(
+                self, resp_post[:, :-1], respPair_post[:, :-1, :-1],
+                self.weight_mean(q_post)[:, :-1],
+                self.weight_mean(q_lat_post)[:, :-1],
+                self.gpmodels, self.M, snr='saved', post=False,
+                one_sample=True)
+            if self.verbose:
+                _report_online_objective(
+                    self, t, f'absorb into cluster {int(m) + 1}',
+                    q_bas_post, elbo_bas_post, absorb_parts,
+                    baseline_total, candidate=int(m))
+            elbo_bas_post = elbo_bas_post - elbo
+            q_bas_post = q_bas_post - q_all
+
+            if birth_gate and not absorb_chosen and q_bas_post + elbo_bas_post > q_prev_post + elbo_prev_post:
+                resp, resplog, respPair, respPairlog = self.variational_local_terms(q_post, self.transTheta,
+                                                                                    self.startTheta)
+                q_chos = torch.clone(q_post)
+                q_lat_chos = torch.clone(q_lat_post)
+                absorb_chosen = True
+            for ld in range(self.n_outputs):
+                self.gpmodels[ld][m] = saved_gps[ld]
+            if absorb_chosen and not self.verbose:
+                break
+        if not birth_gate:
+            q_chos, q_lat_chos = q_aux, q_lat
+            resp, resplog, respPair, respPairlog = self.variational_local_terms(
+                q_aux, self.transTheta, self.startTheta)
     else:
-        if self.verbose:
-            print(f"Sample {t + 1}: initial cluster; birth and absorb ELBO "
-                  "comparisons need a previous sample.", flush=True)
         q_chos = q_aux
         q_lat_chos = q_lat
-        resp, resplog, respPair, respPairlog = self.variational_local_terms(q_aux, self.transTheta, self.startTheta)
-
-    resp_mod = self.cond_to_numpy(self.cond_cpu(resp[-1]))
-    resp_modlog = self.cond_to_numpy(self.cond_cpu(resplog[-1]))
-    model = np.argmax(resp_mod)
-    if self.max_models is not None and model >= self.max_models:
-        force_model = np.argmax(resp_modlog[:-1])
-        model = force_model
-
-    # When converged apply all transformations to real models.
-    if force_model is not None:
-        if self.verbose:
-            print(f"Sample {t + 1}: assignment overridden by forced cluster "
-                  f"{int(force_model) + 1}.", flush=True)
-        resp_mod[:] = 0.0
-        resp_mod[force_model] = 1.0
-        model = np.argmax(resp_mod)
-        force_last(resp, respPair, model)
-        # resp = self.normalize_log(resp_mod)
-
-    birth = model == self.M
-    if birth:
-        self.M = self.M + 1
-        M = self.M
-        for ld in range(self.n_outputs):
-            fitted_kernel = (self.gpmodels[ld][m].gp.kernel
-                             if not self.hard_assignments and self.gpmodels[ld][m].fitted
-                             else None)
-            self.gpmodels[ld].append(self.create_gp_default(fitted_kernel=fitted_kernel))
-            self.wp_sys[ld].append(self.create_wp_sys_default())
-        if getattr(self.alignment, 'uses_candidate_input_warp', False) and warp:
-            self.alignment.bind_birth(self, M - 1)
-        self.x_basis.append(self.x_basis_ini)
-    if force_model is None or birth:
-        resp, respPair, q_chos, q_lat_chos, reorder = self.reorder(resp, respPair, q_chos, q_lat_chos)
-    else:
-        reorder = torch.arange(M, device=resp.device)
-    if force_model is not None:
-        model = int(resp[-1].argmax())
-        q_chos[-1, model] = torch.max(q_chos[-1])
-        q_lat_chos[-1, model] = torch.max(q_lat_chos[-1])
-    _commit_step(self, resp, respPair, q_chos, q_lat_chos, y_mod, liks,
-                 reorder, minibatch, warp, birth, fast=False)
+        resp, resplog, respPair, respPairlog = self.variational_local_terms(q_chos, self.transTheta,
+                                                                            self.startTheta)
+    return q_chos, q_lat_chos, resp, resplog, respPair, m
 
 
 def _init_resp_cache_cold_start(self, init_state: int = 0):
@@ -561,54 +583,20 @@ def _previous_fast_score(self, t):
 
 
 def update_fast(self, x_train, y, warp=False, force_model=None, minibatch=0, classify=False):
-    """
-    Fast online include that STILL compares:
-      - birth new cluster  vs  absorb into existing clusters
-    using estimate_new + ELBO (like update), but without recomputing
-    q / q_lat / forward-backward over all past samples.
+    """Include one sample without revisiting past samples.
 
-    Key approximation (as you requested):
-      - past resp/respPair are reused; only last step is appended (hard).
-      - q_lat is patched only at tail indices (t and maybe t-1).
+    As in update, a newborn cluster is compared with absorbing the sample into
+    each cluster by the ELBO. Past responsibilities and pair messages are
+    reused and only the new step is appended; latent terms are patched only at
+    the tail (t, and t-1 for the absorbing cluster).
     """
     if classify:
         return _classify(self, x_train, y, warp)
     t, M = self.T, self.M
     x_train, y_mod, liks, minibatch = _begin_step(
         self, x_train, y, warp, force_model, minibatch, fast=True)
-    q_aux = torch.zeros(self.T, M + 1, self.n_outputs, device=self.device) - np.inf
-    q_lat = torch.zeros(self.T, M + 1, self.n_outputs, device=self.device, dtype=torch.float64)
-    prov_gps = None
-
-    if t > 0:
-        q_aux[:-1, :self.q_last.shape[1], :] = self.q_last
-        q_lat[:-1, :self.q_lat_last.shape[1], :] = self.q_lat_last
-
-    for ld in range(self.n_outputs):
-        for m, gp in enumerate(self.gpmodels[ld]):
-            if getattr(self.alignment, 'uses_candidate_input_warp', False) and m in self._flow_online_scores:
-                q_aux[-1, m, ld] = self._flow_online_scores[m][ld]
-            elif t > 0:
-                proposal_grid = _flow_grid(self, m, self.x_train[-1])
-                q_aux[-1, m, ld] = self.estimate_new(
-                    t, gp, proposal_grid,
-                    _flow_observation(self, y_mod[m][-1], ld), h=1.0)
-            else:
-                q_aux[-1, m, ld] = gp.log_sq_error(
-                    self.x_train[-1], _flow_observation(self, y_mod[m][-1], ld),
-                    i=_last_state(gp, t)
-                )
-            if t > 0 and not self.hard_assignments and self.model_type[m] == 'dynamic':
-                latent_gp = self.gpmodel_deepcopy(gp)
-                _include_with_alignment(self, latent_gp, t, m, self.x_train[-1],
-                                        y_mod[m][-1], 1.0, ld)
-                latent_gp.backwards_pair(1.0)
-                q_lat[:, m, ld] = self._update_q_lat_tail(
-                    latent_gp, q_lat[:, m, ld], [t], h_ini=1.0)
-
-    if t and warp and not getattr(self.alignment, 'uses_candidate_input_warp', False):
-        q_aux[-1, :M] += torch.as_tensor(liks[:M], device=q_aux.device).reshape(M, -1)
-
+    q_aux, q_lat = _fast_score_sample(self, t, M, y_mod, liks, warp)
+    base_total = None
     # --- SPECIAL CASE: first sample (t == 0) ---
     if t == 0:
         if self.verbose:
@@ -648,179 +636,199 @@ def update_fast(self, x_train, y, warp=False, force_model=None, minibatch=0, cla
             resp, _, respPair, _ = self.variational_local_terms(
                 q_aux, self.transTheta, self.startTheta)
 
-    # Compare proposals only after the first sample.
+    prov_gps = m_template = None
     if t > 0 and force_model is None:
-        # Order candidates by their hypothetical posterior emission scores.
-        q_ord = torch.argsort(self.weight_mean(q_aux)[-1, :-1], descending=True)
-        m_template = int(
-            q_ord[-1].item())  # template for prov_gp (same as update)
-        if getattr(self.alignment, 'uses_candidate_input_warp', False) and warp:
-            self.alignment.prepare_birth(self, m_template, self.x_train[-1], y_mod[-1][-1])
+        chosen, m_template, prov_gps = _fast_compare_birth_and_absorb(
+            self, t, M, q_aux, q_lat, y_mod, liks, warp, minibatch, base_total)
+        if chosen is not None:
+            q_chos, q_lat_chos, resp, respPair = chosen
 
-        # ========== Birth candidate ==========
-        q_prev = torch.clone(q_aux)
-        q_lat_prev = torch.clone(q_lat)
-        prov_gps = []
-        for ld in range(self.n_outputs):
-            prov_gp, q_prev[-1, -1, ld] = _birth_component(
-                self, t, m_template, ld, y_mod[-1][-1], liks)
-            # The newborn contributes its initial-state term only at t.
-            if self.model_type_def == 'dynamic':
-                q_lat_prev[:, -1, ld] = self._update_q_lat_tail(
-                    prov_gp, q_lat_prev[:, -1, ld], [t], h_ini=1.0)
-
-            prov_gps.append(prov_gp)
-
-        # Gate (same intent as original): only compare absorb if birth is best by emission
-        birth_gate = (not self.hard_assignments or
-                      int(torch.argmax(self.weight_mean(q_prev)[-1]).item()) == M)
-        if self.verbose:
-            gate_label = ('disabled for soft assignments' if not self.hard_assignments
-                          else 'passed' if birth_gate else 'failed')
-            print(f"Sample {t + 1}: birth emission gate={gate_label}; "
-                  f"candidate comparisons={'active' if birth_gate else 'diagnostic only'}.",
-                  flush=True)
-        if birth_gate or self.verbose:
-            if not self.verbose:
-                base_total = _previous_fast_score(self, t)
-            # Birth marginal under the selected assignment policy.
-            if self.hard_assignments:
-                resp_birth, respPair_birth = self._append_hard_step(
-                    self.resp_last, self.respPair_last, new_state=M, K=M + 1)
-            else:
-                resp_birth, _, respPair_birth, _ = self.variational_local_terms(
-                    q_prev, self.transTheta, self.startTheta)
-            gpmodels_birth = [[] for _ in range(self.n_outputs)]
-            for ld in range(self.n_outputs):
-                gpmodels_birth[ld] = list(self.gpmodels[ld]) + [prov_gps[ld]]
-
-            q_b, elbo_b, birth_parts = _online_objective(
-                self, resp_birth, respPair_birth,
-                self.weight_mean(q_prev), self.weight_mean(q_lat_prev),
-                gpmodels_birth, M + 1,
-                snr='saved', post=True, one_sample=True
-            )
-            _report_online_objective(self, t, 'birth proposal', q_b, elbo_b,
-                                     birth_parts, base_total, candidate=M)
-            birth_map = self.hard_assignments or int(torch.argmax(resp_birth[-1]).item()) == M
-            best_total = ((q_b + elbo_b).detach() - base_total if birth_map
-                          else torch.full_like(base_total, -torch.inf))
-            best_pack = (q_prev, q_lat_prev, resp_birth, respPair_birth)
-            absorb_chosen = False
-
-            # ========== Absorb candidates (ordered) ==========
-            for m_cand in q_ord:
-                m_cand = int(m_cand.item())
-                q_post = torch.clone(q_aux)
-                q_lat_post = torch.clone(q_lat)
-
-                gpmodels_post = [[] for _ in range(self.n_outputs)]
-                for ld in range(self.n_outputs):
-                    gpmodels_post[ld] = list(self.gpmodels[ld])
-                    post_gp = self.gpmodel_deepcopy(self.gpmodels[ld][m_cand])
-
-                    # Preserve the legacy hard proposal score. Soft proposals
-                    # already have a hypothetical score for every candidate.
-                    if (self.hard_assignments or
-                            getattr(self.alignment, 'uses_candidate_input_warp', False)):
-                        proposal_grid = _flow_grid(self, m_cand, self.x_train[-1])
-                        point_score = self.estimate_new(t, post_gp, proposal_grid,
-                                                        _flow_observation(self, y_mod[m_cand][-1], ld), h=1.0)
-                        q_post[-1, m_cand, ld] = _flow_score(self, m_cand, ld, post_gp,
-                                                             y_mod[m_cand][-1], point_score) + _warp_score(liks, m_cand, ld)
-                    _include_with_alignment(self, post_gp, t, m_cand,
-                                            self.x_train[-1], y_mod[m_cand][-1], 1.0, ld)
-                    post_gp.backwards_pair(1.0)  # tail-only smoothing
-                    if self.hard_assignments and self.bayesian_params:
-                        post_gp.bayesian_new_params(
-                            1.0, model_type=self.model_type[m_cand], first_observation=True)
-                    elif self.hard_assignments:
-                        _update_ml_component(self, post_gp, 1.0, m_cand, minibatch)
-
-                    # Patch q_lat only at tail indices (t and maybe t-1) instead of compute_q_lat_all
-                    if self.model_type[m_cand] == 'dynamic':
-                        upd = [t]
-                        if (t - 1) >= 0:
-                            upd.append(t - 1)
-                        q_lat_post[:, m_cand, ld] = self._update_q_lat_tail(post_gp, q_lat_post[:, m_cand, ld], upd,
-                                                                            h_ini=1.0)
-
-                    gpmodels_post[ld][m_cand] = post_gp
-
-                # Absorb marginal has no active birth column.
-                if self.hard_assignments:
-                    resp_abs, respPair_abs = self._append_hard_step(
-                        self.resp_last, self.respPair_last, new_state=m_cand, K=M)
-                else:
-                    resp_abs_full, _, respPair_abs_full, _ = self.variational_local_terms(
-                        q_post, self.transTheta, self.startTheta)
-                    resp_abs = resp_abs_full[:, :M]
-                    respPair_abs = respPair_abs_full[:, :M, :M]
-
-                q_a, elbo_a, absorb_parts = _online_objective(
-                    self, resp_abs, respPair_abs,
-                    self.weight_mean(q_post)[:, :M],
-                    self.weight_mean(q_lat_post)[:, :M],
-                    gpmodels_post, M,
-                    snr='saved', post=False, one_sample=True
-                )
-                _report_online_objective(
-                    self, t, f'absorb into cluster {m_cand + 1}',
-                    q_a, elbo_a, absorb_parts, base_total, candidate=m_cand)
-                absorb_total = (q_a + elbo_a).detach() - base_total
-
-                if birth_gate and not absorb_chosen and absorb_total > best_total:
-                    best_total = absorb_total
-                    absorb_chosen = True
-                    # Expand absorb resp to M+1 columns for downstream compatibility
-                    resp_full = torch.zeros((self.T, M + 1), device=self.device, dtype=torch.float64)
-                    resp_full[:, :M] = resp_abs
-                    respPair_full = torch.zeros((self.T, M + 1, M + 1), device=self.device, dtype=torch.float64)
-                    respPair_full[:, :M, :M] = respPair_abs
-                    best_pack = (q_post, q_lat_post, resp_full, respPair_full)
-                    if not self.verbose:
-                        break  # retain the existing first-improvement decision
-
-            if birth_gate:
-                q_chos, q_lat_chos, resp, respPair = best_pack
-
-    # ---- Now continue like update: choose model, apply birth, update GPs, etc. ----
-    resp_mod = self.cond_to_numpy(self.cond_cpu(resp[-1]))
-    resp_modlog = np.log(np.maximum(resp_mod, 1e-12))
-
-    model = int(np.argmax(resp_mod))
-    if self.max_models is not None and model >= self.max_models:
-        force_model = int(np.argmax(resp_modlog[:-1]))
-        model = force_model
-
-    if force_model is not None:
-        if self.verbose:
-            print(f"Sample {t + 1}: assignment overridden by forced cluster "
-                  f"{int(force_model) + 1}.", flush=True)
-        resp_mod[:] = 0.0
-        resp_mod[force_model] = 1.0
-        model = int(np.argmax(resp_mod))
-        force_last(resp, respPair, model)
-
-    birth = (model == self.M)
+    model, force_model = _choose_cluster(self, t, resp, respPair, force_model)
+    birth = model == self.M
     if birth:
-        self.M = self.M + 1
-        M = self.M
-        for ld in range(self.n_outputs):
-            fitted_kernel = (self.gpmodels[ld][m_template].gp.kernel
-                             if prov_gps is not None and self.gpmodels[ld][m_template].fitted
-                             else None)
-            self.gpmodels[ld].append(self.create_gp_default(fitted_kernel=fitted_kernel))
-            self.wp_sys[ld].append(self.create_wp_sys_default())
-        if getattr(self.alignment, 'uses_candidate_input_warp', False) and warp:
-            self.alignment.bind_birth(self, M - 1)
-        self.x_basis.append(self.x_basis_ini)
+        _add_cluster(self, None if prov_gps is None else m_template, warp)
     if force_model is None:
         resp, respPair, q_chos, q_lat_chos, reorder = self.reorder(resp, respPair, q_chos, q_lat_chos)
     else:
         reorder = torch.arange(self.M, device=resp.device)
     _commit_step(self, resp, respPair, q_chos, q_lat_chos, y_mod, liks,
                  reorder, minibatch, warp, birth, fast=True)
+
+
+def _fast_score_sample(self, t, M, y_mod, liks, warp):
+    """Score the new sample under each cluster, reusing the saved prefix scores."""
+    q_aux = torch.zeros(self.T, M + 1, self.n_outputs, device=self.device) - np.inf
+    q_lat = torch.zeros(self.T, M + 1, self.n_outputs, device=self.device, dtype=torch.float64)
+    if t > 0:
+        q_aux[:-1, :self.q_last.shape[1], :] = self.q_last
+        q_lat[:-1, :self.q_lat_last.shape[1], :] = self.q_lat_last
+
+    for ld in range(self.n_outputs):
+        for m, gp in enumerate(self.gpmodels[ld]):
+            if getattr(self.alignment, 'uses_candidate_input_warp', False) and m in self._flow_online_scores:
+                q_aux[-1, m, ld] = self._flow_online_scores[m][ld]
+            elif t > 0:
+                proposal_grid = _flow_grid(self, m, self.x_train[-1])
+                q_aux[-1, m, ld] = self.estimate_new(
+                    t, gp, proposal_grid,
+                    _flow_observation(self, y_mod[m][-1], ld), h=1.0)
+            else:
+                q_aux[-1, m, ld] = gp.log_sq_error(
+                    self.x_train[-1], _flow_observation(self, y_mod[m][-1], ld),
+                    i=_last_state(gp, t)
+                )
+            if t > 0 and not self.hard_assignments and self.model_type[m] == 'dynamic':
+                latent_gp = self.gpmodel_deepcopy(gp)
+                _include_with_alignment(self, latent_gp, t, m, self.x_train[-1],
+                                        y_mod[m][-1], 1.0, ld)
+                latent_gp.backwards_pair(1.0)
+                q_lat[:, m, ld] = self._update_q_lat_tail(
+                    latent_gp, q_lat[:, m, ld], [t], h_ini=1.0)
+
+    if t and warp and not getattr(self.alignment, 'uses_candidate_input_warp', False):
+        q_aux[-1, :M] += torch.as_tensor(liks[:M], device=q_aux.device).reshape(M, -1)
+
+    return q_aux, q_lat
+
+
+def _fast_compare_birth_and_absorb(self, t, M, q_aux, q_lat, y_mod, liks, warp, minibatch, base_total):
+    """Compare a newborn cluster with absorbing the sample, appending one step.
+
+    Past messages are reused and only the tail latent terms are patched.
+    Returns the winning (q, q_lat, resp, respPair), or None when the birth gate
+    fails, plus the birth template and the provisional newborn emissions.
+    """
+    # Order candidates by their hypothetical posterior emission scores.
+    q_ord = torch.argsort(self.weight_mean(q_aux)[-1, :-1], descending=True)
+    # The weakest candidate is the newborn's template, as in update.
+    m_template = int(q_ord[-1].item())
+    if getattr(self.alignment, 'uses_candidate_input_warp', False) and warp:
+        self.alignment.prepare_birth(self, m_template, self.x_train[-1], y_mod[-1][-1])
+
+    # ========== Birth candidate ==========
+    q_prev = torch.clone(q_aux)
+    q_lat_prev = torch.clone(q_lat)
+    prov_gps = []
+    for ld in range(self.n_outputs):
+        prov_gp, q_prev[-1, -1, ld] = _birth_component(
+            self, t, m_template, ld, y_mod[-1][-1], liks)
+        # The newborn contributes its initial-state term only at t.
+        if self.model_type_def == 'dynamic':
+            q_lat_prev[:, -1, ld] = self._update_q_lat_tail(
+                prov_gp, q_lat_prev[:, -1, ld], [t], h_ini=1.0)
+
+        prov_gps.append(prov_gp)
+
+    # With hard assignments, absorbing is compared only when the newborn scores best.
+    birth_gate = (not self.hard_assignments or
+                  int(torch.argmax(self.weight_mean(q_prev)[-1]).item()) == M)
+    if self.verbose:
+        gate_label = ('disabled for soft assignments' if not self.hard_assignments
+                      else 'passed' if birth_gate else 'failed')
+        print(f"Sample {t + 1}: birth emission gate={gate_label}; "
+              f"candidate comparisons={'active' if birth_gate else 'diagnostic only'}.",
+              flush=True)
+    if birth_gate or self.verbose:
+        if not self.verbose:
+            base_total = _previous_fast_score(self, t)
+        # Birth marginal under the selected assignment policy.
+        if self.hard_assignments:
+            resp_birth, respPair_birth = self._append_hard_step(
+                self.resp_last, self.respPair_last, new_state=M, K=M + 1)
+        else:
+            resp_birth, _, respPair_birth, _ = self.variational_local_terms(
+                q_prev, self.transTheta, self.startTheta)
+        gpmodels_birth = [[] for _ in range(self.n_outputs)]
+        for ld in range(self.n_outputs):
+            gpmodels_birth[ld] = list(self.gpmodels[ld]) + [prov_gps[ld]]
+
+        q_b, elbo_b, birth_parts = _online_objective(
+            self, resp_birth, respPair_birth,
+            self.weight_mean(q_prev), self.weight_mean(q_lat_prev),
+            gpmodels_birth, M + 1,
+            snr='saved', post=True, one_sample=True
+        )
+        _report_online_objective(self, t, 'birth proposal', q_b, elbo_b,
+                                 birth_parts, base_total, candidate=M)
+        birth_map = self.hard_assignments or int(torch.argmax(resp_birth[-1]).item()) == M
+        best_total = ((q_b + elbo_b).detach() - base_total if birth_map
+                      else torch.full_like(base_total, -torch.inf))
+        best_pack = (q_prev, q_lat_prev, resp_birth, respPair_birth)
+        absorb_chosen = False
+
+        # ========== Absorb candidates (ordered) ==========
+        for m_cand in q_ord:
+            m_cand = int(m_cand.item())
+            q_post = torch.clone(q_aux)
+            q_lat_post = torch.clone(q_lat)
+
+            gpmodels_post = [[] for _ in range(self.n_outputs)]
+            for ld in range(self.n_outputs):
+                gpmodels_post[ld] = list(self.gpmodels[ld])
+                post_gp = self.gpmodel_deepcopy(self.gpmodels[ld][m_cand])
+
+                # Preserve the legacy hard proposal score. Soft proposals
+                # already have a hypothetical score for every candidate.
+                if (self.hard_assignments or
+                        getattr(self.alignment, 'uses_candidate_input_warp', False)):
+                    proposal_grid = _flow_grid(self, m_cand, self.x_train[-1])
+                    point_score = self.estimate_new(t, post_gp, proposal_grid,
+                                                    _flow_observation(self, y_mod[m_cand][-1], ld), h=1.0)
+                    q_post[-1, m_cand, ld] = _flow_score(self, m_cand, ld, post_gp,
+                                                         y_mod[m_cand][-1], point_score) + _warp_score(liks, m_cand, ld)
+                _include_with_alignment(self, post_gp, t, m_cand,
+                                        self.x_train[-1], y_mod[m_cand][-1], 1.0, ld)
+                post_gp.backwards_pair(1.0)  # tail-only smoothing
+                if self.hard_assignments and self.bayesian_params:
+                    post_gp.bayesian_new_params(
+                        1.0, model_type=self.model_type[m_cand], first_observation=True)
+                elif self.hard_assignments:
+                    _update_ml_component(self, post_gp, 1.0, m_cand, minibatch)
+
+                # Patch q_lat only at tail indices (t and maybe t-1) instead of compute_q_lat_all
+                if self.model_type[m_cand] == 'dynamic':
+                    upd = [t]
+                    if (t - 1) >= 0:
+                        upd.append(t - 1)
+                    q_lat_post[:, m_cand, ld] = self._update_q_lat_tail(post_gp, q_lat_post[:, m_cand, ld], upd,
+                                                                        h_ini=1.0)
+
+                gpmodels_post[ld][m_cand] = post_gp
+
+            # Absorb marginal has no active birth column.
+            if self.hard_assignments:
+                resp_abs, respPair_abs = self._append_hard_step(
+                    self.resp_last, self.respPair_last, new_state=m_cand, K=M)
+            else:
+                resp_abs_full, _, respPair_abs_full, _ = self.variational_local_terms(
+                    q_post, self.transTheta, self.startTheta)
+                resp_abs = resp_abs_full[:, :M]
+                respPair_abs = respPair_abs_full[:, :M, :M]
+
+            q_a, elbo_a, absorb_parts = _online_objective(
+                self, resp_abs, respPair_abs,
+                self.weight_mean(q_post)[:, :M],
+                self.weight_mean(q_lat_post)[:, :M],
+                gpmodels_post, M,
+                snr='saved', post=False, one_sample=True
+            )
+            _report_online_objective(
+                self, t, f'absorb into cluster {m_cand + 1}',
+                q_a, elbo_a, absorb_parts, base_total, candidate=m_cand)
+            absorb_total = (q_a + elbo_a).detach() - base_total
+
+            if birth_gate and not absorb_chosen and absorb_total > best_total:
+                best_total = absorb_total
+                absorb_chosen = True
+                # Expand absorb resp to M+1 columns for downstream compatibility
+                resp_full = torch.zeros((self.T, M + 1), device=self.device, dtype=torch.float64)
+                resp_full[:, :M] = resp_abs
+                respPair_full = torch.zeros((self.T, M + 1, M + 1), device=self.device, dtype=torch.float64)
+                respPair_full[:, :M, :M] = respPair_abs
+                best_pack = (q_post, q_lat_post, resp_full, respPair_full)
+                if not self.verbose:
+                    break  # retain the existing first-improvement decision
+    return (best_pack if birth_gate else None), m_template, prov_gps
 
 
 def _prepare_sampling_clock(state,index):
