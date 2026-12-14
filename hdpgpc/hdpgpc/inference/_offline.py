@@ -359,7 +359,8 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False):
         birth_accepted = resp.shape[1] > M
         if birth_accepted:
             self.M = M + 1
-            M = self.M
+        # An emergency deletion of an empty candidate inside the step also changes M.
+        M = self.M
         startStateCount, transStateCount, self.trans_A = _update_hdp_after_step(self, resp, respPair, M)
         resp_group = torch.sum(resp, dim=0).detach().cpu().tolist()
         if self.progress and not self.verbose:

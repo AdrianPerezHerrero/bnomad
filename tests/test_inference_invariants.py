@@ -168,6 +168,28 @@ class StreamingInvariants(unittest.TestCase):
         self.assertEqual(b.T, 8)
         self.assertEqual(len(b.y_train), 8)
 
+    def test_legacy_fit_continues_after_an_emergency_deletion(self):
+        # Removing an empty candidate inside a legacy step lowers M; the HDP
+        # update after the step used to receive the previous cluster count.
+        rng = np.random.default_rng(1)
+        grid = np.linspace(0, 1, 12)
+        shapes = [3 * np.sin(2 * np.pi * grid), -3 * np.sin(2 * np.pi * grid),
+                  3 * np.exp(-((grid - .5) / .12) ** 2)]
+        regimes = np.repeat([0, 1, 0, 2, 1, 2], 10)
+        data = np.asarray([shapes[r] + rng.normal(0, .05, 12) for r in regimes])[:, :, None]
+        c = configuration("offline")
+        basis = np.arange(12.0)[:, None]
+        c = replace(c, verbose="silent", x_basis=basis,
+                    alignment=replace(c.alignment, x_basis_warp=basis),
+                    hdp=replace(c.hdp, max_models=None),
+                    dynamics=replace(c.dynamics, model_type="static"),
+                    inference=replace(c.inference, it_limit=None, n_explore_steps=4,
+                                      offline_strategy="legacy"))
+        model = HDPGPC(c).fit(data)
+        b = model._backend
+        self.assertEqual(b.M, len(b.gpmodels[0]))
+        self.assertEqual(len(set(np.asarray(model.labels_)[regimes == 0])), 1)
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_cuda_end_to_end(self):
         for schedule, strategy in [
