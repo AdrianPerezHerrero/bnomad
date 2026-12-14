@@ -25,6 +25,9 @@ SCHEDULES = {
     'online': dict(schedule='online', offline_strategy='legacy'),
     'online_fast': dict(schedule='online_fast', offline_strategy='legacy'),
 }
+# An ordered (left-to-right) chain is not a plain extension of the other schedules:
+# the legacy optimizer re-sorts clusters by mass, and online messages would need
+# a newborn state reachable only from the last state of the chain.
 LEFT_TO_RIGHT = 'left_to_right currently requires'
 REJECTED = {
     ('left_to_right', 'legacy'): LEFT_TO_RIGHT,
