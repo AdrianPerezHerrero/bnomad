@@ -7,15 +7,9 @@ Created on Wed Mar 10 18:56:03 2021
 
 import numpy as np
 import matplotlib.pyplot as plt
-from operator import itemgetter
-from scipy.linalg import cholesky, cho_solve
-import scipy.optimize
 from sklearn.utils import check_random_state
 import warnings
 import torch
-import gpytorch
-from ._torch_models import ExactGPModel, ProjectedGPModel, VarProjectedGPModel
-from ..diagnostics._plots import print_hyperparams
 from tqdm import trange
 from ..dynamics._models import _LINEAR
 from ..dynamics._learning import estimate_lds_parameters

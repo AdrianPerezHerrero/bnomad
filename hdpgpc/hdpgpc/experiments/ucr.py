@@ -10,9 +10,7 @@ from sklearn.gaussian_process.kernels import ConstantKernel, RBF, WhiteKernel
 
 from .. import HDPGPC
 from .._defaults import DEFAULT_SIGMA_PRIOR, DEFAULT_GAMMA_PRIOR
-from ..config import (HDPGPCConfig, HDPConfig, GPEmissionConfig, DynamicsConfig,
-    ObservationConfig, MatrixPolicyConfig, NoisePolicyConfig, InferenceConfig,
-    AlignmentConfig, MultiOutputConfig, with_fixed_observation_model)
+from ..config import (HDPGPCConfig, HDPConfig, GPEmissionConfig, DynamicsConfig, ObservationConfig, MatrixPolicyConfig, NoisePolicyConfig, AlignmentConfig, MultiOutputConfig, with_fixed_observation_model)
 from ..datasets.ucr import archive_datasets, prepare_dataset, download_archive
 from ..emissions import (AffineGaussianObservation, estimate_pca_observation,
     estimate_autoencoder_observation, make_fourier_observation, make_wavelet_observation)

@@ -2,8 +2,6 @@
 
 import torch
 
-from ._parameter_posterior import make_pair_prior
-
 
 class TransitionHistory:
     def __init__(self, owner, name, count=1):

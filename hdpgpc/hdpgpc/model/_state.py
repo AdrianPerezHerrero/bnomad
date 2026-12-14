@@ -6,29 +6,18 @@ Created on Fri Jul 8 10:33:40 2022
 """
 
 from hdpgpc.emissions import _gaussian_process as gp
-from hdpgpc.alignment import GaussianProcessWarp
 from ..alignment import _components as _alignment
 from ..hdp._variational import HDPVariational
-from hdpgpc.hdp._optimizer import find_optimum_multiple_tries, kvec
 
 import numpy as np
 
 np.random.seed(42)
 from sklearn.gaussian_process.kernels import RBF, WhiteKernel, ConstantKernel
-from scipy.special._ufuncs import psi as digamma
-from scipy.special._ufuncs import gammaln
-import pandas as pd
-from torchmetrics.audio import SignalNoiseRatio
-from tqdm import trange
-import pickle as plk
 import torch
 
 torch.set_default_dtype(torch.float64)
 torch.manual_seed(42)
 torch.use_deterministic_algorithms(True)
-
-from hdpgpc.numerics._normalization import max_shift_log_scores
-from hdpgpc.hdp._entropy import state_entropy_terms, pair_entropy_terms
 
 
 class ModelState:

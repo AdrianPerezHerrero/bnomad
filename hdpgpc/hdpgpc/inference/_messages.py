@@ -9,18 +9,7 @@ from typing import NamedTuple
 
 import numpy as np
 import torch
-import pandas as pd
-from sklearn.gaussian_process.kernels import RBF, WhiteKernel, ConstantKernel
-from scipy.special._ufuncs import psi as digamma, gammaln
-from torchmetrics.audio import SignalNoiseRatio
-from tqdm import trange
-import pickle as plk
-from ..emissions import _gaussian_process as gp
-from ..alignment import _components as _alignment
-from ..hdp._variational import HDPVariational
-from ..hdp._optimizer import find_optimum_multiple_tries, kvec
 from ..numerics._normalization import max_shift_log_scores
-from ..hdp._entropy import state_entropy_terms, pair_entropy_terms
 from ._assignments import from_log_marginals
 
 

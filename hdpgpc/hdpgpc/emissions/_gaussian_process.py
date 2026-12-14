@@ -6,7 +6,6 @@ Original algorithms by Adrian Perez Herrero, retained without numerical changes.
 from ._prior import GaussianProcessPrior
 import numpy as np
 import torch
-from tqdm import trange
 import math
 from bisect import bisect_right
 from ..dynamics._models import _LINEAR, _STATIC
