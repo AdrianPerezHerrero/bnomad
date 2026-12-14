@@ -68,17 +68,61 @@ def validate_numerics(n):
 
 
 def validate(c, *, for_build=False):
-    from ._models import SECTIONS, MatrixPolicyConfig, NoisePolicyConfig, resolved_lds_policies
+    """Validate a recipe; for_build adds the checks that need a concrete model.
+
+    The steps run in a fixed order, so a recipe that breaks several rules
+    always reports the same first error.
+    """
+    from ._models import resolved_lds_policies
+    _section_types(c)
+    _observation_sources(c.observation)
+    policies = resolved_lds_policies(c)
+    pca_observation, direct_observation_dimension = _affine_observation(c, policies)
+    custom_policies = _lds_policies(c, policies, pca_observation)
+    _observation_scope(c, policies)
+    M = _hdp(c)
+    _outputs_and_flags(c, policies)
+    validate_inference(c.inference)
+    if not c.inference.hard_assignments and not c.dynamics.bayesian_params:
+        raise ValueError('soft assignments require bayesian_params=True for weighted LDS updates')
+    _alignment(c.alignment)
+    validate_numerics(c.numerics)
+    _dynamics(c)
+    _per_cluster_settings(c, M)
+    _kernels_and_grids(c, M)
+    if for_build:
+        _buildable(c, policies, pca_observation, direct_observation_dimension, custom_policies, M)
+
+
+def _per_cluster(value, name, M):
+    """A setting given once or per cluster (a list/array with at least M entries)."""
+    import numpy as np
+    if isinstance(value, (list, np.ndarray)):
+        if len(value) < M:
+            raise ValueError(name + ' has fewer entries than initial M')
+        return list(value)
+    return [value]
+
+
+def _section_types(c):
+    from ._models import SECTIONS
     for name, typ in SECTIONS.items():
         if type(getattr(c, name)) is not typ:
             raise TypeError(name + ' must be ' + typ.__name__)
-    import numpy as np
-    h, e, obs, d, a, i, o, n = (getattr(c, k) for k in SECTIONS)
+
+
+def _observation_sources(obs):
+    """C/Sigma come from independent policies or from the legacy scope, not both."""
     if (obs.C_policy is not None or obs.Sigma_policy is not None) and obs.scope != 'cluster':
         raise ValueError('Use independent C_policy/Sigma_policy or legacy observation.scope, not both')
     if (obs.C_policy is not None or obs.Sigma_policy is not None) and (obs.C is not None or obs.Sigma is not None):
         raise ValueError('Custom C/Sigma values belong in their independent policies')
-    policies = resolved_lds_policies(c)
+
+
+def _affine_observation(c, policies):
+    """Fixed affine or factor-analysis observations; returns (affine, observation dimension)."""
+    import numpy as np
+    obs, d, e, i, o, n = c.observation, c.dynamics, c.emission, c.inference, c.multi_output, c.numerics
     if obs.family not in ('linear', 'factor_analysis'):
         raise ValueError('Unknown observation family')
     factor_analysis = obs.family == 'factor_analysis'
@@ -135,6 +179,14 @@ def validate(c, *, for_build=False):
                  or e.fit_gp or not e.inducing_points or i.reestimate_initial_params):
             raise ValueError('Affine observation requires a supported C/Sigma family, cluster A/Gamma or fixed A with cluster/fixed Gamma, one output, '
                              'fixed GP kernel, inducing mode, CPU and no warp/recalibration')
+    return pca_observation, direct_observation_dimension
+
+
+def _lds_policies(c, policies, pca_observation):
+    """A/Gamma/C/Sigma policy modes, strengths and values; returns whether any is custom."""
+    import numpy as np
+    from ._models import MatrixPolicyConfig, NoisePolicyConfig
+    d, i = c.dynamics, c.inference
     for name in ('A', 'C'):
         policy = policies[name]
         if type(policy) is not MatrixPolicyConfig or policy.mode not in ('cluster', 'shrinkage', 'shared', 'fixed'):
@@ -186,6 +238,12 @@ def validate(c, *, for_build=False):
         raise ValueError('Shared LDS parameters require final scoring')
     if custom_policies and i.reestimate_initial_params:
         raise ValueError('LDS policies require priors set before fitting')
+    return custom_policies
+
+
+def _observation_scope(c, policies):
+    import numpy as np
+    obs, d, i, a = c.observation, c.dynamics, c.inference, c.alignment
     if obs.scope not in ('cluster', 'shared', 'fixed'):
         raise ValueError('observation.scope must be cluster, shared, or fixed')
     if obs.scope == 'cluster' and (obs.C is not None or obs.Sigma is not None):
@@ -207,6 +265,11 @@ def validate(c, *, for_build=False):
         raise ValueError('shared/fixed observation parameters require priors set before fitting')
     if (obs.scope == 'shared' or any(p.mode.startswith('shared') for p in policies.values())) and i.warp and a.policy == 'gp_flow':
         raise ValueError('shared LDS learning requires a common LDS grid')
+
+
+def _hdp(c):
+    """HDP hyperparameters and topology; returns the initial number of clusters."""
+    h, i, n = c.hdp, c.inference, c.numerics
     integer(h.M, 'M', 1, optional=True)
     for name in ('gamma', 'trans_alpha', 'start_alpha', 'kappa'):
         value = getattr(h, name)
@@ -231,6 +294,12 @@ def validate(c, *, for_build=False):
     if h.hdp_hyp not in ('less', 'less_extra_sticky', 'balanced', 'balanced_sticky', 'more', 'more_sticky',
                          'more_extra_sticky', 'max'):
         raise ValueError('hdp_hyp must be less, less_extra_sticky, balanced, balanced_sticky, more, more_sticky, more_extra_sticky or max')
+    return M
+
+
+def _outputs_and_flags(c, policies):
+    import numpy as np
+    h, e, d, o, n, obs = c.hdp, c.emission, c.dynamics, c.multi_output, c.numerics, c.observation
     integer(o.n_outputs, 'n_outputs', 1)
     if (obs.scope != 'cluster' or any(p.mode.startswith('shared') for p in policies.values())) and o.n_outputs != 1:
         raise ValueError('shared/fixed observation parameters currently require one output')
@@ -247,9 +316,9 @@ def validate(c, *, for_build=False):
         raise ValueError('reduce_outputs_ratio must be in (0, 1]')
     if o.reduce_outputs and int(np.rint(o.n_outputs * o.reduce_outputs_ratio)) < 1:
         raise ValueError('Output reduction would leave zero outputs')
-    validate_inference(i)
-    if not i.hard_assignments and not d.bayesian_params:
-        raise ValueError('soft assignments require bayesian_params=True for weighted LDS updates')
+
+
+def _alignment(a):
     if a.policy not in ('gp', 'gp_flow', 'dtw_gp', 'none'):
         raise ValueError('Unknown alignment policy')
     for name in ('flow_inducing', 'flow_features', 'flow_samples', 'flow_steps'):
@@ -271,8 +340,10 @@ def validate(c, *, for_build=False):
         raise ValueError('Unknown alignment mode')
     if not isinstance(a.noise_warp, Real) or not math.isfinite(a.noise_warp) or a.noise_warp <= 0:
         raise ValueError('noise_warp must be finite and positive')
-    # NoAlignment deliberately overrides True request flags: that is valid.
-    validate_numerics(n)
+
+
+def _dynamics(c):
+    d, i, a = c.dynamics, c.inference, c.alignment
     integer(d.free_deg_MNIV, 'free_deg_MNIV', 1, optional=True)
     if d.lds_update not in ('conjugate_sequential', 'conjugate_batch',
                             'natural_gradient', 'legacy'):
@@ -304,12 +375,13 @@ def validate(c, *, for_build=False):
     if d.reest_conditions[0] > d.reest_conditions[1]:
         raise ValueError('Minimum re-estimation samples exceeds maximum')
 
+
+def _per_cluster_settings(c, M):
+    import numpy as np
+    e, d, a = c.emission, c.dynamics, c.alignment
+
     def clusters(value, name):
-        if isinstance(value, (list, np.ndarray)):
-            if len(value) < M:
-                raise ValueError(name + ' has fewer entries than initial M')
-            return list(value)
-        return [value]
+        return _per_cluster(value, name, M)
 
     for value in clusters(d.model_type, 'model_type'):
         if value not in ('static', 'dynamic'):
@@ -343,6 +415,11 @@ def validate(c, *, for_build=False):
                     raise ValueError(name + ' must be a bound pair (or per-cluster pairs)')
                 if bounds[0] <= 0 or bounds[1] < bounds[0]:
                     raise ValueError(name + ' requires 0 < lower <= upper')
+
+
+def _kernels_and_grids(c, M):
+    import numpy as np
+    e, a = c.emission, c.alignment
     if e.kernels is not None:
         from sklearn.gaussian_process.kernels import Kernel
         if not isinstance(e.kernels, (list, tuple)) or len(e.kernels) < M or not all(isinstance(k, Kernel) for k in e.kernels):
@@ -363,42 +440,51 @@ def validate(c, *, for_build=False):
                 raise ValueError(name + ' must be one-dimensional coordinates')
             if not np.all(np.isfinite(grid)):
                 raise ValueError(name + ' must contain finite coordinates')
-    if for_build:
-        if d.clock == 'cluster-clock-jump' and (not pca_observation or policies['A'].mode != 'cluster'):
-            raise ValueError('cluster-clock-jump requires affine observations and a learned per-cluster A')
-        if n.cuda:
-            import torch
-            if not torch.cuda.is_available():
-                raise ValueError('CUDA requested but unavailable on this host')
-        if c.x_basis is None:
-            raise ValueError('x_basis is required to build a model')
-        grids_all = c.x_basis if isinstance(c.x_basis, list) else [c.x_basis]
-        if custom_policies:
-            if any(p.mode.startswith('shared') for p in policies.values()) and any(
-                    not np.array_equal(grids_all[0], grid) for grid in grids_all[1:]):
-                raise ValueError('Shared LDS parameters require a common LDS grid')
-            dimension = len(grids_all[0])
-            for name, policy in policies.items():
-                required_shape = ((direct_observation_dimension, dimension) if pca_observation and name == 'C'
-                                  else (direct_observation_dimension, direct_observation_dimension)
-                                  if pca_observation and name == 'Sigma'
-                                  else (dimension, dimension))
-                if policy.value is not None and np.asarray(policy.value).shape != required_shape:
-                    raise ValueError(f'{name} policy value must match dimension {required_shape}')
-        if obs.scope != 'cluster':
-            grids = c.x_basis if isinstance(c.x_basis, list) else [c.x_basis]
-            if any(not np.array_equal(grids[0], grid) for grid in grids[1:]):
-                raise ValueError('shared/fixed observation parameters require a common LDS grid')
-            dimension = len(grids[0])
-            for name in ('C', 'Sigma'):
-                matrix = getattr(obs, name)
-                if matrix is not None and np.asarray(matrix).shape != (dimension, dimension):
-                    raise ValueError(f'observation.{name} must match the LDS grid dimension {dimension}')
-        required = [(e.ini_sigma, 'ini_sigma'), (d.ini_gamma, 'ini_gamma'),
-                    (e.bound_sigma, 'bound_sigma'), (d.bound_gamma, 'bound_gamma'),
-                    (a.bound_noise_warp, 'bound_noise_warp')]
-        if e.kernels is None:
-            required += [(e.ini_lengthscale, 'ini_lengthscale'), (e.bound_lengthscale, 'bound_lengthscale')]
-        for value, name in required:
-            if any(v is None for v in clusters(value, name)[:M]):
-                raise ValueError(name + ' must be supplied and cannot be None')
+
+
+def _buildable(c, policies, pca_observation, direct_observation_dimension, custom_policies, M):
+    """Checks that need the host or concrete grids: run when building a model."""
+    import numpy as np
+    obs, d, e, a, n = c.observation, c.dynamics, c.emission, c.alignment, c.numerics
+
+    def clusters(value, name):
+        return _per_cluster(value, name, M)
+
+    if d.clock == 'cluster-clock-jump' and (not pca_observation or policies['A'].mode != 'cluster'):
+        raise ValueError('cluster-clock-jump requires affine observations and a learned per-cluster A')
+    if n.cuda:
+        import torch
+        if not torch.cuda.is_available():
+            raise ValueError('CUDA requested but unavailable on this host')
+    if c.x_basis is None:
+        raise ValueError('x_basis is required to build a model')
+    grids_all = c.x_basis if isinstance(c.x_basis, list) else [c.x_basis]
+    if custom_policies:
+        if any(p.mode.startswith('shared') for p in policies.values()) and any(
+                not np.array_equal(grids_all[0], grid) for grid in grids_all[1:]):
+            raise ValueError('Shared LDS parameters require a common LDS grid')
+        dimension = len(grids_all[0])
+        for name, policy in policies.items():
+            required_shape = ((direct_observation_dimension, dimension) if pca_observation and name == 'C'
+                              else (direct_observation_dimension, direct_observation_dimension)
+                              if pca_observation and name == 'Sigma'
+                              else (dimension, dimension))
+            if policy.value is not None and np.asarray(policy.value).shape != required_shape:
+                raise ValueError(f'{name} policy value must match dimension {required_shape}')
+    if obs.scope != 'cluster':
+        grids = c.x_basis if isinstance(c.x_basis, list) else [c.x_basis]
+        if any(not np.array_equal(grids[0], grid) for grid in grids[1:]):
+            raise ValueError('shared/fixed observation parameters require a common LDS grid')
+        dimension = len(grids[0])
+        for name in ('C', 'Sigma'):
+            matrix = getattr(obs, name)
+            if matrix is not None and np.asarray(matrix).shape != (dimension, dimension):
+                raise ValueError(f'observation.{name} must match the LDS grid dimension {dimension}')
+    required = [(e.ini_sigma, 'ini_sigma'), (d.ini_gamma, 'ini_gamma'),
+                (e.bound_sigma, 'bound_sigma'), (d.bound_gamma, 'bound_gamma'),
+                (a.bound_noise_warp, 'bound_noise_warp')]
+    if e.kernels is None:
+        required += [(e.ini_lengthscale, 'ini_lengthscale'), (e.bound_lengthscale, 'bound_lengthscale')]
+    for value, name in required:
+        if any(v is None for v in clusters(value, name)[:M]):
+            raise ValueError(name + ' must be supplied and cannot be None')
