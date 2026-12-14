@@ -2,11 +2,12 @@
 Keep the global/local alternation and mutation order unchanged."""
 
 import numpy as np
+from ..model._clusters import synchronize_cluster_slots as _synchronize_cluster_slots
 import math
 import torch
 from ..alignment import _components as _alignment
 from ._birth_diagnostics import capture_seed, capture_refit
-from ._messages import assignment_messages
+from ._messages import assignment_messages, state_log_weights
 from ._assignments import from_labels, from_log_marginals, hard_pairs
 from . import _proposal_search
 
@@ -110,23 +111,6 @@ def _cluster_occupied(self, resp):
     if self.hard_assignments:
         return torch.sum(resp, dim=0) >= 1.0
     return torch.bincount(torch.argmax(resp, dim=1), minlength=resp.shape[1]) > 0
-
-
-def _synchronize_cluster_slots(self, source_order, models):
-    """Align warpers and per-cluster settings with already reordered GP models."""
-    old_warpers = self.wp_sys
-    self.wp_sys = [[(old_warpers[ld][int(index)]
-                     if int(index) < len(old_warpers[ld]) else self.create_wp_sys_default())
-                    for index in source_order] for ld in range(self.n_outputs)]
-    for name in ('x_basis_warp', 'inducing_points', 'estimation_limit',
-                 'bound_sigma', 'bound_gamma', 'bound_sigma_warp', 'annealing',
-                 'recursive_warp', 'warp_updating', 'model_type',
-                 'ini_lengthscale', 'bound_lengthscale'):
-        values = getattr(self, name, None)
-        if isinstance(values, list) and values:
-            setattr(self, name, [values[int(index)] if int(index) < len(values)
-                                 else values[0] for index in source_order])
-    self.x_basis = [model.x_basis for model in models[0]]
 
 
 def _commit_emergency_deletion(self, resp, resp_pair, q, q_lat, snr, models,
@@ -300,10 +284,9 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False):
     x_trains = self.cond_cuda(self.cond_to_torch(x_trains))
     self.x_train = self.cond_cuda(self.cond_to_torch(x_trains))
     _proposal_search.initialize(self, y_trains)
-    if self.warp and getattr(self.alignment, 'supports_batch_lds_input_warp', False):
-        # Input-grid alignment retains the raw waveform for later batch
-        # classification with learning; each candidate owns its warped grid.
-        self.y_train = y_trains
+    # Even a fit with no accepted reallocation (e.g. at the cap) needs the
+    # original observations for a later learning append.
+    self.y_train = y_trains
     iteration = 0
     reparam = True
     # Start loop of EM
@@ -453,7 +436,7 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False):
                 self.train_elbo.append(elbo_)
                 self.resp_assigned.append(torch.argmax(resp, dim=1))
                 break
-            if self.M == self.max_models:
+            if self.max_models is not None and self.M >= self.max_models:
                 _log(self, 'Stopping offline inference: configured cluster limit reached.')
                 self.train_elbo.append(elbo_)
                 self.resp_assigned.append(torch.argmax(resp, dim=1))
@@ -513,7 +496,7 @@ def variational_local_terms_batch(self, M, x_trains, y_trains, y_trains_w, trans
             q_bas, elbo_bas = self.compute_q_elbo(resp, respPair, self.weight_mean(q), self.weight_mean(q_lat),
                                                   self.gpmodels, self.M, snr='saved', post=False)
         i = i + 1
-        _log(self, "First resp: " + str(torch.sum(resp, dim=0).int().numpy()))
+        _log(self, "First resp: " + str(torch.sum(resp, dim=0).int().cpu().numpy()))
     else:
         q_bas, elbo_bas = self.compute_q_elbo(resp, respPair, self.weight_mean(q), self.weight_mean(q_lat),
                                               self.gpmodels, self.M, snr='saved', post=False)
@@ -595,7 +578,7 @@ def estimate_q_first(self, M, x_trains, y_trains, y_trains_w_, resp, respPair, q
 
     indexes_ = []
     for m in range(M):
-        indexes_.append(torch.tensor(self.gpmodels[0][m].indexes).long()
+        indexes_.append(torch.tensor(self.gpmodels[0][m].indexes, device=resp.device).long()
                         if self.hard_assignments else _owned_indices(resp, m).long())
         if indexes_[m].shape[0] == 0:
             indexes_[m] = _owned_indices(resp, m).long()
@@ -620,12 +603,12 @@ def estimate_q_first(self, M, x_trains, y_trains, y_trains_w_, resp, respPair, q
         q_aux = torch.clone(q_simple)
         snr_aux = torch.clone(snr_)
         if torch.sum(resp, dim=0)[-1] == 0:
-            q_aux[:, -1, :] = torch.zeros(q_aux[:, -1, :].shape) + torch.min(q_aux) * 2.0
-            snr_aux[:, -1, :] = torch.zeros(snr_aux[:, -1, :].shape) + torch.min(snr_aux) * 2.0
+            q_aux[:, -1, :] = torch.zeros_like(q_aux[:, -1, :]) + torch.min(q_aux) * 2.0
+            snr_aux[:, -1, :] = torch.zeros_like(snr_aux[:, -1, :]) + torch.min(snr_aux) * 2.0
 
         q_norm, _ = self.LogLik(self.weight_mean(q_aux, snr_aux))
         alpha, beta, margprob = assignment_messages(self, startPi, transPi, q_norm)
-        resplog_temp, _ = self.LogLik(torch.log(alpha * beta), axis=1)
+        resplog_temp, _ = self.LogLik(state_log_weights(alpha, beta, margprob), axis=1)
         respPairlog_temp, _ = self.LogLik(self.coupled_state_coef(alpha, beta, transPi, q_norm, margprob), axis=1)
         resp_temp, respPair_temp = from_log_marginals(self, resplog_temp, respPairlog_temp)
         # resp_temp, respPair_temp = self.refill_resp(resp_temp, respPair_temp)
@@ -779,6 +762,9 @@ def estimate_q_first(self, M, x_trains, y_trains, y_trains_w_, resp, respPair, q
             else:
                 _log(self, "Bad estimation")
                 empty_estimation = False
+    if self.max_models is not None and M >= self.max_models:
+        self._iteration_birth_search_complete = True
+        return resp, respPair, q_, q_lat_, snr_, y_trains_w_, True
     # f_ind_new_potential = torch.argsort(self.weight_mean(q_simple)[torch.where(resp == 1.0)])
     from ._proposal_quotas import canonical_name
     mode = canonical_name(getattr(self, 'offline_candidate_search', 'combined'))
@@ -872,7 +858,7 @@ def estimate_q_first(self, M, x_trains, y_trains, y_trains_w_, resp, respPair, q
                         q_mean = self.weight_mean(q_simple_, snr_aux)
                         q_norm, _ = self.LogLik(q_mean)
                         alpha, beta, margprob = assignment_messages(self, startPi, transPi, q_norm)
-                        resplog_temp, _ = self.LogLik(torch.log(alpha * beta), axis=1)
+                        resplog_temp, _ = self.LogLik(state_log_weights(alpha, beta, margprob), axis=1)
                         respPairlog_temp, _ = self.LogLik(
                             self.coupled_state_coef(alpha, beta, transPi, q_norm, margprob), axis=1)
                         resp_temp, respPair_temp = from_log_marginals(self, resplog_temp, respPairlog_temp)
@@ -885,14 +871,14 @@ def estimate_q_first(self, M, x_trains, y_trains, y_trains_w_, resp, respPair, q
                 else:
                     q, q_lat, snr_aux = torch.clone(q__def), torch.clone(q_lat__def), torch.clone(snr__def)
                     q__, q_lat__, snr__ = torch.clone(q__def), torch.clone(q_lat__def), torch.clone(snr__def)
-                    q[:, -1, :] = torch.zeros(q[:, -1, :].shape) + torch.min(q) * 2.0
-                    q__[:, -1, :] = torch.zeros(q__[:, -1, :].shape) + torch.min(q__) * 2.0
-                    snr_aux[:, -1, :] = torch.zeros(snr_aux[:, -1, :].shape) + torch.min(snr_aux) * 2.0
+                    q[:, -1, :] = torch.zeros_like(q[:, -1, :]) + torch.min(q) * 2.0
+                    q__[:, -1, :] = torch.zeros_like(q__[:, -1, :]) + torch.min(q__) * 2.0
+                    snr_aux[:, -1, :] = torch.zeros_like(snr_aux[:, -1, :]) + torch.min(snr_aux) * 2.0
                     q__[f_ind_new, -1, :] = 0.0
                     q_mean = self.weight_mean(q__, snr_aux)
                     q_norm, _ = self.LogLik(q_mean)
                     alpha, beta, margprob = assignment_messages(self, startPi, transPi, q_norm)
-                    resplog_temp, _ = self.LogLik(torch.log(alpha * beta), axis=1)
+                    resplog_temp, _ = self.LogLik(state_log_weights(alpha, beta, margprob), axis=1)
                     respPairlog_temp, _ = self.LogLik(
                         self.coupled_state_coef(alpha, beta, transPi, q_norm, margprob), axis=1)
                     resp_temp, respPair_temp = from_log_marginals(self, resplog_temp, respPairlog_temp)
@@ -1114,7 +1100,7 @@ def estimate_q_all(self, M, x_trains, y_trains, y_trains_w_, resp, respPair, q_,
 
     q_norm, _ = self.LogLik(self.weight_mean(q_, snr_aux))
     alpha, beta, margprob = assignment_messages(self, startPi, transPi, q_norm)
-    logresp, _ = self.LogLik(torch.log(alpha * beta), axis=1)
+    logresp, _ = self.LogLik(state_log_weights(alpha, beta, margprob), axis=1)
     logrespPair, _ = self.LogLik(self.coupled_state_coef(alpha, beta, transPi, q_norm, margprob), axis=1)
     resp_temp, respPair_temp = from_log_marginals(self, logresp, logrespPair)
 
@@ -1257,7 +1243,7 @@ def classify_batch(self, x_trains, y_trains, learning=False, it_limit=None, warp
 
         q_norm, _ = self.LogLik(self.weight_mean(q, snr))
         alpha, beta, margprob = assignment_messages(self, startPi, transPi, q_norm)
-        resplog_temp, _ = self.LogLik(torch.log(alpha * beta), axis=1)
+        resplog_temp, _ = self.LogLik(state_log_weights(alpha, beta, margprob), axis=1)
         respPairlog_temp, _ = self.LogLik(self.coupled_state_coef(alpha, beta, transPi, q_norm, margprob), axis=1)
         resp = self._safe_exp(resplog_temp)
         return torch.argmax(resp, dim=1)
@@ -1284,7 +1270,7 @@ def classify_batch(self, x_trains, y_trains, learning=False, it_limit=None, warp
 
         q_norm, _ = self.LogLik(self.weight_mean(q_new, snr_new))
         alpha, beta, margprob = assignment_messages(self, startPi, transPi, q_norm)
-        resplog_temp, _ = self.LogLik(torch.log(alpha * beta), axis=1)
+        resplog_temp, _ = self.LogLik(state_log_weights(alpha, beta, margprob), axis=1)
         respPairlog_temp, _ = self.LogLik(self.coupled_state_coef(alpha, beta, transPi, q_norm, margprob), axis=1)
         resp_new, respPair_new = from_log_marginals(self, resplog_temp, respPairlog_temp)
         x_trains = torch.concatenate([self.x_train, x_trains])
@@ -1308,6 +1294,9 @@ def classify_batch(self, x_trains, y_trains, learning=False, it_limit=None, warp
         resp_per_group_temp = torch.sum(resp, dim=0)
         reorder = torch.argsort(resp_per_group_temp, descending=True)
         resp = resp[:, reorder]
+        respPair = respPair[:, reorder][:, :, reorder]
+        startPi = startPi[reorder]
+        transPi = transPi[reorder][:, reorder]
 
         q = torch.zeros(y_trains.shape[0], self.M, self.n_outputs)
         q_lat = torch.zeros(y_trains.shape[0], self.M, self.n_outputs)
@@ -1333,6 +1322,8 @@ def classify_batch(self, x_trains, y_trains, learning=False, it_limit=None, warp
                 snr[:, m, ld] = self.compute_snr(y_trains[:, :, ld], gp)
                 gpmodels_temp[ld].append(gp)
         self.gpmodels = gpmodels_temp
+        _synchronize_cluster_slots(self, reorder, gpmodels_temp)
+        self.f_ind_old = self.f_ind_old[reorder]
         if point_warp and (self.observation_scope == 'shared' or self.transition_policies):
             self.update_shared_observation(resp)
             y_trains_w, x_w, liks = self.warp_batch_by_resp_amtgp_cached(
@@ -1350,7 +1341,7 @@ def classify_batch(self, x_trains, y_trains, learning=False, it_limit=None, warp
                         q_lat[:, m, ld] = gp.compute_q_lat_all(grids)
         q_norm, _ = self.LogLik(self.weight_mean(q, snr))
         alpha, beta, margprob = assignment_messages(self, startPi, transPi, q_norm)
-        resplog_temp, _ = self.LogLik(torch.log(alpha * beta), axis=1)
+        resplog_temp, _ = self.LogLik(state_log_weights(alpha, beta, margprob), axis=1)
         respPairlog_temp, _ = self.LogLik(self.coupled_state_coef(alpha, beta, transPi, q_norm, margprob), axis=1)
         resp, respPair = from_log_marginals(self, resplog_temp, respPairlog_temp)
 
@@ -1415,16 +1406,17 @@ def classify_batch(self, x_trains, y_trains, learning=False, it_limit=None, warp
                          f'delta_ELBO={float(elbo_ - elbo):+.6g}, '
                          f'responsibilities={resp.sum(0).detach().cpu().tolist()}', flush=True)
                 iteration = iteration + 1
-                if it_limit is not None and iteration >= it_limit:
-                    self.train_elbo.append(elbo_)
-                    self.resp_assigned.append(torch.argmax(resp, dim=1))
-                    break
                 resp_group = torch.sum(resp, dim=0)
                 self.train_elbo.append(elbo_)
                 self.resp_assigned.append(torch.argmax(resp, dim=1))
                 self.q_last, self.q_lat_last, self.snr_last = q, q_lat, snr
                 self.startStateCount_last, self.transStateCount_last = startStateCount, transStateCount
                 self.resp_last, self.respPair_last = resp, respPair
+                self.x_train, self.y_train = x_trains, y_trains
+                self.y_w = y_trains_w
+                self.elbo_last = elbo_
+                if it_limit is not None and iteration >= it_limit:
+                    break
                 if (torch.where(resp_group == 0.0)[0].shape[0] > 1.0 or
                         (len(self.resp_assigned) > 1 and (
                                 self.resp_assigned[-2].shape[0] == self.resp_assigned[-1].shape[0])

@@ -3,8 +3,6 @@
     "emission_dynamic",
     "emission_static",
     "hdp_messages",
-    "known_failure_online_multi",
-    "known_failure_online_warp",
     "offline_dynamic",
     "offline_multi",
     "offline_multi_snr",
@@ -12,7 +10,9 @@
     "offline_warp",
     "online_dynamic",
     "online_fast",
+    "online_multi",
     "online_static",
+    "online_warp",
     "warper_batch",
     "warper_scalar"
   ],
@@ -200,6 +200,27 @@
         "model_recipe_sha256": "8ce96ac09f9d27341cf1cc1ea0fcaaba84d62187252d35e0a55bb08cc50a53cd"
       },
       "reason": "Shared runner inherits production LDS-KL/d default; explicit False reproduces all 14 previous inference references.",
+      "unchanged_tolerances": true
+    },
+    {
+      "cases": [
+        "offline_dynamic",
+        "online_dynamic",
+        "online_fast",
+        "online_multi",
+        "online_static",
+        "online_warp"
+      ],
+      "date": "2026-12-14",
+      "reason": "K active HDP sticks plus remainder, one committed prefix per step, online GP alignment and channel ownership, retained observations at early exits. LDS-KL/d preserved.",
+      "unchanged_tolerances": true
+    },
+    {
+      "cases": [
+        "online_fast"
+      ],
+      "date": "2026-12-14",
+      "reason": "Share birth initialization and compute fast baseline only when needed. Identical stored outputs and proposal totals.",
       "unchanged_tolerances": true
     }
   ],

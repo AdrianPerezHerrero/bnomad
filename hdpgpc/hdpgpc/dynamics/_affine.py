@@ -177,28 +177,58 @@ def _positive(matrix):
         floor - minimum).clamp_min(0.)
 
 
-def fit_transition_moments(A, Gamma, mass, y, x, yy, xx, yx, *, intercept=None,
-                           intercept_weights=None, matrix_policy=None, noise_policy=None):
-    """Affine ML update from expected sufficient statistics, respecting constraints."""
-    fixed_A = matrix_policy is not None and matrix_policy.mode == 'fixed'
-    if fixed_A:
-        roots = _weights(mass, x.shape[1], x, intercept_weights)
-        b = ((y - A @ x) @ roots.T) / mass
-        coefficients = torch.cat((A, b), dim=1)
-    augmented, latent_covariance, cross = augment_transition_statistics(
-        mass, y, x, yy, xx, yx, intercept_weights=intercept_weights)
-    if not fixed_A:
-        sxx = augmented @ augmented.T + latent_covariance
-        syx = y @ augmented.T + cross
-        coefficients = torch.linalg.solve(_positive(sxx), syx.T).T
-    error = y - coefficients @ augmented
-    residual = (error @ error.T + yy - coefficients @ cross.T
-                - cross @ coefficients.T + coefficients @ latent_covariance @ coefficients.T)
-    if noise_policy is not None and noise_policy.mode == 'fixed':
-        noise = Gamma
-    else:
+def fit_linear_moments(matrix, noise, mass, y, x, yy, xx, yx, *,
+                       matrix_policy=None, noise_policy=None, fit_matrix=True):
+    """Gaussian ML from weighted means and sums of posterior covariances.
+
+    Columns already include sqrt(weight). The cross covariance is directed
+    from input to output, E[(Y - EY)(X - EX)^T], and can be rectangular.
+    """
+    if mass <= 0:
+        raise ValueError('Regression requires positive responsibility mass')
+    if fit_matrix and (matrix_policy is None or matrix_policy.mode != 'fixed'):
+        matrix = torch.linalg.solve(_positive(x @ x.T + xx), (y @ x.T + yx).T).T
+    if noise_policy is None or noise_policy.mode != 'fixed':
+        error = y - matrix @ x
+        residual = (error @ error.T + yy - matrix @ yx.T - yx @ matrix.T
+                    + matrix @ xx @ matrix.T)
         noise = residual / mass
         if noise_policy is not None and 'diagonal' in noise_policy.mode:
             noise = torch.diag(torch.diag(noise))
         noise = _positive(noise)
+    return matrix, noise
+
+
+def fit_transition_moments(A, Gamma, mass, y, x, yy, xx, yx, *, intercept=None,
+                           intercept_weights=None, matrix_policy=None, noise_policy=None):
+    """Affine ML update from expected sufficient statistics, respecting constraints."""
+    augmented, covariance, cross = augment_transition_statistics(
+        mass, y, x, yy, xx, yx, intercept_weights=intercept_weights)
+    fixed = matrix_policy is not None and matrix_policy.mode == 'fixed'
+    if fixed:
+        b = ((y - A @ x) @ augmented[-1:].T) / mass
+        A = torch.cat((A, b), dim=1)
+    coefficients, noise = fit_linear_moments(
+        A, Gamma, mass, y, augmented, yy, covariance, cross,
+        fit_matrix=not fixed, noise_policy=noise_policy)
     return coefficients[:, :-1], coefficients[:, -1:], noise
+
+
+def fit_emission_moments(emission, transition, observation, *, roots=None, static=False):
+    """Fit either clock's LDS from its own transition and observation statistics."""
+    A, Q, C, R = emission.A[-1], emission.Gamma[-1], emission.C[-1], emission.Sigma[-1]
+    b = emission.b[-1] if getattr(emission, 'constant_input', False) else None
+    policies = getattr(emission, 'lds_pair_policies', None) or {}
+    if transition is not None and not static and getattr(emission, 'transition_policy', None) is None:
+        matrix, noise = policies.get('transition', (None, None))
+        if b is None:
+            A, Q = fit_linear_moments(A, Q, *transition, matrix_policy=matrix, noise_policy=noise)
+        else:
+            A, b, Q = fit_transition_moments(
+                A, Q, *transition, intercept=b, intercept_weights=roots,
+                matrix_policy=matrix, noise_policy=noise)
+    if observation is not None and getattr(emission, 'observation_policy', None) is None:
+        matrix, noise = policies.get('observation', (None, None))
+        C, R = fit_linear_moments(C, R, *observation, matrix_policy=matrix,
+                                  noise_policy=noise, fit_matrix=not static or matrix is not None)
+    return A, b, Q, C, R

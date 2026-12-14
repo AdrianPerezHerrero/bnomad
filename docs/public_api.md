@@ -63,6 +63,7 @@ properties on `HDPGPC` are:
 | `split_merge_history_`, `split_merge_convergence_` | Offline proposal and stopping diagnostics; empty for the legacy strategy |
 | `offline_search_diagnostics_` | Detached candidate-screen dimensions, noise thresholds and fallback information |
 | `birth_diagnostics_` | Captured offline proposal diagnostics when requested |
+| `selected_outputs_` | Original channel indices in prediction order, as a tuple |
 | `predictive(cluster, *, grid=None)` | Read a component's current observation distribution |
 | `posterior(cluster)` | Copy its latest stored latent state for each output |
 | `warp_posterior(x, *, grid=None, cluster=None)` | Fit candidate-conditioned warp posteriors from the current model state without committing `x`; requires `gp_flow` |
@@ -163,8 +164,21 @@ the shapes expected by the legacy schedules. Tensor inputs are detached before
 conversion. This is an observation API, not an autograd interface. Empty,
 nonfinite, wrong-output-count and mismatched-grid inputs fail before inference.
 Advanced native engines retain the original tensor/dtype/device behavior.
-CUDA models use their existing conversion path after this public input adaptation;
-the new facade has been characterized on CPU only.
+A CUDA regression test compares CPU and CUDA labels and predictive means on
+a small GP workload across both offline strategies and both online schedules.
+
+Fixed affine decoders define their coordinates at construction. Predictions
+must use that grid, including under the physical clock. The returned mean has
+shape `(points, fitted_outputs)` and the covariance has shape
+`(fitted_outputs, points, points)`.
+
+When `multi_output.reduce_outputs` reduces the channel count, start with
+`fit` on a calibration batch. Channel selection uses the variance across
+observations of each channel's sum over points. Streaming `fit` uses the
+whole batch to select channels before the first update. Use a past-only
+calibration batch for causal evaluation. Later calls to `update` still take
+all the original channels. The model keeps its original selection, listed
+in `selected_outputs_`, until the next `fit`.
 
 ## Schedule and lifecycle semantics
 
@@ -182,6 +196,18 @@ the new facade has been characterized on CPU only.
   caches, so the facade does not silently switch between them.
 - Normal fitting/updating requires `classify=False`. Advanced classification,
   label reload and classification-learning use the advanced native engines described below.
+
+For long streams, set `online_history_limit=1` in the inference configuration
+to retain only the latest complete label and score arrays. The default keeps
+all previous snapshots. With a fixed cluster cap and channel count, limiting
+the number of snapshots makes their storage grow linearly with stream length.
+The latest assignments, observations, GP trajectories and pair marginals
+still cover the stream. Memory use therefore continues to grow.
+
+Both online schedules keep a separate HDP remainder for the next birth.
+Standard online inference can revisit earlier assignments. Fast hard
+inference appends a state and preserves the previous path up to cluster
+renumbering. Cluster IDs can change when clusters are reordered.
 
 `labels_` uses the most recent recorded label vector, never the possibly stale
 `resp_last` cache. The one-observation offline exit does not append that vector;

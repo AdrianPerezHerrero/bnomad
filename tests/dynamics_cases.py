@@ -109,7 +109,8 @@ def trajectory(mode, task):
     elif task == "full_smoother":
         model.backwards()
     elif task == "reset_likelihood":
-        model.reinit_LDS(return_likelihood=True)
+        likelihood = model.reinit_LDS(return_likelihood=True)
+        return {"steps": steps, "final": state(model), "likelihood": encode(likelihood)}
     return {"steps": steps, "final": state(model)}
 
 

@@ -113,6 +113,13 @@ applied before learning. This uses marginal MAP labels for ordinary topology
 and the existing joint decoding for ordered topology. Soft HMM marginals keep
 their forward/backward calculation; no new configuration option is needed.
 
+`InferenceConfig.online_history_limit` limits the number of complete score
+and label snapshots saved by streaming inference. The default `None` keeps
+every prefix. Set it to a positive integer such as `1` to keep only the latest
+prefix. All observations still participate in the configured inference
+algorithm. This option applies to online and fast online models. With
+`schedule=None`, choose `update` for the first observation.
+
 `InferenceConfig.birth_lds_kl_per_dimension` defaults to `True`. When enabled,
 the local birth and absorb proposal score divides the summed LDS parameter
 KL by the latent LDS state dimension in every inference schedule. With an

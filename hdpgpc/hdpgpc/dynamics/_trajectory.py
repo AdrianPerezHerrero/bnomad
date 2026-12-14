@@ -1,15 +1,13 @@
-"""Original trajectory-level LDS updates on the supplied emission state.
+"""Trajectory smoothing and LDS learning on the supplied emission state.
 
-The state argument retains the legacy name self to leave method bodies intact.
-It is the existing emission object, not a copied state container. These private
-functions use its histories, matrix/default fields, parameter distributions,
-GP projection helpers and conversion/stabilization methods. They import no
-emission or high-level model class and retain all existing mutation/update gates.
+Retained ML and Bayesian batch updates use the same moment collector.
+Physical-clock updates use the sampling trajectory, including unobserved ticks.
 """
 
 import numpy as np
 import torch
 from . import _bouts, _clock
+from ._learning import lag_covariance
 from ._distributions import matrix_normal_inv_wishart, inv_wishart
 
 
@@ -40,6 +38,8 @@ def reinit_LDS(self, save_last=False, save_last_diag=False, return_likelihood=Fa
     """
     input_start = (self.b[-1] if save_last else self.b_def) if getattr(self, 'constant_input', False) else None
     old_input = self.b[-1] if getattr(self, 'constant_input', False) else None
+    if return_likelihood:
+        A_, Gam_, C_, Sig_ = self.A[-1], self.Gamma[-1], self.C[-1], self.Sigma[-1]
     if save_last:
         ind_ = -1
         if save_last_diag:
@@ -48,8 +48,6 @@ def reinit_LDS(self, save_last=False, save_last_diag=False, return_likelihood=Fa
             ini_A, ini_Gamma, ini_C, ini_Sigma = self.A[ind_], self.Gamma[ind_], self.C[ind_], self.Sigma[ind_]
     else:
         ini_A, ini_Gamma, ini_C, ini_Sigma = self.A_def, self.Gamma_def, self.C_def, self.Sigma_def
-        if return_likelihood:
-            A_, Gam_, C_, Sig_ = self.A[-1], self.Gamma[-1], self.C[-1], self.Sigma[-1]
     transition_policy = getattr(self, 'transition_policy', None)
     if transition_policy is None:
         self.A = [ini_A]
@@ -103,7 +101,10 @@ def reinit_LDS(self, save_last=False, save_last_diag=False, return_likelihood=Fa
         record_lds_parameter_score(self)
     if return_likelihood:
         old_transition = torch.cat((A_, old_input),dim=1) if old_input is not None else A_
-        return self.internal_params.log_likelihood_MNIW(old_transition, Gam_), self.observation_params.log_likelihood_MNIW(C_, Sig_)
+        from ._distributions import parameter_log_density
+        transition = (parameter_log_density(self.internal_params, old_transition, Gam_)
+                      if bool(torch.count_nonzero(Gam_)) else Gam_.new_zeros(()))
+        return transition, parameter_log_density(self.observation_params, C_, Sig_)
 
 
 def _lds_parameter_score_components(self):
@@ -207,7 +208,7 @@ def backwards(self, h=1.0):
             aux_f_star, aux_cov_f = self.gp.backward(self.A[1:], self.Gamma[1:], mean, covs,
                 **({'b_prior': self.b[1:]} if getattr(self, 'constant_input', False) else {}))
         else:
-            aux_f_star, aux_cov_f = self.gp.backward(self.A[0], self.Gamma[0], mean, covs)
+            aux_f_star, aux_cov_f = self.gp.backward([self.A[0]], [self.Gamma[0]], mean, covs)
         for i in range(len(mean)):
             self.f_star_sm[i + 1] = aux_f_star[i]
             self.cov_f_sm[i + 1] = aux_cov_f[i]
@@ -240,143 +241,58 @@ def backwards_pair(self, h, snr=None):
 
 
 def new_params(self, batch=None, reestimate=True, model_type='dynamic', verbose=True, check_var=False):
-    """ Maximum Likelihood computation of the new LDS params.
-    """
+    """One ML step on a smoothed window, excluding the prior and cross-bout lags."""
     if _clock.enabled(self):
         _clock.smooth(self)
-        return _clock.update_parameters(self,full_data=True,reestimate=reestimate,
-            observation_window=batch,check_var=check_var)
-    if getattr(self, 'constant_input', False):
-        return _affine_ml_params(self, batch, reestimate, check_var)
-    if batch is None or batch >= self.N:
-        batch = self.N
-    if reestimate:
-        converged = False
-        # Declare parameters to start iterations.
-        # As we include all y_train, we should select only indexed samples
-        N = self.N
-        means = self.f_star_sm[1:]
-        covs = self.cov_f_sm[1:]
-        y_samples = self.y_train
-        A_prior = self.A[-1]
-        Gamma_prior = self.Gamma[-1]
-        C_prior = self.C[-1]
-        Sigma_prior = self.Sigma[-1]
-        if self.annealing:
-            Gamma_prior = Gamma_prior - self.Gamma[0] / (2 * N)
-            Sigma_prior = Sigma_prior - self.Sigma[0] / (2 * N)
-        # Compute previous likelihood
-        try:
-            lik_pre = self.gp.log_likelihood(N - batch, batch - 1, means[N - batch:], covs[N - batch:], A_prior,
-                                             Gamma_prior, y_samples[N - batch:], C_prior, Sigma_prior)
-        except RuntimeWarning:
-            if verbose:
-                print("Starting parameters are divergent, using initials.")
-            converged = True
-        lik_best = lik_pre
-        trials = 0
-        if N < 101:
-            try_max = 6
-        else:
-            try_max = 4
-        A_best = A_prior
-        Gamma_best = Gamma_prior
-        C_best = C_prior
-        Sigma_best = Sigma_prior
-        while not converged and trials < try_max:
-            try:
-                A_new, Gamma_new, C_new, Sigma_new = self.gp.new_params_LDS(A_prior, Gamma_prior, C_prior, Sigma_prior,
-                                                                            y_samples[N - batch:], means[N - batch:],
-                                                                            covs[N - batch:], model_type)
-                means, covs = self.gp.backward(A_new, Gamma_new, means, covs)
-                lik_post = self.gp.log_likelihood(N - batch, batch - 1, means[N - batch:], covs[N - batch:], A_new,
-                                                  Gamma_new, y_samples[N - batch:], C_new, Sigma_new)
-            except RuntimeWarning:
-                if verbose:
-                    print("Finded parameters are divergent, using initials.")
-                    break
-            if not torch.isnan(lik_post) and torch.isclose(lik_best, lik_post, 0.01) and lik_best <= lik_post and not torch.isinf(lik_post):
-                converged = True
-                if verbose:
-                    print('Last iteration: ', torch.abs(lik_pre - lik_post))
-                A_best = A_new
-                Gamma_best = Gamma_new
-                C_best = C_new
-                Sigma_best = Sigma_new
-            else:
-                if torch.isnan(lik_post):
-                    if verbose:
-                        print('Singular matrix detected, using previous.')
-                        trials = try_max
-                elif lik_best > lik_post:
-                    if verbose:
-                        print('Divergence detected, using previous.')
-                        trials = try_max
-                elif torch.isinf(lik_post):
-                    if verbose:
-                        print('Divergence detected, using previous.')
-                        trials = try_max
-                else:
-                    if verbose:
-                        print('Iterating: Step-', lik_post - lik_pre, ' Diference with best-', lik_post - lik_best)
-                    if lik_best <= lik_post:
-                        # Here we are obtaining a better model so we save it
-                        lik_best = lik_post
-                        A_best = A_new
-                        Gamma_best = Gamma_new
-                        C_best = C_new
-                        Sigma_best = Sigma_new
-                    # We keep iterating until we reach some critical point.
-                    lik_pre = lik_post
-                    A_prior = A_new
-                    Gamma_prior = Gamma_new
-                    C_prior = C_new
-                    Sigma_prior = Sigma_new
-                trials = trials + 1
-        if converged:
-            if verbose:
-                print('Converged estimation of new LDS parameters.')
-            if self.annealing:
-                Gamma_best = Gamma_best + self.Gamma[0] / (2 * N)
-                Sigma_best = Sigma_best + self.Sigma[0] / (2 * N)
-            self.A.append(A_best)
-            self.Gamma.append(Gamma_best)
-            self.C.append(C_best)
-            if check_var:
-                Sigma_best = self.check_bound_sigma(Sigma_best)
-            self.Sigma.append(Sigma_best)
-            self.var.append(torch.atleast_2d(torch.diag(Gamma_best)).T)
-            self.y_var.append(torch.atleast_2d(torch.diag(Sigma_best)).T)
-        else:
-            self.A.append(self.A[-1])
-            self.Gamma.append(self.Gamma[-1])
-            self.C.append(self.C[-1])
-            self.Sigma.append(self.Sigma[-1])
-            self.var.append(torch.atleast_2d(torch.diag(self.Gamma[-1])).T)
-            self.y_var.append(torch.atleast_2d(torch.diag(self.Sigma[-1])).T)
-    else:
-        self.A.append(self.A[-1])
-        self.Gamma.append(self.Gamma[-1])
-        self.C.append(self.C[-1])
-        self.Sigma.append(self.Sigma[-1])
-        self.var.append(torch.atleast_2d(torch.diag(self.Gamma[-1])).T)
-        self.y_var.append(torch.atleast_2d(torch.diag(self.Sigma[-1])).T)
+        return _clock.update_parameters(self, full_data=True, reestimate=reestimate,
+                                        observation_window=batch, check_var=check_var)
+    count = self.N if batch is None else min(self.N, int(batch))
+    if not reestimate or count <= 0:
+        return hold_lds_params(self)
+    from ._affine import fit_emission_moments
+    static = model_type == 'static' or not bool(torch.count_nonzero(self.Gamma[-1]))
+    transition, observation, roots, _ = _retained_statistics(
+        self, self.N - count, self.N, allow_warped=True, static=static)
+    A, b, Q, C, R = fit_emission_moments(
+        self, transition, observation, roots=roots, static=static)
+    policies = getattr(self, 'lds_pair_policies', None) or {}
+    fixed_q = 'transition' in policies and policies['transition'][1].mode == 'fixed'
+    fixed_r = 'observation' in policies and policies['observation'][1].mode == 'fixed'
+    if self.annealing:
+        if transition is not None and not fixed_q:
+            Q = Q + self.Gamma_def / self.N**2
+        if not fixed_r and getattr(self, 'direct_observation_offset', None) is None:
+            R = R + self.Sigma_def / self.N**2
+    if check_var and not fixed_r:
+        R = self.check_bound_sigma(R.clone())
+    for name, value in (('A', A), ('Gamma', Q), ('C', C), ('Sigma', R)):
+        getattr(self, name).append(value)
+    if b is not None:
+        self.b.append(b)
+    self.var.append(Q.diag().clamp_min(0).sqrt().reshape(-1, 1))
+    self.y_var.append(R.diag().clamp_min(0).sqrt().reshape(-1, 1))
+    record_lds_parameter_score(self)
 
 
 def new_params_weighted(self, h, batch=None, reestimate=True, model_type='dynamic', min_samples=1, max_samples=6,
                         div_samples=15, verbose=True, check_var=False):
     """ Method to compute iteratively LDS params conditioned on the responsibility.
     """
-    if not np.isclose(h, 0, rtol=1e-1, atol=1e-1):
-        num_included = self.N
-        if num_included > 500:
-            div_samples = 10
-        if num_included > min_samples and num_included < max_samples or (
-                num_included % div_samples == 0 and not num_included == 0):
-            self.backwards()
-            self.new_params(batch, reestimate, model_type, verbose=verbose, check_var=check_var)
-        else:
-            self.new_params(0, reestimate=False, verbose=verbose)
+    if h <= 0:
+        return
+    if h <= 0.1:
+        return hold_lds_params(self)
+    num_included = self.N
+    if num_included > 500:
+        div_samples = 10
+    due = (min_samples < num_included < max_samples or
+           (num_included > 0 and num_included % div_samples == 0))
+    if not due or not reestimate:
+        return hold_lds_params(self)
+    # The physical-clock updater smooths its own complete sampling chain.
+    if not _clock.enabled(self):
+        self.backwards()
+    self.new_params(batch, reestimate, model_type, verbose=verbose, check_var=check_var)
 
 
 def _lds_posterior(self, distribution, n_k, y1, y2, cov, cov_, cov_cross,
@@ -432,67 +348,66 @@ def hold_lds_params(self):
     record_lds_parameter_score(self)
 
 
-def _affine_ml_params(self, batch, reestimate, check_var):
-    """Expected-moment ML update with one constant predictor and fixed policies."""
-    if not reestimate or self.N < 1:
-        return hold_lds_params(self)
-    from ._affine import fit_transition_moments
-    count = self.N if batch is None or batch >= self.N else max(int(batch), 0)
-    if not count:
-        return hold_lds_params(self)
-    first = self.N-count
-    means = self.f_star_sm[1:]
-    covariances = self.cov_f_sm[1:]
-    A, Q, C, R = self.A[-1], self.Gamma[-1], self.C[-1], self.Sigma[-1]
-    b = self.b[-1]
-    pair = getattr(self, 'lds_pair_policies', None) or {}
-    trans_pair = pair.get('transition', (None, None))
-    obs_pair = pair.get('observation', (None, None))
-    y, x = [], []
-    yy, xx, yx = torch.zeros_like(Q), torch.zeros_like(Q), torch.zeros_like(Q)
-    for position in range(max(1, first), self.N):
-        current, previous = means[position], means[position-1]
-        filtered = self.cov_f[position]
-        At, Qt = self.A[min(position,len(self.A)-1)], self.Gamma[min(position,len(self.Gamma)-1)]
-        gain = torch.cholesky_solve(At @ filtered.T,
-            self._chol_spd(At @ filtered @ At.T+Qt)).T
-        y.append(current); x.append(previous)
-        yy += covariances[position]; xx += covariances[position-1]
-        yx += covariances[position] @ gain.T
-    if y and bool(torch.count_nonzero(Q)):
-        A, b, Q = fit_transition_moments(A, Q, len(y), torch.cat(y,1),
-            torch.cat(x,1), yy, xx, yx, intercept=b,
-            matrix_policy=trans_pair[0], noise_policy=trans_pair[1])
-    if getattr(self, 'observation_policy', None) is None:
-        observations = []
-        for position in range(first, self.N):
-            value = self.y_train[position].reshape(-1,1)
+def _retained_statistics(self, first, stop, *, resp=None, allow_warped=False, static=False):
+    """Destination-weighted (mass, Y, X, Vyy, Vxx, Vyx) for each regression.
+
+    Observation i corresponds to filtered state i+1. Filtered state zero is
+    the prior. A transition belongs to the window only if both ends do.
+    """
+    obs_y, obs_x, obs_roots = [], [], []
+    trans_y, trans_x, trans_roots = [], [], []
+    reference = self.cov_f_sm[0]
+    obs_xx = torch.zeros_like(reference)
+    yy, xx, yx = (torch.zeros_like(reference) for _ in range(3))
+    obs_mass = trans_mass = 0.0
+    dynamic = not static and bool(torch.count_nonzero(self.Gamma[0]))
+    offset = len(self.f_star_sm) - self.N
+    for i in range(first, stop):
+        weight = (self._retained_weights[i] if resp is None
+                  else float(resp[self.indexes[i]].item()))
+        if weight <= 0:
+            continue
+        root = weight ** 0.5
+        t = i + offset
+        mean = self.f_star_sm[t].reshape(-1, 1)
+        covariance = self.cov_f_sm[t]
+        if getattr(self, 'observation_policy', None) is None:
             if getattr(self, 'direct_observation_offset', None) is not None:
-                value = value-self.direct_observation_offset
+                y = self.y_train[i].reshape(-1, 1) - self.direct_observation_offset
             else:
-                value = self.project_observation_to_basis(value, self.x_train[position], allow_warped=True)
-            observations.append(value)
-        Y, X = torch.cat(observations,1), torch.cat(means[first:],1)
-        V = sum(covariances[first:], torch.zeros_like(Q))
-        Sxx = X @ X.T+V
-        fixed_C = obs_pair[0] is not None and obs_pair[0].mode == 'fixed'
-        if not fixed_C:
-            C = (Y @ X.T) @ torch.linalg.pinv(Sxx)
-        fixed_R = obs_pair[1] is not None and obs_pair[1].mode == 'fixed'
-        if not fixed_R:
-            error = Y-C @ X
-            R = (error @ error.T+C @ V @ C.T)/count
-            R = .5*(R+R.T)
-            if obs_pair[1] is not None and 'diagonal' in obs_pair[1].mode:
-                R = torch.diag(torch.diag(R))
-            R = R+torch.eye(len(R),dtype=R.dtype,device=R.device)*torch.finfo(R.dtype).eps
-    if check_var:
-        Q, R = self.Gamma[-1], self.Sigma[-1]
-    for name, value in (('A',A),('Gamma',Q),('C',C),('Sigma',R),('b',b)):
-        getattr(self,name).append(value)
-    self.var.append(torch.diag(Q).clamp_min(0).sqrt().reshape(-1,1))
-    self.y_var.append(torch.diag(R).clamp_min(0).sqrt().reshape(-1,1))
-    record_lds_parameter_score(self)
+                y = self.project_observation_to_basis(
+                    self.y_train[i], self.x_train[i], allow_warped=allow_warped)
+            if y.shape[0] != self.C[-1].shape[0]:
+                raise ValueError('Observation dimension differs from the LDS observation map')
+            obs_y.append(root * y.to(reference))
+            obs_x.append(root * mean)
+            obs_roots.append(root)
+            obs_xx = obs_xx + weight * covariance
+            obs_mass += weight
+        if (not dynamic or i == first
+                or (_bouts.enabled(self) and _bouts.starts_bout(self.indexes, i))):
+            continue
+        # The RTS gain is computed from the filtered source covariance. The
+        # smoothed destination covariance multiplies its transpose on the left.
+        filtered = self.cov_f[t-1]
+        A = self.A[min(i, len(self.A)-1)]
+        Q = self.Gamma[min(i, len(self.Gamma)-1)]
+        trans_y.append(root * mean)
+        trans_x.append(root * self.f_star_sm[t-1].reshape(-1, 1))
+        trans_roots.append(root)
+        yy = yy + weight * covariance
+        xx = xx + weight * self.cov_f_sm[t-1]
+        yx = yx + weight * lag_covariance(A, Q, filtered, covariance, chol=self._chol_spd)
+        trans_mass += weight
+    trans = obs = None
+    if trans_y:
+        trans = (trans_mass, torch.cat(trans_y, 1), torch.cat(trans_x, 1), yy, xx, yx)
+    if obs_y:
+        y = torch.cat(obs_y, 1)
+        # Observations are known, only the latent predictor has uncertainty.
+        obs = (obs_mass, y, torch.cat(obs_x, 1), y.new_zeros((len(y), len(y))),
+               obs_xx, y.new_zeros((len(y), len(reference))))
+    return trans, obs, trans_roots, obs_roots
 
 
 def bayesian_batch_params(self, resp, grid_samples=None, *,
@@ -518,80 +433,41 @@ def bayesian_batch_params(self, resp, grid_samples=None, *,
     if grid_samples is not None and any(len(samples) != 1 for samples in grid_samples):
         raise ValueError('conjugate_batch requires one deterministic input grid per beat')
 
-    count = len(self.indexes)
+    count = self.N
     limit = count if np.isinf(self.estimation_limit) else min(count, int(self.estimation_limit))
-    if limit == 0:
+    if not limit:
         return
-    prior_obs = self.observation_params
-    prior_int = self.internal_params
-    device, dtype = self.f_star_sm[0].device, self.f_star_sm[0].dtype
-    dim = self.f_star_sm[0].numel()
-    obs_cov = torch.zeros((dim, dim), device=device, dtype=dtype)
-    observation_dim = prior_obs.get_mean().shape[0]
-    obs_noise_cov = torch.zeros((observation_dim, observation_dim), device=device, dtype=dtype)
-    obs_cross_cov = torch.zeros((observation_dim, dim), device=device, dtype=dtype)
-    obs_y, obs_f, obs_roots = [], [], []
-    transition_y, transition_f, transition_roots = [], [], []
-    transition_cov_y = torch.zeros_like(obs_cov)
-    transition_cov_f = torch.zeros_like(obs_cov)
-    transition_cov_cross = torch.zeros_like(obs_cov)
-    observation_mass = 0.0
-    transition_mass = 0.0
-
-    for position, index in enumerate(self.indexes[:limit]):
-        weight = float(resp[index].item())
-        if weight <= 0:
-            continue
-        root = weight ** 0.5
-        mean = self.f_star_sm[position + 1].reshape(-1, 1)
-        covariance = self.cov_f_sm[position + 1]
-        if getattr(self, 'observation_policy', None) is None:
-            if getattr(self, 'direct_observation_offset', None) is not None:
-                observation = (self.y_train[position].reshape(-1, 1)
-                               - self.direct_observation_offset).to(device=device, dtype=dtype)
-            else:
-                observation = self.project_observation_to_basis(
-                    self.y_train[position], self.x_train[position],
-                    allow_warped=deterministic_warp).to(device=device, dtype=dtype)
-            if observation.shape[0] != prior_obs.get_mean().shape[0]:
-                raise ValueError('conjugate_batch observation dimension differs from the observation map')
-            obs_y.append(root * observation)
-            obs_f.append(root * mean)
-            obs_roots.append(root)
-            obs_cov = obs_cov + weight * covariance
-        observation_mass += weight
-
-        if (position == 0 or (_bouts.enabled(self) and _bouts.starts_bout(self.indexes, position))
-                or torch.count_nonzero(self.Gamma[0]) == 0):
-            continue
-        previous_mean = self.f_star_sm[position].reshape(-1, 1)
-        previous_cov = self.cov_f_sm[position]
-        filtered_previous_cov = self.cov_f[position]
-        A_q, Gamma_q = self.A[position], self.Gamma[position]
-        if not A_q.requires_grad and torch.count_nonzero(A_q) == 0:
-            # Exactly independent states: the lag covariance is zero, so a
-            # Cholesky solve for the zero RTS gain would be redundant.
-            gain = torch.zeros_like(filtered_previous_cov)
-        else:
-            predicted_cov = A_q @ filtered_previous_cov @ A_q.T + Gamma_q
-            gain = torch.cholesky_solve(A_q @ filtered_previous_cov.T,
-                                        self._chol_spd(predicted_cov)).T
-        transition_y.append(root * mean)
-        transition_f.append(root * previous_mean)
-        transition_roots.append(root)
-        transition_cov_y = transition_cov_y + weight * covariance
-        transition_cov_f = transition_cov_f + weight * previous_cov
-        transition_cov_cross = transition_cov_cross + weight * covariance @ gain.T
-        transition_mass += weight
-
+    # An explicit full-data call can follow sequential posterior updates.
+    # Rebuild the priors on an isolated owner to avoid counting the path twice.
+    refit = resp is None
+    if refit:
+        from copy import copy
+        initial = copy(self)
+        reinit_LDS(initial)
+        prior_obs, prior_int = initial.observation_params, initial.internal_params
+    else:
+        prior_obs, prior_int = self.observation_params, self.internal_params
+    trans, obs, transition_roots, obs_roots = _retained_statistics(
+        self, 0, limit, resp=resp, allow_warped=deterministic_warp or refit)
+    if obs is not None:
+        observation_mass = obs[0]
+    elif refit:
+        observation_mass = sum(self._retained_weights[:limit])
+    else:
+        observation_mass = float(resp[self.indexes[:limit]].sum())
     if observation_mass <= 0:
         return
-    if getattr(self, 'observation_policy', None) is not None:
-        new_obs = prior_obs
-    else:
-        observations = torch.cat(obs_y, dim=1)
-        latent_observations = torch.cat(obs_f, dim=1)
+
+    def posterior(prior, statistics, roots, affine):
+        if refit and not affine:
+            return _lds_posterior(self, prior, *statistics, annealing=self.annealing)
+        extra = {'intercept_weights': roots} if affine else {}
+        return prior.posterior(*statistics, **extra)
+
+    new_obs, new_int = prior_obs, prior_int
+    if obs is not None:
         if isinstance(prior_obs, inv_wishart):
+            _, observations, latent_observations, _, obs_cov, _ = obs
             C_fixed = prior_obs.get_C()
             residual = observations - C_fixed @ latent_observations
             scatter = residual @ residual.T + C_fixed @ obs_cov @ C_fixed.T
@@ -599,28 +475,22 @@ def bayesian_batch_params(self, resp, grid_samples=None, *,
             new_scale = ((prior_obs.n0 - 2) * prior_obs.scale + scatter) / (new_n0 - 2)
             new_obs = inv_wishart(new_n0, 0.5 * (new_scale + new_scale.T), C_fixed)
         else:
-            extra = ({'intercept_weights': obs_roots}
-                     if getattr(prior_obs, 'affine_intercept', False) else {})
-            new_obs = prior_obs.posterior(
-                observation_mass, observations, latent_observations,
-                obs_noise_cov, obs_cov, obs_cross_cov, **extra)
-    new_int = prior_int
-    if transition_y and getattr(self, 'transition_policy', None) is None:
-        new_int = prior_int.posterior(
-            transition_mass, torch.cat(transition_y, dim=1),
-            torch.cat(transition_f, dim=1), transition_cov_y,
-            transition_cov_f, transition_cov_cross,
-            **({'intercept_weights': transition_roots} if getattr(self, 'constant_input', False) else {}))
+            new_obs = posterior(prior_obs, obs, obs_roots,
+                                getattr(prior_obs, 'affine_intercept', False))
+    if trans is not None and getattr(self, 'transition_policy', None) is None:
+        new_int = posterior(prior_int, trans, transition_roots, getattr(self, 'constant_input', False))
+    if refit:
+        hold_lds_params(self)
 
     self.observation_params = new_obs
     self.internal_params = new_int
     A_new = new_int.get_mean()
-    Gamma_new = _lds_scale(self, new_int, final=True) if transition_y else self.Gamma[-1]
+    Gamma_new = _lds_scale(self, new_int, final=True) if trans is not None else self.Gamma[-1]
     C_new = new_obs.get_mean()
     Sigma_new = _lds_scale(self, new_obs, final=True)
     if self.annealing:
         mass = max(observation_mass, 1.0)
-        if transition_y:
+        if trans is not None:
             Gamma_new = Gamma_new + self.Gamma_def / (mass ** 2)
         if getattr(self, 'direct_observation_offset', None) is None:
             Sigma_new = Sigma_new + self.Sigma_def / (mass ** 2)
@@ -646,82 +516,48 @@ def bayesian_new_params(self, h, model_type='dynamic', full_data=False, q=None, 
         Can use full data batch n-step estimation or 1-step estimation.
         Online first_observation updates C/Sigma from one beat without an A/Gamma transition.
     """
-    if getattr(self, 'constant_input', False) and not self.bayesian and not _clock.enabled(self):
+    if not self.bayesian and not _clock.enabled(self):
         if h > 0 and snr > .5:
-            return _affine_ml_params(self, None, True, False)
+            return new_params(self, model_type=model_type, verbose=False)
         return hold_lds_params(self)
     if _clock.enabled(self):
         if snr<=.5:return
         if h>0:_clock.smooth(self)
         return _clock.update_parameters(self,h,full_data=full_data,
             first_observation=first_observation,force=force)
+    if full_data and h > 0 and snr > .5:
+        return bayesian_batch_params(self, None)
     if len(torch.nonzero(self.Gamma[-1]))< 1:
         model_type = 'static'
     first_observation_update = (first_observation and model_type == 'dynamic'
                                 and self.N == 1 and not full_data)
     if h > 0.0:
         if snr > 0.5:
-            if ((full_data and 1 < self.N) or 1 < self.N < self.estimation_limit
+            if (1 < self.N < self.estimation_limit
                     or force or first_observation_update):
                 failure_stage = 'internal predictive covariance'
                 try:
-                    # if not full_data:
-                    #     self.backwards()
                     if model_type == 'dynamic' and not first_observation_update:
-                        if not full_data:
-                            A, Gamma = self.A[-1], self.Gamma[-1]
-                            samples_A = self.f_star_sm[-1]
-                            samples_A_ = self.f_star_sm[-2]
-                            cov = self.cov_f_sm[-1]
-                            cov_ = self.cov_f_sm[-2]
-                            if self.lds_update == 'legacy' and not getattr(self, 'constant_input', False):
-                                # Preserve the historical mean-only update.
-                                cov = torch.zeros_like(cov)
-                                cov_ = torch.zeros_like(cov_)
-                                cov_cross = torch.zeros_like(cov)
-                            else:
-                                # E[f_t f_t^T], E[f_{t-1} f_{t-1}^T], and
-                                # E[f_t f_{t-1}^T] use the current smoothed pair.
-                                # The RTS gain uses the filtered previous
-                                # covariance, before the current beat was seen.
-                                filtered_prev = self.cov_f[-2]
-                                predicted = A @ filtered_prev @ A.T + Gamma
-                                gain = torch.cholesky_solve(
-                                    A @ filtered_prev.T, self._chol_spd(predicted)).T
-                                cov_cross = cov @ gain.T
-                        else:
-                            n_f = min(self.estimation_limit,len(self.f_star_sm)-2) if (
-                                    self.estimation_limit != np.PINF) else len(self.f_star_sm)-2
-                            samples_A = torch.stack(self.f_star_sm[2:n_f+2])[:, :, 0].T
-                            samples_A_ = torch.stack(self.f_star_sm[1:n_f+1])[:, :, 0].T
-                            cov = torch.sum(torch.stack(self.cov_f_sm[2:n_f+2]), axis=0)
-                            cov_ = torch.sum(torch.stack(self.cov_f_sm[1:n_f+1]), axis=0)
+                        A, Gamma = self.A[-1], self.Gamma[-1]
+                        samples_A = self.f_star_sm[-1]
+                        samples_A_ = self.f_star_sm[-2]
+                        cov = self.cov_f_sm[-1]
+                        cov_ = self.cov_f_sm[-2]
+                        if self.lds_update == 'legacy' and not getattr(self, 'constant_input', False):
+                            # Preserve the historical mean-only update.
+                            cov = torch.zeros_like(cov)
+                            cov_ = torch.zeros_like(cov_)
                             cov_cross = torch.zeros_like(cov)
-                            A, Gamma = self.A[-1], self.Gamma[-1]
-                            if getattr(self, 'constant_input', False):
-                                for position in range(1, n_f+1):
-                                    At = self.A[min(position,len(self.A)-1)]
-                                    Qt = self.Gamma[min(position,len(self.Gamma)-1)]
-                                    filtered = self.cov_f[position]
-                                    J = torch.cholesky_solve(At @ filtered.T,
-                                        self._chol_spd(At @ filtered @ At.T+Qt)).T
-                                    cov_cross += self.cov_f_sm[position+1] @ J.T
-                            else:
-                                for t in range(n_f + 1):
-                                    P = A @ self.cov_f_sm[t] @ A.T + Gamma
-                                    L_P = self._chol_spd(P)
-                                    J = torch.cholesky_solve(A @ self.cov_f_sm[t].T, L_P).T
-                                    cov_cross = cov_cross + J @ self.cov_f_sm[t + 1]
-                                cov_cross = 0.5 * (cov_cross + cov_cross.T)
-                        if not full_data:
-                            N_k = h
-                        elif self.estimation_limit != np.PINF:
-                            N_k = self.estimation_limit
                         else:
-                            N_k = samples_A.shape[1]
-                        if full_data and getattr(self, 'constant_input', False):
-                            N_k = samples_A.shape[1]
-                        if h < 1.0 and not full_data:
+                            # E[f_t f_t^T], E[f_{t-1} f_{t-1}^T], and
+                            # E[f_t f_{t-1}^T] use the current smoothed pair.
+                            # The RTS gain uses the filtered previous
+                            # covariance, before the current beat was seen.
+                            filtered_prev = self.cov_f[-2]
+                            cov_cross = lag_covariance(
+                                A, Gamma, filtered_prev, cov, chol=self._chol_spd)
+                        N_k = h
+                        if h < 1.0:
                             root_h = np.sqrt(h)
                             samples_A, samples_A_ = samples_A * root_h, samples_A_ * root_h
                             cov, cov_, cov_cross = cov * h, cov_ * h, cov_cross * h
@@ -749,23 +585,14 @@ def bayesian_new_params(self, h, model_type='dynamic', full_data=False, q=None, 
                         # waveform grid, centered by its calibration mean.
                         # Only latent-state uncertainty enters the noise
                         # posterior; the observed waveform is known.
-                        if full_data:
-                            n_obs = min(len(self.y_train), int(self.estimation_limit)) if (
-                                self.estimation_limit != np.PINF) else len(self.y_train)
-                            samples_C = torch.stack(self.y_train[:n_obs])[:, :, 0].T
-                            samples_C = samples_C - self.direct_observation_offset
-                            samples_C_ = torch.stack(self.f_star_sm[1:n_obs + 1])[:, :, 0].T
-                            cov_ = torch.sum(torch.stack(self.cov_f_sm[1:n_obs + 1]), dim=0)
-                            N_k = n_obs
-                        else:
-                            samples_C = self.y_train[-1].reshape(-1, 1) - self.direct_observation_offset
-                            samples_C_ = self.f_star_sm[-1]
-                            cov_ = self.cov_f_sm[-1]
+                        samples_C = self.y_train[-1].reshape(-1, 1) - self.direct_observation_offset
+                        samples_C_ = self.f_star_sm[-1]
+                        cov_ = self.cov_f_sm[-1]
                         obs_dim = samples_C.shape[0]
                         latent_dim = samples_C_.shape[0]
                         cov = torch.zeros((obs_dim, obs_dim), device=cov_.device, dtype=cov_.dtype)
                         cov_cross = torch.zeros((obs_dim, latent_dim), device=cov_.device, dtype=cov_.dtype)
-                    elif not full_data:
+                    else:
                         sparse_observation = (self.inducing_points and
                                               not torch.equal(self.x_basis, self.x_train[-1]))
                         if sparse_observation:
@@ -789,32 +616,14 @@ def bayesian_new_params(self, h, model_type='dynamic', full_data=False, q=None, 
                         # contributes posterior covariance to the MNIW update.
                         cov = torch.zeros_like(cov_)
                         cov_cross = torch.zeros_like(cov_)
-                    else:
-                        samples_C  = torch.stack(self.y_train[:n_f])[:, :, 0].T
-                        samples_C_ = torch.stack(self.f_star_sm[1:n_f+1])[:, :, 0].T
-                        cov_ = torch.sum(torch.stack(self.cov_f_sm[1:n_f+1]), axis=0)
-                        cov = torch.zeros(cov_.shape, device=cov_.device)
-                        C, Sigma = self.C[-1], self.Sigma[-1]
-                        cov_cross = torch.zeros_like(cov_)
-                        failure_stage = 'observation predictive covariance'
-                        for t in range(n_f + 1):
-                            P = C @ self.cov_f_sm[t] @ C.T + Sigma
-                            L_P = self._chol_spd(P)
-                            J = torch.cholesky_solve(C @ self.cov_f_sm[t].T, L_P).T
-                            cov_cross = cov_cross + J @ Sigma
-                        cov = cov + Sigma
-                        if False:
-                            cov = torch.zeros(cov.shape, device=cov.device)
-                            cov_ = torch.zeros(cov.shape, device=cov.device)
-                            cov_cross = torch.zeros(cov.shape, device=cov.device)
                     failure_stage = 'observation projection'
                     if (getattr(self, 'direct_observation_offset', None) is not None or
                             torch.equal(self.x_basis, self.x_train[-1]) or
-                            (not full_data and sparse_observation)):
+                            sparse_observation):
                         project_mat = None
                     else:
                         project_mat = self.reduce_noise_matrix(self.x_basis, self.x_train[-1])
-                    if h < 1.0 and not full_data:
+                    if h < 1.0:
                         root_h = np.sqrt(h)
                         samples_C, samples_C_ = samples_C * root_h, samples_C_ * root_h
                         cov, cov_, cov_cross = cov * h, cov_ * h, cov_cross * h

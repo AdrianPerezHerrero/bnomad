@@ -54,14 +54,11 @@ def assert_snapshot(test, actual, expected, path="state", *, trace_atol=None):
 
 
 class DynamicsRegressionTests(unittest.TestCase):
-    """Actual legacy entry points must retain all recorded values and failures."""
+    """Every archived dynamics case must succeed and match its numerical reference."""
 
-    def test_reference_inventory_and_known_failures_are_explicit(self):
+    def test_reference_inventory_has_no_recorded_exceptions(self):
         self.assertEqual(set(CASES), set(REFERENCE))
-        self.assertEqual({name for name, result in REFERENCE.items() if "exception_type" in result}, {
-            "trajectory_static_full_smoother", "trajectory_static_full_data",
-            "trajectory_static_reset_likelihood", "trajectory_linear_reset_likelihood",
-        })
+        self.assertFalse([name for name, result in REFERENCE.items() if "exception_type" in result])
 
 
 def regression(name):

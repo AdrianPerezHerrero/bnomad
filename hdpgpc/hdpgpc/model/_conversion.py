@@ -86,6 +86,22 @@ def cond_detach(self, x):
     return x
 
 
+def _convert_warper(warper, target):
+    """AMTGP caches factors on the input device and has no LDS to convert."""
+    prior = warper.warp_gp
+    convert = getattr(prior, 'model_to_' + target, None)
+    if convert is not None:
+        convert()
+    else:
+        from ..alignment._amtgp import WarpPriorAMTGP
+        if not isinstance(prior, WarpPriorAMTGP):
+            raise TypeError(f'Unsupported warp prior {type(prior).__name__}')
+        prior._cache_key = prior._cache_L = prior._cache_logdet = None
+        if target in ('cuda', 'cpu'):
+            warper.device = torch.device(target)
+            warper.x_basis = warper.x_basis.to(warper.device)
+
+
 def full_model_to_numpy(self):
     def recursive_numpy(x):
         if type(x) is torch.Tensor:
@@ -118,7 +134,7 @@ def full_model_to_numpy(self):
         for gp in self.gpmodels[ld]:
             gp.model_to_numpy()
         for w_gp in self.wp_sys[ld]:
-            w_gp.warp_gp.model_to_numpy()
+            _convert_warper(w_gp, 'numpy')
     _convert_observation_owners(self, 'numpy')
 
 
@@ -149,7 +165,7 @@ def full_model_to_torch(self):
         for gp in self.gpmodels[ld]:
             gp.model_to_torch()
         for w_gp in self.wp_sys[ld]:
-            w_gp.warp_gp.model_to_torch()
+            _convert_warper(w_gp, 'torch')
     _convert_observation_owners(self, 'torch')
 
 
@@ -182,7 +198,7 @@ def full_model_to_cuda(self):
         for gp in self.gpmodels[ld]:
             gp.model_to_cuda()
         for w_gp in self.wp_sys[ld]:
-            w_gp.warp_gp.model_to_cuda()
+            _convert_warper(w_gp, 'cuda')
     _convert_observation_owners(self, 'cuda')
 
 
@@ -219,7 +235,7 @@ def full_model_to_cpu(self):
             for gp in self.gpmodels[ld]:
                 gp.model_to_cpu()
             for w_gp in self.wp_sys[ld]:
-                w_gp.warp_gp.model_to_cpu()
+                _convert_warper(w_gp, 'cpu')
         _convert_observation_owners(self, 'cpu')
 
 

@@ -1,9 +1,11 @@
 """Run provenance, logging and common artifacts for all clustering experiments."""
-from contextlib import ExitStack, redirect_stdout, redirect_stderr
+from contextlib import contextmanager, ExitStack, redirect_stdout, redirect_stderr
 from functools import lru_cache
 import csv
 import hashlib
 import json
+import os
+import platform
 from pathlib import Path
 import sys
 import time
@@ -117,9 +119,30 @@ class ExperimentRun:
         return False
 
 
+@contextmanager
+def _summary_lock(root):
+    """Serialize the read/modify/replace cycle across local experiment workers."""
+    with (root / '.summary.lock').open('a+b') as lock:
+        if os.name == 'nt':
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        # Closing the descriptor releases the lock, including on exceptions.
+        yield
+
+
 def append_summary(root, report):
     """Upsert by dataset/run ID, avoiding duplicate rows on reruns or resume."""
-    root = Path(root); root.mkdir(parents=True, exist_ok=True)
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    with _summary_lock(root):
+        _upsert_summary(root, report)
+
+
+def _upsert_summary(root, report):
     path = root / 'results.csv'
     rows = []
     if path.is_file():
@@ -145,6 +168,40 @@ def append_summary(root, report):
         writer = csv.DictWriter(stream, fieldnames=SUMMARY_FIELDS)
         writer.writeheader(); writer.writerows(rows)
     temporary.replace(path)
+
+
+def runtime_manifest(model, config=None):
+    """Record the actual fit environment and compact-schema defaults separately."""
+    from importlib.metadata import version
+    from dataclasses import fields
+    import torch
+
+    backend = model._backend
+    if config is None:
+        config = model.config
+    device = torch.device(backend.device)
+    inference = {field.name: getattr(config.inference, field.name)
+                 for field in fields(config.inference)}
+    inference['schedule'] = model._mode
+    return {
+        'schema_version': 1,
+        'python': platform.python_version(),
+        'libraries': {name: version(name) for name in
+                      ('numpy', 'scipy', 'scikit-learn', 'torch', 'gpytorch')},
+        'torch': {'device': str(device), 'threads': torch.get_num_threads(),
+                  'dtype': str(torch.get_default_dtype()),
+                  'deterministic': torch.are_deterministic_algorithms_enabled(),
+                  'gpu': torch.cuda.get_device_name(device) if device.type == 'cuda' else None},
+        'inference': inference,
+        'dynamics': {'clock': backend.dynamics_clock, 'free_deg_MNIV': backend.free_deg_MNIV,
+                     'constant_input': backend.constant_input,
+                     'constant_input_strength': backend.constant_input_strength,
+                     'lds_update': backend.lds_update, 'lds_scoring': backend.lds_scoring},
+        'hdp': {name: float(getattr(backend, name))
+                for name in ('gamma', 'transAlpha', 'startAlpha', 'kappa')},
+        'seed': config.numerics.seed,
+        'selected_outputs': model.selected_outputs_,
+    }
 
 
 def log_configuration(config, args, *, source='configured'):
@@ -280,7 +337,12 @@ def save_results(run, model, values, labels, grid, args, *, ordered,
               f'purity={baseline_scores["purity"]:.3f}, '
               f'ARI={baseline_scores["adjusted_rand_index"]:.3f}, '
               f'NMI={baseline_scores["normalized_mutual_information"]:.3f}')
-    (run.path / 'config.yaml').write_text(model.config.to_yaml(), encoding='utf-8')
+    from ..config import HDPGPCConfig
+    config = model.config
+    (run.path / 'config.yaml').write_text(config.to_yaml(), encoding='utf-8')
+    # Plot-only adapters can supply a partial recipe without a fitted engine.
+    if isinstance(config, HDPGPCConfig):
+        write_json(run.path / 'runtime.json', runtime_manifest(model, config))
     columns = {} if row_metadata is None else dict(row_metadata)
     if baseline is not None:
         columns.update(baseline_cluster=baseline['assignments'],
@@ -413,7 +475,7 @@ def save_results(run, model, values, labels, grid, args, *, ordered,
               'reference_labels_available': has_labels,
               'confusion_classes': classes, 'confusion': confusion,
               'cluster_majority_labels': mapping,
-              'cluster_cap_reached': model.n_clusters_ >= args.max_clusters,
+              'cluster_cap_reached': args.max_clusters is not None and model.n_clusters_ >= args.max_clusters,
               'ordered': ordered, 'warp': model.config.inference.warp,
               'plot_selection': {'min_cluster_samples': min_cluster_samples,
                                  'shown_cluster_ids': sorted(plotted_ids),

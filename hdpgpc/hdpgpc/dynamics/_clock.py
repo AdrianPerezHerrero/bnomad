@@ -343,13 +343,6 @@ def _posterior(emission,base,statistics,*,batch,roots=None):
     return result
 
 
-def _positive(value):
-    value=_symmetric(value)
-    vals,vectors=torch.linalg.eigh(value)
-    floor=max(float(vals.abs().max())*1e-8,1e-10)
-    return (vectors*vals.clamp_min(floor)) @ vectors.T
-
-
 def update_parameters(emission,weight=1.,*,batch=False,full_data=False,first_observation=False,
                       force=False,reestimate=True,observation_window=None,check_var=False):
     from . import _trajectory
@@ -378,8 +371,7 @@ def update_parameters(emission,weight=1.,*,batch=False,full_data=False,first_obs
         trans=transition_statistics(emission,start=start,end=last+1)
     observed=indices if batch or full_data else [last]
     obs,roots=None,None
-    if (getattr(emission,'observation_policy',None) is None
-            or (not emission.bayesian and not getattr(emission,'constant_input',False))):
+    if getattr(emission, 'observation_policy', None) is None:
         obs,roots=observation_statistics(emission,observed)
     A,Q,C,R=emission.A[-1],emission.Gamma[-1],emission.C[-1],emission.Sigma[-1]
     constant_input = getattr(emission, 'constant_input', False)
@@ -399,38 +391,9 @@ def update_parameters(emission,weight=1.,*,batch=False,full_data=False,first_obs
                 C=new_observation.get_mean()
                 R=_trajectory._lds_scale(emission,new_observation,final=batch or full_data)
         else:
-            def fit(statistics):
-                mass,y,x,yy,xx,yx=statistics
-                syy=y @ y.T+yy;sxx=x @ x.T+xx;syx=y @ x.T+yx
-                matrix=torch.linalg.solve(_positive(sxx),syx.T).T
-                noise=(syy-matrix @ syx.T-syx @ matrix.T+matrix @ sxx @ matrix.T)/mass
-                return matrix,_positive(noise)
-            if trans is not None:
-                if constant_input:
-                    from ._affine import fit_transition_moments
-                    policies = getattr(emission, 'lds_pair_policies', None)
-                    matrix_policy, noise_policy = (policies['transition'] if policies is not None
-                                                   else (None, None))
-                    A,b,Q=fit_transition_moments(A,Q,*trans,intercept=b,
-                        matrix_policy=matrix_policy,noise_policy=noise_policy)
-                else:
-                    A,Q=fit(trans)
-            if constant_input:
-                if getattr(emission, 'observation_policy', None) is None:
-                    mass,y,x,yy,xx,yx=obs
-                    syy=y @ y.T+yy;sxx=x @ x.T+xx;syx=y @ x.T+yx
-                    policies = getattr(emission, 'lds_pair_policies', None)
-                    matrix_policy, noise_policy = (policies['observation'] if policies is not None
-                                                   else (None, None))
-                    if matrix_policy is None or matrix_policy.mode != 'fixed':
-                        C=torch.linalg.solve(_positive(sxx),syx.T).T
-                    if noise_policy is None or noise_policy.mode != 'fixed':
-                        noise=(syy-C @ syx.T-syx @ C.T+C @ sxx @ C.T)/mass
-                        if noise_policy is not None and 'diagonal' in noise_policy.mode:
-                            noise=torch.diag(torch.diag(noise))
-                        R=_positive(noise)
-            else:
-                C,R=fit(obs)
+            from ._affine import fit_emission_moments
+            A, b, Q, C, R = fit_emission_moments(
+                emission, trans, obs, static=not bool(torch.count_nonzero(emission.Gamma_def)))
     except torch.linalg.LinAlgError as error:
         emission._lds_update_failures=getattr(emission,'_lds_update_failures',0)+1
         if emission.verbose:

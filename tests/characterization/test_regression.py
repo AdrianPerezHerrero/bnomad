@@ -1,4 +1,4 @@
-"""Golden comparisons of current behavior, including two known failure paths."""
+"""Golden comparisons of the supported inference and emission paths."""
 
 from contextlib import redirect_stdout
 import copy
@@ -38,9 +38,9 @@ class CharacterizationTests(unittest.TestCase):
         if name == "online_static":
             self.assertEqual([s["M"] for s in actual["steps"]], [1, 1, 2, 2])
             self.assertEqual([s["actual_state"] for s in actual["steps"]], [0, 0, 1, 1])
-        if name in ("online_dynamic", "online_fast"):
-            self.assertEqual([s["M"] for s in actual["steps"]], [1, 1, 1, 1])
-            self.assertEqual([s["actual_state"] for s in actual["steps"]], [0, 0, 0, 0])
+        if name in ("online_dynamic", "online_fast", "online_warp", "online_multi"):
+            self.assertEqual([s["M"] for s in actual["steps"]], [1, 1, 2, 2])
+            self.assertEqual([s["actual_state"] for s in actual["steps"]], [0, 0, 1, 1])
         if name.startswith("offline_"):
             # LDS-KL/d changes this fixture's single-output dynamic split decision.
             count = 1 if name == "offline_dynamic" else 2

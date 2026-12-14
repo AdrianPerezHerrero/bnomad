@@ -59,6 +59,7 @@ def full_pass(emission, grids, observations, resp, active):
         means, covariances = first_mean, first_cov
     indices = active.tolist()
     emission.indexes.extend(indices)
+    emission._retained_weights.extend(resp[active].detach().cpu().tolist())
     emission.x_train.extend(grids[index] for index in indices)
     emission.y_train.extend(values.unbind(0))
     emission.f_star.extend(means.unbind(0))

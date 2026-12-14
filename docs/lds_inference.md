@@ -15,6 +15,31 @@ state. Their effects also depend on matrix priors, state dimension, and the
 GP representer. These controls do not make the decomposition identifiable
 on their own.
 
+## Maximum likelihood and retained trajectories
+
+Set `DynamicsConfig(bayesian_params=False)` for the maximum-likelihood
+estimator. Use hard assignments and a compatible LDS update such as
+`conjugate_sequential`. The update name controls the Bayesian branch when
+Bayesian learning is enabled. The ML estimator fits a Gaussian regression
+from the current smoothed state moments at each scheduled re-estimation.
+This replaces repeated smoothing of an already-smoothed path.
+
+For N retained observations a contiguous path gives N observation terms and
+N−1 transition terms. An estimation window only includes pairs whose two
+ends fall inside it. The initial prior state and jumps between bouts under
+`cluster-clock-jump` contribute no transition. For a transition from i to
+i+1, the smoothed lag covariance is `P_s[i+1] @ J[i].T`. The RTS gain J uses
+the filtered source covariance. The orientation matters in several dimensions.
+The statistic for a known observation has latent predictor uncertainty and
+zero observation uncertainty. The physical clock instead supplies transitions
+at all intervening ticks to the same regression solver.
+
+The low-level `new_params_LDS` accepts `filtered_covars` alongside the smoothed
+covariances. Supplying only one sequence reuses it in both roles. The normal
+fitting path keeps both histories. For an explicit retained full-data Bayesian
+refit, the estimator rebuilds the prior before accumulating the observations.
+That prevents earlier sequential updates from being counted twice.
+
 ## Map and covariance policies
 
 `MatrixPolicyConfig` selects `cluster`, `shrinkage`, `shared`, or `fixed` for

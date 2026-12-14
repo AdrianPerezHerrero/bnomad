@@ -12,9 +12,10 @@ import math
 
 import torch
 
+from ..model._clusters import copy_emission, synchronize_cluster_slots
 from . import _offline as legacy
 from ._birth_diagnostics import capture_seed, capture_refit
-from ._messages import assignment_messages
+from ._messages import assignment_messages, state_log_weights
 from ._assignments import from_labels, from_log_marginals
 from ..hdp import _topology
 from . import _ordered_messages, _proposal_search
@@ -221,9 +222,12 @@ def _stage(previous, resp, pair, sources, *, force=False, initial=False, birth_s
                or (work.warp and int(work.f_ind_old[k]) != int(previous.f_ind_old[source]))
                for k, source in enumerate(sources)]
     owned = bool(work.observation_policies or work.transition_policies)
-    work.gpmodels = [[work.gpmodel_deepcopy(output[source]) if changed[k] or owned else output[source]
+    # Changed components are reset before filtering. Keep full history for
+    # every continuing component, including owned but unchanged copies.
+    work.gpmodels = [[copy_emission(work, output[source], reset_trajectory=changed[k])
+                      if changed[k] or owned else output[source]
                       for k, source in enumerate(sources)] for output in previous.gpmodels]
-    legacy._synchronize_cluster_slots(work, sources, work.gpmodels)
+    synchronize_cluster_slots(work, sources, work.gpmodels)
     if work.warp:
         # Separate copies also for two children inheriting the same source slot.
         work.wp_sys = [[deepcopy(warper) for warper in output] for output in work.wp_sys]
@@ -300,7 +304,7 @@ def _refine(state, steps, *, path_cache=None):
             alpha, beta, scales = assignment_messages(state, start, state.trans_A, evidence)
             log_pair = (None if state.hard_assignments else
                         state.coupled_state_coef(alpha, beta, state.trans_A, evidence, scales))
-            resp, pair = from_log_marginals(state, torch.log(alpha)+torch.log(beta), log_pair)
+            resp, pair = from_log_marginals(state, state_log_weights(alpha, beta, scales), log_pair)
         candidate = _stage(state, resp, pair, range(state.M), force=state.lds_update == 'conjugate_batch',
                            path_cache=path_cache)
         if candidate is None:

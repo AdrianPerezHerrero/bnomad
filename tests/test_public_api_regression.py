@@ -35,23 +35,12 @@ def run_public(name):
     online = 'online' in name
     cfg = replace(cfg, inference=replace(cfg.inference,
         schedule=('online_fast' if name == 'online_fast' else 'online') if online else 'offline',
-        warp=(name == 'known_failure_online_warp' if online else name == 'offline_warp'),
+        warp=name.endswith('_warp'),
         it_limit=None if online else (1 if name in ('offline_single', 'offline_limit') else 3)))
     data = waveform_data(outputs)
     with redirect_stdout(io.StringIO()), trace_calls(expected['events']):
         public = HDPGPC(cfg)
-        if name.startswith('known_failure_'):
-            kind = IndexError if outputs == 2 else RuntimeError
-            for index, sample in enumerate(data[:2]):
-                try:
-                    public.update(sample, grid=x)
-                except kind as error:
-                    result = dict(failed_observation=index, exception_type=type(error).__name__,
-                                  message=str(error), partial_state=model_state(public._backend))
-                    break
-            else:
-                raise AssertionError('Legacy failure no longer occurs')
-        elif online:
+        if online:
             states = []
             for sample in data[:4]:
                 # Additional result reads must neither change the next step nor

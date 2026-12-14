@@ -117,11 +117,9 @@ Returned offsets, aligned curves,
 scores and other scientific outputs retain their existing bounds. Exact
 fresh-process repeat hashes remain mandatory, including warm-start controls.
 
-For a captured `UnboundLocalError`, Python 3.10 and 3.11+ use different English
-messages for the same uninitialized local variable. The component test accepts
-those two forms while checking the exception type and variable name. Other
-exception messages remain exact. Portability guard tests reject changed warp
-outputs, configuration scalars, larger control/loss drift and different failures.
+The historical static full-data update used to raise `UnboundLocalError`.
+The corresponding regression test now checks the computed posterior.
+All dynamics references require successful numerical results.
 
 The lightweight performance check uses alternating paired scalar warp calls,
 one warmup, seven repetitions and a same-process preserved calculation as its

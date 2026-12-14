@@ -92,19 +92,6 @@ def hdp_messages():
             "hard_pair_tie": model._safe_exp(torch.zeros(2, 2, 2))}
 
 
-def known_failure(kind):
-    """Characterize narrow unsupported paths; fail if their behavior changes."""
-    x, model = make_model(outputs=2 if kind == "online_multi" else 1)
-    expected_type = IndexError if kind == "online_multi" else RuntimeError
-    for index, y in enumerate(waveform_data(model.n_outputs)[:2]):
-        try:
-            model.online.update(x, y, warp=(kind == "online_warp"))
-        except expected_type as error:
-            return {"failed_observation": index, "exception_type": type(error).__name__,
-                    "message": str(error), "partial_state": model_state(model)}
-    raise AssertionError(f"{kind} no longer fails: review and replace the failure characterization")
-
-
 CASES = {
     "online_dynamic": lambda: online(),
     "online_fast": lambda: online(fast=True),
@@ -119,11 +106,11 @@ CASES = {
     "warper_scalar": lambda: warper(),
     "warper_batch": lambda: warper(batch=True),
     "hdp_messages": hdp_messages,
-    "known_failure_online_warp": lambda: known_failure("online_warp"),
-    "known_failure_online_multi": lambda: known_failure("online_multi"),
+    "online_warp": lambda: online(warp=True),
+    "online_multi": lambda: online(outputs=2),
 }
 
-SUPPORTED_CASES = tuple(name for name in CASES if not name.startswith("known_failure_"))
+SUPPORTED_CASES = tuple(CASES)
 
 
 if __name__ == "__main__":

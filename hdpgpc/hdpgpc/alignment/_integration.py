@@ -93,7 +93,7 @@ def compute_warp_actual_state_amtgp(self, x_trains, y_trains, q=None, q_lat=None
     return q, q_lat, warp_computed, y_trains_w
 
 
-def compute_warp_y(self, x_train, y, strategie='standard', force_model=None, gpmodel=None, i=None, ld=0):
+def compute_warp_y(self, x_train, y, strategie='standard', force_model=None, gpmodel=None, i=None, ld=0, *, online=False):
     """
     Computation of warps following some strategies and functions proposed on warp_models
 
@@ -121,7 +121,9 @@ def compute_warp_y(self, x_train, y, strategie='standard', force_model=None, gpm
     x_w = [self.cond_cuda(self.cond_to_torch(np.atleast_2d(np.zeros(l)).T))] * M
     y_w = [self.cond_cuda(self.cond_to_torch(y))] * M
     base = self.wp_sys[ld][-1].warp_gp.log_sq_error(x_train, self.cond_cuda(self.cond_to_torch(x_w[-1]))).item()
-    liks = torch.from_numpy(np.array([base] * M))
+    # In a stream all M warpers are live. The unwarped birth has its own
+    # identity-warp score, distinct from the last fitted component.
+    liks = torch.full((M + int(online),), base, dtype=torch.float64)
     if strategie=='greedy' or strategie=='greedy_bound':
         q_C = np.zeros(len(self.gpmodels[0]))
         for g, gpmodel in enumerate(self.gpmodels[0]):
@@ -263,6 +265,8 @@ def compute_warp_y(self, x_train, y, strategie='standard', force_model=None, gpm
 
     else:
         print('Only two strategies implemented: standard and greedy')
+    if online:
+        liks[-1] = base
     return y_w, x_w, liks
 
 
@@ -472,57 +476,37 @@ def select_assigned_warp(self, y_trains_w, resp):
     return torch.gather(y_trains_w, 3, idx).squeeze(3)  # (N,T,D)
 
 def prepare_online_standard(self, x_train, y, t, M, y_mod, liks, warp, force_model=None):
-    if warp:
-        if t > 0:
-            for ld in range(self.n_outputs):
-                y_w, x_w, liks = self.compute_warp_y(x_train, y[:, [ld]], self.method_compute_warp,
-                                                     force_model=force_model, ld=ld)
-                for m in range(M):
-                    # TODO: here incorporate n_outputs dimension to y to allow the iteration over the rest of the model.
-                    y_mod[m].append(self.cond_cuda(y_w[m]))
-                self.y_w.append(y_w)
-                self.x_w.append(x_w)
-                self.liks.append(liks)
-        else:
-            for m in range(M):
-                y_mod[m].append(self.cond_cuda(y))
-            self.y_w.append([self.cond_cuda(y)] * (M))
-            self.x_w.append([self.cond_cuda(torch.atleast_2d(torch.zeros(y.shape[0])).T)] * (M))
-            self.liks.append(liks)
+    if not warp:
+        for history in y_mod:
+            history.append(y)
+        return y_mod, liks
+
+    if t:
+        channels = [compute_warp_y(self, x_train, y[:, [ld]], self.method_compute_warp,
+                                   force_model=force_model, ld=ld, online=True)
+                    for ld in range(self.n_outputs)]
+        aligned = [torch.cat([self.cond_cuda(ys[m]).reshape(-1, 1)
+                              for ys, _, _ in channels], dim=1) for m in range(M)]
+        offsets = [torch.cat([self.cond_cuda(xs[m]).reshape(-1, 1)
+                              for _, xs, _ in channels], dim=1) for m in range(M)]
+        liks = torch.stack([scores for _, _, scores in channels], dim=1).to(y)
     else:
-        for m in range(M):
-            y_mod[m].append(self.cond_cuda(y))
+        aligned = [y] * M
+        offsets = [torch.zeros_like(y)] * M
+    for history, observation in zip(y_mod, aligned):
+        history.append(observation)
+    self.y_w.append(aligned)
+    self.x_w.append(offsets)
+    self.liks.append(liks)
     return y_mod, liks
+
+
+prepare_online_fast = prepare_online_standard
 
 
 def update_selected(self, ld, model, x_train, warp):
     if len(self.gpmodels[ld][model].indexes) > 1 and self.warp_updating[model] and warp:
-        self.wp_sys[ld][model].update_warp(x_train, self.x_w[-1][model])
-
-
-def prepare_online_fast(self, x_train, y, t, M, y_mod, liks, warp, force_model=None):
-    if warp:
-        if t > 0:
-            for ld in range(self.n_outputs):
-                y_w, x_w, liks = self.compute_warp_y(
-                    x_train, y[:, [ld]], self.method_compute_warp, force_model=force_model, ld=ld
-                )
-                for m in range(M):
-                    y_mod[m].append(self.cond_cuda(y_w[m]))
-                self.y_w.append(y_w)
-                self.x_w.append(x_w)
-                self.liks.append(liks)
-        else:
-            for m in range(M):
-                y_mod[m].append(self.cond_cuda(y))
-            self.y_w.append([self.cond_cuda(y)] * M)
-            self.x_w.append(
-                [self.cond_cuda(torch.atleast_2d(torch.zeros(y.shape[0], device=self.device)).T)] * M)
-            self.liks.append(liks)
-    else:
-        for m in range(M):
-            y_mod[m].append(self.cond_cuda(y))
-    return y_mod, liks
+        self.wp_sys[ld][model].update_warp(x_train, self.x_w[-1][model][:, [ld]])
 
 
 def identity_cached_batch(

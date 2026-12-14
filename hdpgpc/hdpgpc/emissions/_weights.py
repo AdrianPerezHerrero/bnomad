@@ -49,10 +49,10 @@ def weight_mean(self, q, snr=None):
     """
     if len(q.shape) > 2:
         if snr is None:
-            return torch.einsum('ijk,ik->ij', q, self.snr_norm)
+            return torch.einsum('ijk,ik->ij', q, self.snr_norm.to(q))
         else:
             snr_ = torch.softmax(torch.max(snr, dim=1)[0], dim=1)
-            return torch.einsum('ijk,ik->ij', q, snr_)
+            return torch.einsum('ijk,ik->ij', q, snr_.to(q))
     else:
         if snr is None:
             snr_frac = torch.sum(self.snr_norm, dim=0) / torch.sum(self.snr_norm)
@@ -71,6 +71,7 @@ def reduce_num_outputs(self, y_trains):
     if self.verbose:
         print("Performed reduction of outputs based on variance.")
         print("Ratio of reduction: " + str(ratio) + " Final outputs: " + str(final_outputs))
+    self.selected_outputs = tuple(int(i) for i in final_outputs)
     self.n_outputs = num_final_outputs
     self.wp_sys = [self.wp_sys[ld] for ld in final_outputs]
     self.gpmodels = [self.gpmodels[ld] for ld in final_outputs]

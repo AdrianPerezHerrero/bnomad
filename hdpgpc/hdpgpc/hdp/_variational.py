@@ -16,6 +16,27 @@ from ._iid import (update_iid_weights, expected_log_iid_weights,
 from . import _topology
 
 
+def _stick_masses(rho, remainder=True):
+    """Stick weights with the optional residual mass as the last element."""
+    weights = np.append(rho, 1.0) if remainder else rho.copy()
+    weights[1:] *= np.cumprod(1.0 - (rho if remainder else rho[:-1]))
+    return weights
+
+
+def _fit_sticks(theta, start, rho, omega, n_doc, alpha, start_alpha, gamma, kappa):
+    # Evaluate each digamma once. Keep the existing normalization and jitter.
+    log_rows = digamma(theta)
+    log_start = digamma(start)
+    log_rows -= np.log(np.exp(log_rows).sum(axis=1, keepdims=True) + 1e-5)
+    log_start -= np.log(np.exp(log_start).sum() + 1e-5)
+    rho, omega, value, info = find_optimum_multiple_tries(
+        sumLogPi=log_rows.sum(axis=0), sumLogPiActiveVec=None, sumLogPiRemVec=None,
+        startAlphaLogPi=start_alpha * log_start, nDoc=n_doc, gamma=gamma,
+        alpha=alpha, kappa=kappa, initrho=rho, initomega=omega)
+    info['fval'] = value
+    return rho, omega, info
+
+
 class HDPVariational:
     """A live view of existing variational state, not a second state store.
 
@@ -108,6 +129,54 @@ class HDPVariational:
         return log_weights.repeat(n_states, 1)
 
 
+    def commit_online(self, resp, pairs, iterations=4):
+        """Fit K allocated slots and keep one extra HDP remainder."""
+        k = self.M
+        if not self._state.hmm_switch:
+            self.update_iid_weights(resp[:, :k])
+            return self.iid_log_transitions(k)
+
+        start = resp[0, :k]
+        counts = self.transition_counts(pairs[:, :k, :k])
+        if self.rho.numel() != k:
+            self.rho = self.create_initrho(k)
+            self.omega = self.rho.new_full((k,), 1.0 + self.gamma)
+        # The optimizer runs on the CPU. Move the sufficient statistics once
+        # and reuse the padded counts for every coordinate-ascent iteration.
+        # Ordered HDPs and non-double precision retain their native path.
+        if _topology.enabled(self._state) or counts.dtype != torch.float64:
+            self.transTheta, self.startTheta = self._calcThetaFull(counts, start, k + 1)
+            for _ in range(iterations):
+                self.rho, self.omega = self.find_optimum_rhoOmega()
+                self.transTheta, self.startTheta = self._calcThetaFull(counts, start, k + 1)
+        else:
+            alpha, start_alpha, gamma, kappa = self.transAlpha, self.startAlpha, self.gamma, self.kappa
+            rho = self.rho.detach().cpu().numpy()
+            omega = self.omega.detach().cpu().numpy()
+            base = np.zeros((k + 1, k + 1))
+            base[:k, :k] = counts.detach().cpu().numpy()
+            base[np.diag_indices(k)] += kappa
+            initial = np.zeros(k + 1)
+            initial[:k] = start.detach().cpu().numpy()
+            for _ in range(iterations):
+                mass = _stick_masses(rho)
+                try:
+                    new_rho, new_omega, self.OptimizerInfo = _fit_sticks(
+                        base + alpha * mass, initial + start_alpha * mass,
+                        rho, omega, k + 1, alpha, start_alpha, gamma, kappa)
+                except ValueError as exc:
+                    if self.verbose:
+                        print(f'Stick optimization retained the current posterior: {exc}')
+                    break
+                # Identical inputs would repeat exactly the same solver call.
+                if np.array_equal(new_rho, rho) and np.array_equal(new_omega, omega):
+                    break
+                rho, omega = new_rho, new_omega
+            self.rho = torch.as_tensor(rho, device=self.device)
+            self.omega = torch.as_tensor(omega, device=self.device)
+            self.transTheta, self.startTheta = self._calcThetaFull(counts, start, k + 1)
+        return self.stored_log_transitions(k, self.transTheta)
+
     def reinit_global_params(self, M, transStateCount_, startStateCount_):
         self.rho = self.create_initrho(M)
         self.omega = (1.0 + self.gamma) * torch.ones(M)
@@ -193,12 +262,7 @@ class HDPVariational:
 
     def rho2beta(self, rho, returnSize='K+1'):
         rho = np.asarray(rho, dtype=np.float64)
-        if returnSize == 'K':
-            beta = rho.copy()
-            beta[1:] *= np.cumprod(1 - rho[:-1])
-        else:
-            beta = np.append(rho, 1.0)
-            beta[1:] *= np.cumprod(1.0 - rho)
+        beta = _stick_masses(rho, returnSize != 'K')
         return self.cond_cuda(self.cond_to_torch(beta))
 
 
@@ -236,10 +300,9 @@ class HDPVariational:
         # Augment suff stats to be sure have 0 in final column,
         # which represents inactive states.
         if startStateCount.shape[0] == M:
-            startStateCount = torch.hstack([startStateCount, torch.zeros(1)])
+            startStateCount = torch.hstack([startStateCount, startStateCount.new_zeros(1)])
         if transStateCount.shape[-1] == M:
-            transStateCount = torch.hstack([transStateCount, torch.zeros((M, 1))])
-            transStateCount = torch.vstack([transStateCount, torch.zeros((1, M + 1))])
+            transStateCount = torch.nn.functional.pad(transStateCount, (0, 1, 0, 1))
 
         if self.rho.shape[0] == M:
             rho_ = torch.clone(self.rho)
@@ -328,7 +391,9 @@ class HDPVariational:
             digamma(startTheta) - digamma(np.sum(startTheta))
         )
         alphaEbetaPlusKappa = alpha * np.tile(Ebeta, (K, 1))
-        alphaEbetaPlusKappa[:, :K] += kappa * np.eye(K)
+        # The trailing source is padding, with no sticky self-transition.
+        active = min(K, rho.size)
+        alphaEbetaPlusKappa[:active, :active] += kappa * np.eye(active)
         # digammaSum = np.log(np.sum(np.exp(digamma(transTheta)), axis=1))
         digammaSum = digamma(np.sum(transTheta, axis=1))
         transStateCount_[:K, :] = transStateCount_[:K, :] + alphaEbetaPlusKappa
@@ -449,57 +514,17 @@ class HDPVariational:
                 rho, omega, info = _topology.optimize_sticks(self._state, theta)
             self.OptimizerInfo = info
             return rho, omega
-        # Calculate expected log transition probability
-        # using theta vectors for all K states plus initial state
-        if startTheta is None:
-            startTheta = self.startTheta
-        if transTheta is None:
-            transTheta = self.transTheta
-        jit = 1e-5
-        ELogPi = digamma(self.cond_to_numpy(self.cond_cpu(transTheta)))\
-                 - np.log(np.sum(np.exp(digamma(self.cond_to_numpy(self.cond_cpu(transTheta)))), axis=1) + jit)[:,
-                   np.newaxis]
-        sumELogPi = np.sum(ELogPi, axis=0)
-        startELogPi = digamma(self.cond_to_numpy(self.cond_cpu(startTheta)))\
-                      - np.log(np.sum(np.exp(digamma(self.cond_to_numpy(self.cond_cpu(startTheta))))) + jit)
+        def array(value):
+            return self.cond_to_numpy(self.cond_cpu(value)) if value is not None else None
 
-        # Select initial rho, omega values for gradient descent
-        if not rho is None:
-            initRho = self.cond_to_numpy(self.cond_cpu(rho))
-        else:
-            if hasattr(self, 'rho'):
-                initRho = self.cond_to_numpy(self.cond_cpu(self.rho))
-            else:
-                initRho = None
-        if not omega is None:
-            initOmega = self.cond_to_numpy(self.cond_cpu(omega))
-        else:
-            if hasattr(self, 'omega'):
-                initOmega = self.cond_to_numpy(self.cond_cpu(self.omega))
-            else:
-                initOmega = None
-        if not M is None:
-            M_ = M
-        else:
-            M_ = self.M + 1
-
-        # Do the optimization
         try:
-            rho, omega, fofu, Info =\
-                find_optimum_multiple_tries(
-                    sumLogPi=sumELogPi,
-                    sumLogPiActiveVec=None,
-                    sumLogPiRemVec=None,
-                    startAlphaLogPi=self.startAlpha * startELogPi,
-                    nDoc=M_,
-                    gamma=self.gamma,
-                    alpha=self.transAlpha,
-                    kappa=self.kappa,
-                    initrho=initRho,
-                    initomega=initOmega)
-            self.OptimizerInfo = Info
-            self.OptimizerInfo['fval'] = fofu
-
+            rho, omega, self.OptimizerInfo = _fit_sticks(
+                array(self.transTheta if transTheta is None else transTheta),
+                array(self.startTheta if startTheta is None else startTheta),
+                array(getattr(self, 'rho', None) if rho is None else rho),
+                array(getattr(self, 'omega', None) if omega is None else omega),
+                self.M + 1 if M is None else M, self.transAlpha, self.startAlpha,
+                self.gamma, self.kappa)
         except ValueError as error:
             if hasattr(self, 'rho') and self.rho.size()[0] == self.M:
                 if self.verbose:

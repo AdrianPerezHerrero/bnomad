@@ -240,7 +240,7 @@ class GaussianProcessPrior:
         """
         return _LINEAR.smooth_pair(self, A_prior, Gamma_prior, means, covars, b_prior=b_prior)
 
-    def new_params_LDS(self, A_prior, Gamma_prior, C_prior, Sigma_prior, y_samples, means, covars, model='dynamic'):
+    def new_params_LDS(self, A_prior, Gamma_prior, C_prior, Sigma_prior, y_samples, means, covars, model='dynamic', *, filtered_covars=None):
         """Compute new matrices of linear tranformation using ML approach following
         the model described by:
             f_t = A f_{t-1} + Gamma
@@ -267,7 +267,7 @@ class GaussianProcessPrior:
         which maximize likelihood of the model (A,Gamma, C, Sigma).
         """
         return estimate_lds_parameters(self, A_prior, Gamma_prior, C_prior, Sigma_prior,
-                                       y_samples, means, covars, model=model)
+                                       y_samples, means, covars, model=model, filtered_covars=filtered_covars)
 
     def pred_dist(self, x_post, x_fixed, mean_prior, Sigma):
         x_post_mean = self.compute_mean(x_post)

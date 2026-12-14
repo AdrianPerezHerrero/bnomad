@@ -112,6 +112,10 @@ class HDPGPC:
             if self._mode == 'offline':
                 backend.offline.fit(coordinates, values, it_limit=inference.it_limit, warp=inference.warp)
             else:
+                if backend.reduce_outputs:
+                    # Select once on the fit batch, then keep the same channels
+                    # for every streamed observation, including later updates.
+                    backend.reduce_num_outputs(values)
                 for x, y in zip(coordinates, values):
                     self._include(x, y)
         except BaseException:
@@ -156,6 +160,9 @@ class HDPGPC:
         inference = self._config.inference
         method = (self._backend.online.update_fast if self._mode == 'online_fast'
                   else self._backend.online.update)
+        selected = getattr(self._backend, 'selected_outputs', None)
+        if selected is not None:
+            values = values[:, selected]
         return method(grid, values, warp=inference.warp,
                       force_model=inference.force_model, minibatch=inference.minibatch,
                       classify=inference.classify)
@@ -174,6 +181,10 @@ class HDPGPC:
             raise ValueError('fit/update require classify=False; use OfflineInference for classification')
         values, coordinates = self._inputs(x, grid, batch=False)
         if self._backend is None:
+            outputs = self._config.multi_output
+            if (outputs.reduce_outputs and
+                    round(outputs.n_outputs * outputs.reduce_outputs_ratio) < outputs.n_outputs):
+                raise ValueError('Online output reduction requires an initial fit batch')
             self._mode = inference.schedule or 'online'
             self._backend = self._config.build_model(schedule=self._mode)
         before = self._backend.M
@@ -251,6 +262,12 @@ class HDPGPC:
         return {'scope': owner.scope, 'C': _snapshot(owner.C),
                 'Sigma': _snapshot(owner.Sigma)}
 
+    @property
+    def selected_outputs_(self) -> tuple[int, ...]:
+        """Original channel indices in the order used by fitted predictions."""
+        self._require_fitted()
+        return getattr(self._backend, 'selected_outputs', tuple(range(self._backend.n_outputs)))
+
     def _cluster(self, cluster):
         self._require_fitted()
         if isinstance(cluster, bool) or not isinstance(cluster, Integral) or cluster < 0:
@@ -304,6 +321,9 @@ class HDPGPC:
                        gp.observe_last(x, observation_index=observation_index) for gp in models]
         means = np.column_stack([_snapshot(mean).reshape(-1) for mean, _ in predictions])
         covariances = np.stack([_snapshot(cov) for _, cov in predictions])
+        if (means.shape != (len(coordinates), len(models)) or
+                covariances.shape != (len(models), len(coordinates), len(coordinates))):
+            raise ValueError('Prediction moments do not match the requested grid')
         return Prediction(cluster, _snapshot(coordinates), _snapshot(means), _snapshot(covariances))
 
     def posterior(self, cluster, *, observation_index=None) -> tuple[LatentState, ...]:

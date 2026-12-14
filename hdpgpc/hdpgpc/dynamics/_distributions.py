@@ -36,6 +36,45 @@ def _inverse_wishart_kl(nu_q, psi_q, nu_p, psi_p):
             + 0.5 * nu_q * (trace_scale - d))
 
 
+def parameter_log_density(prior, matrix, covariance):
+    """Log density at reset, including normalizers for each learned block.
+
+    A fixed block has no density with respect to the free parameters. Static
+    inverse-Wishart updates use n0-2 as the effective strength.
+    """
+    if getattr(prior, 'fixed_transition', None) is not None:
+        matrix = matrix[:, -1:]
+        prior = prior._free_distribution()
+    noise = getattr(prior, 'noise', 'full')
+    fixed = isinstance(prior, inv_wishart) or getattr(prior, 'fixed_matrix', False)
+    result = covariance.new_zeros(())
+    if fixed and noise == 'fixed':
+        return result
+    factor = torch.linalg.cholesky(covariance)
+    d = len(covariance)
+    logdet = 2 * factor.diag().log().sum()
+    if noise == 'full':
+        strength = prior.n0 - 2 if isinstance(prior, inv_wishart) else prior.n0
+        nu = covariance.new_tensor(float(strength) + d + 1)
+        psi = strength * prior.scale
+        log_scale = 2 * torch.linalg.cholesky(psi).diag().log().sum()
+        result = (0.5 * nu * (log_scale - d * np.log(2.0))
+                  - torch.special.multigammaln(nu / 2, d)
+                  - 0.5 * ((nu + d + 1) * logdet + torch.cholesky_solve(psi, factor).trace()))
+    elif noise == 'diagonal':
+        shape = prior.n0 / 2 + 1
+        rate = prior.n0 * prior.scale.diag() / 2
+        result = torch.distributions.InverseGamma(shape, rate).log_prob(covariance.diag()).sum()
+    if not fixed:
+        delta = matrix - prior.m_mean
+        p = delta.shape[1]
+        log_precision = 2 * torch.linalg.cholesky(prior.m_r_cov).diag().log().sum()
+        quadratic = ((delta @ prior.m_r_cov) * torch.cholesky_solve(delta, factor)).sum()
+        result = result + 0.5 * (d * log_precision - p * logdet
+                                - d * p * np.log(2 * np.pi) - quadratic)
+    return result
+
+
 class matrix_normal_inv_wishart():
     """MNIW prior for an LDS matrix and its row covariance.
 

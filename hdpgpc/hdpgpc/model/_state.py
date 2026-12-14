@@ -228,6 +228,7 @@ class ModelState:
         self.n_explore_steps = n_explore_steps
         self.free_deg_MNIV = free_deg_MNIV
         self.train_elbo = []
+        self.online_history_limit = config.inference.online_history_limit
         self.resp_assigned = []
         self.f_ind_old = torch.zeros(M, device=self.device).long()
         # Define reestimation conditions

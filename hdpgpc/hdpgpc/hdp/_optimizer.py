@@ -21,7 +21,7 @@ import warnings
 import numpy as np
 import scipy.optimize
 import scipy.io
-from scipy.special import gammaln, digamma, polygamma
+from scipy.special import gammaln, digamma, zeta
 
 EPS = 1e-8
 
@@ -152,8 +152,16 @@ def find_optimum(sumLogPi=0, sumLogPiActiveVec=0, sumLogPiRemVec=0,
         nDoc=nDoc, gamma=gamma, alpha=alpha, kappa=kappa,
         approx_grad=approx_grad, scaleVector=scaleVector)
 
-    def c_objFunc(c):
-        return objFunc_unconstrained(c, **objArgs)
+    # Avoid per-evaluation vector allocations before the first birth.
+    if (K == 1 and nDoc > 0 and kappa == 0 and sumLogPiRemVec is None
+            and not approx_grad and np.all(scaleVector == 1)):
+        weights = alpha * sumLogPi / nDoc + startAlphaLogPi / nDoc
+
+        def c_objFunc(c):
+            return _single_stick_objective(c, weights, nDoc, gamma)
+    else:
+        def c_objFunc(c):
+            return objFunc_unconstrained(c, **objArgs)
 
     # Run optimization, raising special error on any overflow or NaN issues
     with warnings.catch_warnings():
@@ -179,6 +187,26 @@ def find_optimum(sumLogPi=0, sumLogPiActiveVec=0, sumLogPiRemVec=0,
     rhoomega = c2rhoomega(chat, scaleVector=scaleVector, returnSingleVector=1)
     rhoomega[:K] = forceRhoInBounds(rhoomega[:K])
     return rhoomega, fhat, Info
+
+
+def _single_stick_objective(c, weights, scale, gamma):
+    """Scalar form of the full-support objective and its chain rule for K=1."""
+    rho = sigmoid(c[0])
+    omega = np.exp(c[1])
+    a, b = rho * omega, (1 - rho) * omega
+    assert a > 0 and b > 0 and np.isfinite(omega)
+    on = 1 + (1 - a) / scale
+    off = 1 + (gamma - b) / scale
+    psi = digamma(omega)
+    local = np.inner([rho, 1 - rho], weights)
+    value = (-(gammaln(a + b) - gammaln(a) - gammaln(b)) / scale
+             + on * (digamma(a) - psi) + off * (digamma(b) - psi) + local)
+    # Trigamma(x) = Hurwitz zeta(2, x).
+    da, db, dw = zeta(2, a), zeta(2, b), zeta(2, omega)
+    assert np.isfinite(da) and np.isfinite(db) and np.isfinite(dw)
+    drho = on * omega * da - off * omega * db + (weights[0] - weights[1])
+    domega = on * (rho * da - dw) + off * ((1 - rho) * db - dw)
+    return -value, np.array([-drho * (rho * (1 - rho)), -domega * omega])
 
 
 def objFunc_unconstrained(c, scaleVector=None, approx_grad=False, **kwargs):
@@ -303,9 +331,10 @@ def objFunc_constrained(rhoomega,
         return -1.0 * elbo
 
     # Gradient computation!
-    trigamma_omega = polygamma(1, omega)
-    trigamma_g1 = polygamma(1, g1)
-    trigamma_g0 = polygamma(1, g0)
+    # For positive arguments trigamma(x) = Hurwitz zeta(2, x).
+    trigamma_omega = zeta(2, omega)
+    trigamma_g1 = zeta(2, g1)
+    trigamma_g0 = zeta(2, g0)
     assert np.all(np.isfinite(trigamma_omega))
     assert np.all(np.isfinite(trigamma_g1))
 
@@ -357,7 +386,7 @@ def kvec(K):
 
 
 def c_Beta(g1, g0):
-    ''' Calculate cumulant function of the Beta distribution
+    r''' Calculate cumulant function of the Beta distribution
 
     Input can be vectors, in which case we compute sum over
     several cumulant functions of the independent distributions:

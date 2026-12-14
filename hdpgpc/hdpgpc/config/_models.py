@@ -198,6 +198,8 @@ class InferenceConfig:
     split_merge_stability_patience: int = 3
     split_merge_score_rtol: float = 1e-3
     ordered_hdp_solver: Literal['quadrature', 'row_ratio'] = 'quadrature'
+    # Number of complete online prefix snapshots retained for diagnostics.
+    online_history_limit: int | None = None
 
     def __post_init__(self):
         if self.offline_candidate_search == 'legacy':
@@ -345,7 +347,8 @@ class HDPGPCConfig:
         return {'schema_version': 1, 'x_basis': encode(self.x_basis, memo), 'verbose': encode(self.verbose, memo),
                 **{name: {f.name: encode(getattr(getattr(self, name), f.name), memo) for f in fields(typ)
                        if not (name == 'inference' and (
-                           (f.name == 'offline_candidate_search' and self.inference.offline_candidate_search == 'combined')
+                           (f.name == 'online_history_limit' and self.inference.online_history_limit is None)
+                           or (f.name == 'offline_candidate_search' and self.inference.offline_candidate_search == 'combined')
                            or (f.name == 'ordered_hdp_solver' and self.inference.ordered_hdp_solver == 'quadrature')
                            or (f.name == 'proposal_family_weights' and tuple(self.inference.proposal_family_weights) == (1.,1.,1.))))
                        and not (name == 'dynamics' and (
@@ -406,6 +409,8 @@ def _initialization_options(config, *, schedule=None):
         schedule = config.inference.schedule or 'offline'
     if schedule not in ('offline', 'online', 'online_fast'):
         raise ValueError('Unknown inference schedule')
+    if config.inference.online_history_limit is not None and schedule == 'offline':
+        raise ValueError('online_history_limit requires an online schedule')
     if config.dynamics.lds_update == 'conjugate_batch' and schedule != 'offline':
         raise ValueError('conjugate_batch LDS updates require offline inference')
     if config.inference.offline_strategy == 'split_merge' and schedule != 'offline':

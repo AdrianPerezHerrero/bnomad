@@ -157,7 +157,7 @@ def with_fixed_observation_model(config: HDPGPCConfig, model, *,
         lds_update=('conjugate_sequential' if (
             config.dynamics.lds_update == 'legacy' or
             (config.dynamics.lds_update == 'conjugate_batch' and
-             config.inference.schedule != 'offline'))
+             config.inference.schedule not in (None, 'offline')))
                     else config.dynamics.lds_update),
     )
     return replace(

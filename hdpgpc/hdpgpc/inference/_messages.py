@@ -5,6 +5,8 @@ Message recurrences retain their numerical expressions. Hard state/pair
 commitment is shared so transition counts follow the selected labels.
 """
 
+from typing import NamedTuple
+
 import numpy as np
 import torch
 import pandas as pd
@@ -132,10 +134,54 @@ def _iid_messages(self, q):
     return torch.softmax(joint, dim=1), torch.ones_like(q), normalizers.exp()
 
 
+class _LogMessages(NamedTuple):
+    forward: torch.Tensor
+    backward: torch.Tensor
+    transitions: torch.Tensor
+
+
+def _log_messages(start, transitions, evidence):
+    """Keep small path weights in log space through the joint posterior."""
+    q = _shifted_log_evidence(evidence)
+    forward = torch.empty_like(q)
+    backward = torch.zeros_like(q)
+    for t in range(len(q)):
+        incoming = start if t == 0 else torch.logsumexp(
+            forward[t - 1, :, None] + transitions, dim=0)
+        forward[t] = torch.log_softmax(q[t] + incoming, dim=0)
+    if not torch.isfinite(forward.amax(dim=1)).all():
+        bad = torch.where(~torch.isfinite(forward.amax(dim=1)))[0][0]
+        raise FloatingPointError(f'No valid HMM path at observation {int(bad)}')
+    for t in range(len(q) - 2, -1, -1):
+        outgoing = torch.logsumexp(transitions + (q[t+1] + backward[t+1])[None, :], dim=1)
+        backward[t] = torch.log_softmax(outgoing, dim=0)
+    return _LogMessages(forward, backward, transitions)
+
+
+def state_log_weights(alpha, beta, scales):
+    if isinstance(scales, _LogMessages):
+        return scales.forward + scales.backward
+    return torch.log(alpha * beta)
+
+
 def assignment_messages(self, start, transitions, evidence):
     """Keep the native HMM path; dispatch independent assignments directly."""
     if not self.hmm_switch:
         return _iid_messages(self, evidence)
+    k = evidence.shape[1]
+    trans = transitions if transitions.shape == (k, k) else self.compute_trans_A(k)
+    trans = trans.to(evidence)
+    pi = self.compute_trans_pi(k, start).to(evidence)
+    # Across a fully connected transition table with bounded log range,
+    # incoming and outgoing odds are also bounded by that range, regardless
+    # of observation contrast. Leave headroom for products in the pair step.
+    limit = -np.log(torch.finfo(evidence.dtype).tiny) / 4
+    # A missing start slot is intentionally unreachable. It contributes no
+    # finite odds and is common during an otherwise ordinary birth proposal.
+    finite_start = pi.masked_fill(torch.isneginf(pi), torch.inf)
+    if trans.max() - trans.min() > limit or pi.max() - finite_start.min() > limit:
+        logs = _log_messages(pi, trans, evidence)
+        return logs.forward.exp(), logs.backward.exp(), logs
     alpha, scales = self.forward(start, transitions, evidence)
     beta = self.backward(transitions, evidence, scales)
     return alpha, beta, scales
@@ -172,15 +218,15 @@ def variational_local_terms(self, q, transTheta=None, startTheta=None, liks=None
         transPi = self.hdp.iid_log_transitions(q.shape[1])
         startPi = self.hdp.expected_log_iid_weights(q.shape[1])
     self.trans_A = transPi
-    liks_ = np.array(liks)[:, np.newaxis]  # * 0.5
+    liks_ = torch.as_tensor(liks, dtype=q.dtype, device=q.device)[:, None]
     q[-1] = q[-1] + liks_
     if classify:
         for q_aux in q:
             q_aux[-1] = -np.inf
-    m_ = np.argmax(self.weight_mean(q)[-1])
+    m_ = int(torch.argmax(self.weight_mean(q)[-1]))
     q_, _ = self.LogLik(self.weight_mean(q))
     alpha, beta, margprob = assignment_messages(self, startPi, transPi, q_)
-    resp, _ = self.LogLik(torch.log(alpha * beta), axis=1)
+    resp, _ = self.LogLik(state_log_weights(alpha, beta, margprob), axis=1)
     m_resp = np.argmax(self.cond_cpu(resp[-1]))
     respPair, _ = self.LogLik(self.coupled_state_coef(alpha, beta, transPi, q_, margprob), axis=1)
     if m_ != m_resp and self.verbose:
@@ -368,6 +414,13 @@ def coupled_state_coef(self, alpha=None, beta=None, trans_A=None, q=None, margpr
         pairs = alpha.new_zeros((len(alpha), alpha.shape[1], alpha.shape[1]))
         pairs[1:] = alpha[:-1, :, None] * alpha[1:, None, :]
         return torch.log(pairs)
+    if isinstance(margprobs, _LogMessages):
+        logs = margprobs
+        result = q.new_full((len(q), q.shape[1], q.shape[1]), -torch.inf)
+        joint = (logs.forward[:-1, :, None] + logs.transitions
+                 + (_shifted_log_evidence(q)[1:] + logs.backward[1:])[:, None, :])
+        result[1:] = joint - torch.logsumexp(joint, dim=(1, 2), keepdim=True)
+        return result
     if alpha is None or margprobs is None:
         alpha, margprobs = self.forward()
     if beta is None:

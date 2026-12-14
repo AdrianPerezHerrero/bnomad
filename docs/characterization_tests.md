@@ -4,17 +4,23 @@ and [latest validation audit](documentation_audit.md) for current source and che
 
 # 0.3 characterization coverage
 
-The shared model fixture inherits production-default LDS-KL dimension scaling
-(`birth_lds_kl_per_dimension=True`). An explicit `False` remains available for
-unscaled controls. The November 18, 2026 policy change intentionally refreshes
-the affected numerical snapshots: the native engines replay 14 scenarios with
-4,401 boundaries; the public API separately replays 12 scenarios and 4,193
-boundaries. Event order, discrete values and shapes remain exact; finite floats
-retain their existing tolerances. Recorded class names in trace IDs are
-historical identifiers, not imports or compatibility classes. Typed recipes now
-construct native state directly. Component tests protect GP fitting, posterior
-state, covariance shortcuts, HDP bounds, cluster growth/pruning, LDS recurrences,
-warps, caches, dtypes and known failures. Public examples cover the supported modes.
+The shared model fixture uses the default dimension scaling of the LDS KL term
+(`birth_lds_kl_per_dimension=True`). Set it to `False` for unscaled controls.
+The native engines replay 14 scenarios with 4,712 recorded boundaries. The
+public API replays 12 scenarios with 4,530 boundaries. Event order, discrete
+values and shapes remain exact. The finite float tolerances are unchanged.
+
+The December 2026 update checks successful streaming with multiple channels
+and with GP alignment. The earlier expected exceptions are retired. Independent
+tests in `test_inference_invariants.py` check HDP counts, extreme HMM scores,
+output ownership, continuation, device parity and prediction coordinates.
+The second revision removes redundant GP copies and skips fast baseline
+evaluations when there is no proposal comparison. Only the call sequences
+change in these online fixtures. The 26 dynamics fixtures now all complete,
+including the static smoother, full-data posterior and both reset scores.
+`test_estimator_and_streaming.py` compares moments with direct conditioning of
+a joint Gaussian and checks invariance under bounded snapshot retention.
+Recorded class names in trace IDs remain historical identifiers.
 
 New tests in test_native_architecture.py enforce absent legacy modules, direct
 component ownership, no retired runtime imports and immutable fixture hashes.
@@ -23,14 +29,11 @@ checks because those compatibility contracts intentionally end in 0.3. That migr
 comparisons and tolerances. The current audit separately documents narrowly
 scoped platform precision and interpreter-wording checks; see [reproducibility](reproducibility.md).
 
-With scaling enabled, the dynamic online and fast-online fixtures retain one
-cluster, as does the single-output `offline_dynamic` fixture. The static online
-fixture still grows as `[1, 1, 2, 2]`; multi-output, warped and static offline
-fixtures retain two clusters. These are regression expectations for this small
-configured workload, not clustering-quality guarantees. Explicitly disabling
-scaling reproduced all 14 previous inference references before the new
-expectations were promoted. Reference provenance records the fixture policy and
-its recipe hash; normal test execution never updates expectations.
+All five four-step online fixtures now grow as `[1, 1, 2, 2]` with the default
+scaling. This includes dynamic, fast, static, multi-output and warped cases.
+The single-output `offline_dynamic` fixture retains one cluster. These outcomes
+describe a small configured workload. Both fixture manifests record reviewed
+changes. Normal tests only read the reference files.
 
 The remainder documents historical fixture capture and the earlier extractions;
 its old boundary counts and unscaled outcomes describe those revisions.

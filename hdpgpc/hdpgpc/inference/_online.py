@@ -1,10 +1,9 @@
-"""Native standard and fast online schedules.
-The explicitly supplied mutable state owns histories. Keep the separate update
-orders, proposal loops, and acceptance checks unchanged."""
+"""Streaming schedules with shared observation preparation and state commits."""
 
 import numpy as np
 import torch
 from ..alignment import _components as _alignment
+from ..model._clusters import copy_emission
 from ._assignments import append_hard, force_last, from_labels, hard_pairs
 
 
@@ -22,10 +21,9 @@ def _flow_score(self, candidate, output, gp, observation, fallback):
 
 
 def _flow_observation(self, observation, output):
-    if getattr(self.alignment, 'uses_candidate_input_warp', False):
-        value = torch.as_tensor(observation)
-        if value.ndim == 2 and value.shape[1] == self.n_outputs:
-            return value[:, [output]]
+    value = torch.as_tensor(observation)
+    if value.ndim == 2 and value.shape[1] == self.n_outputs and output is not None:
+        return value[:, [output]]
     return observation
 
 
@@ -40,7 +38,7 @@ def _include_with_alignment(self, gp, index, candidate, original, observation, h
             return gp.include_weighted_sample_flow(
                 index, original, samples, observation, h)
     grid = _flow_grid(self, candidate, original)
-    return gp.include_weighted_sample(index, grid, grid, observation, h)
+    return gp.include_weighted_sample(index, grid, grid, _flow_observation(self, observation, output), h)
 
 
 def _force_soft_step(resp, resp_pair, state):
@@ -73,7 +71,7 @@ def _refresh_shared_point_scores(self, q, weights, reorder, observations, sample
                 grid, _flow_observation(self, observation, output), i=-1,
                 first=emission.N == 1)
             if warp_scores is not None:
-                score = score + warp_scores[candidate]
+                score = score + _warp_score(warp_scores, candidate, output)
             q[-1, cluster, output] = _flow_score(
                 self, candidate, output, emission, observation, score)
 
@@ -106,6 +104,147 @@ def _report_online_objective(self, sample_index, label, q, elbo, components,
           f"chain_entropy={float(components['chain_entropy'].item()):.6g}{warp_term}", flush=True)
 
 
+def _warp_score(scores, candidate, output):
+    return scores[candidate, output] if scores.ndim == 2 else scores[candidate]
+
+
+def _update_ml_component(self, gp, weight, cluster, batch):
+    gp.new_params_weighted(
+        weight, batch=batch, min_samples=self.min_samples, max_samples=self.max_samples,
+        div_samples=self.div_samples, verbose=False, model_type=self.model_type[cluster],
+        check_var=self.check_var)
+
+
+def _birth_component(self, t, template, output, observation, scores):
+    """Initialize and score a candidate with the same first-observation policy."""
+    candidate = self.M
+    gp = copy_emission(self, self.gpmodels[output][template],
+                       reset_trajectory=True, for_birth=True)
+    grid = _flow_grid(self, candidate, self.x_train[-1])
+    y = _flow_observation(self, observation, output)
+    update_first = self.bayesian_params and self.model_type_def == 'dynamic'
+    if not update_first:
+        point = self.estimate_new(t, gp, grid, y, h=1.0)
+    _include_with_alignment(self, gp, t, candidate, self.x_train[-1], observation, 1.0, output)
+    if update_first:
+        gp.bayesian_new_params(1.0, model_type=self.model_type_def, first_observation=True)
+        point = gp.log_sq_error(grid, y, i=-1, first=True)
+    score = _flow_score(self, candidate, output, gp, observation, point)
+    return gp, score + _warp_score(scores, -1, output)
+
+
+def _classify(self, grid, observation, warp):
+    """Score one hypothetical append without advancing the live model."""
+    from copy import deepcopy
+    if not self.T:
+        raise ValueError('Classification requires a fitted model')
+    work = deepcopy(self)
+    grid = work.cond_cuda(work.cond_to_torch(grid))
+    observation = work.cond_cuda(work.cond_to_torch(observation))
+    work.x_train.append(grid)
+    histories, scores = _alignment.configured(work).prepare_online(
+        work, grid, observation, work.T, work.M, [[] for _ in range(work.M)],
+        np.zeros(work.M + 1), warp, None, fast=False)
+    prefix = work.q[-1][:, :work.M]
+    point = prefix.new_empty((1, work.M, work.n_outputs))
+    for ld, models in enumerate(work.gpmodels):
+        for k, gp in enumerate(models):
+            point[0, k, ld] = gp.log_sq_error(
+                _flow_grid(work, k, grid), _flow_observation(work, histories[k][-1], ld), i=-1
+            ) + _warp_score(scores, k, ld)
+    work.snr_norm = torch.cat((work.snr_norm, point.new_ones((1, work.n_outputs))))
+    resp, _, _, _ = work.variational_local_terms(torch.cat((prefix, point)))
+    return prefix, resp[-1].detach().cpu().numpy(), scores[:work.M]
+
+
+def _begin_step(self, x_train, y, warp, force_model, minibatch, *, fast):
+    t, k = self.T, self.M
+    if (self.reduce_outputs and not hasattr(self, 'selected_outputs')
+            and round(self.n_outputs * self.reduce_outputs_ratio) < self.n_outputs):
+        raise ValueError('Online output reduction requires an initial fit batch')
+    if force_model is not None and (not 0 <= force_model <= k or
+            (self.max_models is not None and force_model >= self.max_models)):
+        raise ValueError('Forced cluster must be active or an allowed next birth')
+    _prepare_sampling_clock(self, t)
+    self.T += 1
+    self.snr_norm = torch.ones(self.T, self.n_outputs, device=self.device, dtype=torch.float64)
+    y = self.cond_cuda(self.cond_to_torch(y))
+    grid = self.cond_cuda(self.cond_to_torch(x_train))
+    if minibatch == 0 and self.batch is not None:
+        minibatch = self.batch
+    if minibatch >= t:
+        minibatch = 0
+    if fast:
+        if t:
+            self._ensure_fast_cache_online()
+        else:
+            self._init_resp_cache_cold_start()
+
+    self.y.append(y)
+    self.x_train.append(grid)
+    # Alignment reads the owner history. Each candidate only needs this tick.
+    observations, scores = _alignment.configured(self).prepare_online(
+        self, grid, y, t, k, [[] for _ in range(k)], np.zeros(k + 1),
+        warp, force_model, fast=fast)
+    observations.append([y])  # the birth slot, including GP-flow candidate K
+    return grid, observations, scores, minibatch or None
+
+
+def _commit_step(self, resp, pairs, q, latent, observations, scores, order,
+                 minibatch, warp, birth, *, fast):
+    """Update each channel once in the accepted order and save one prefix."""
+    t, k = self.T - 1, self.M
+    self.trans_A = self.hdp.commit_online(resp, pairs)
+    weights = resp[-1, :k].detach().cpu().numpy()
+    model = self.actual_state = int(np.argmax(weights))
+    grid = self.x_train[-1]
+    sources = order[:k].tolist()
+    for ld, models in enumerate(self.gpmodels):
+        for m, gp in enumerate(models):
+            h = float(weights[m])
+            source = sources[m]
+            observation = observations[source][-1]
+            basis = _include_with_alignment(self, gp, t, source, grid, observation, h, ld)
+            self.x_basis[m] = self.cond_cuda(self.cond_to_torch(basis.detach()))
+            if self.bayesian_params:
+                gp.bayesian_new_params(h, model_type=self.model_type[m], first_observation=True)
+            else:
+                _update_ml_component(self, gp, h, m, minibatch)
+            first = self.bayesian_params and self.model_type[m] == 'dynamic' and gp.N == 1
+            if h > 0 and (not self.hard_assignments or first):
+                point = gp.log_sq_error(_flow_grid(self, source, grid),
+                                         _flow_observation(self, observation, ld), i=-1, first=first)
+                q[-1, m, ld] = _flow_score(self, source, ld, gp, observation, point) + _warp_score(scores, source, ld)
+                if self.model_type[m] == 'dynamic':
+                    self._update_q_lat_tail(gp, latent[:, m, ld], [t], h_ini=1.0)
+
+    observed = observations[sources[model]][-1].reshape(1, -1, self.n_outputs)
+    self.y_train = torch.cat((self.y_train, observed)) if self.y_train.numel() else observed
+    self.update_shared_observation(weights, online=True)
+    _refresh_shared_point_scores(self, q, weights, sources, observations, t, scores)
+    self.resp_assigned.append(resp[:, :k].argmax(dim=1))
+    self.q.append(q.detach())
+    if self.online_history_limit is not None:
+        del self.resp_assigned[:-self.online_history_limit]
+        del self.q[:-self.online_history_limit]
+    if fast:
+        self.q_last = q[:, :k].detach()
+        self.q_lat_last = latent[:, :k].detach()
+        self.resp_last = resp[:, :k].detach()
+        self.respPair_last = pairs[:, :k, :k].detach()
+        self._hard_pair_cache_consistent = self.hard_assignments
+
+    if t == 0 and self.verbose:
+        initial = _online_objective(
+            self, resp[:, :k], pairs[:, :k, :k], self.weight_mean(q[:, :k]),
+            self.weight_mean(latent[:, :k]), self.gpmodels, k,
+            snr='saved', post=False, one_sample=True)
+        _report_online_objective(self, t, 'initial assignment', *initial)
+    for ld in range(self.n_outputs):
+        _alignment.configured(self).update_selected(self, ld, model, grid, warp)
+    _report_assignment(self, t, model, birth)
+
+
 def update(self, x_train, y, warp=False, force_model=None, minibatch=0, classify=False):
     """
     Include the sample received and restimate all the parameters of the
@@ -118,54 +257,28 @@ def update(self, x_train, y, warp=False, force_model=None, minibatch=0, classify
     -------
     self : returns an instance of self.
     """
-    _prepare_sampling_clock(self,self.T)
-
-
-    # Adding one sample
-    one_sample = True
-    t = self.T
-    if not classify:
-        self.T = self.T + 1
-        self.snr_norm = torch.ones(self.T, self.n_outputs)
-    M = self.M
-    y = self.cond_cuda(self.cond_to_torch(y))
-    x_train = self.cond_cuda(self.cond_to_torch(x_train))
-    if minibatch == 0 and self.batch is not None:
-        minibatch = self.batch
-    if minibatch >= t:
-        minibatch = 0
-    # Compute warp once
-    y_mod = []
-    liks = np.array([0.0] * (M + 1))
-    for m in range(M):
-        y_ = self.y.copy()[-1 * minibatch:]
-        y_mod.append(y_)
-    if not classify:
-        self.y.append(y)
-        self.x_train.append(x_train)
-    y_mod, liks = _alignment.configured(self).prepare_online(
-        self, x_train, y, t, M, y_mod, liks, warp, force_model, fast=False)
-    elbo = 0.0
-    q_all = 0.0
-    q_aux = torch.zeros(self.T, self.M + 1, self.n_outputs) - np.inf
-    q_lat = torch.zeros(self.T, self.M + 1, self.n_outputs)
+    if classify:
+        return _classify(self, x_train, y, warp)
+    t, M = self.T, self.M
+    x_train, y_mod, liks, minibatch = _begin_step(
+        self, x_train, y, warp, force_model, minibatch, fast=False)
+    q_aux = x_train.new_full((self.T, self.M + 1, self.n_outputs), -np.inf)
+    q_lat = torch.zeros_like(q_aux)
     if t > 0:
-        if not classify:
-            q_aux[:-1, :self.q[-1].shape[1], :] = torch.clone(self.q[-1])
-        else:
-            q_aux = torch.clone(self.q[-1])
+        q_aux[:-1, :M] = self.q[-1][:, :M]
+    grids = torch.stack(self.x_train)
     for ld in range(self.n_outputs):
         for m, gp in enumerate(self.gpmodels[ld]):
-            q_lat[:, m, ld] = gp.compute_q_lat_all(torch.from_numpy(np.array(self.x_train)), h_ini=1.0)
+            q_lat[:, m, ld] = gp.compute_q_lat_all(grids, h_ini=1.0)
             if getattr(self.alignment, 'uses_candidate_input_warp', False) and m in self._flow_online_scores:
                 q_aux[-1, m, ld] = self._flow_online_scores[m][ld]
-            elif t > 0 and not classify and not self.hard_assignments:
+            elif t > 0 and not self.hard_assignments:
                 proposal_grid = _flow_grid(self, m, self.x_train[-1])
                 q_aux[-1, m, ld] = self.estimate_new(
-                    t, gp, proposal_grid, _flow_observation(self, y_mod[m][-1], ld), h=1.0) + liks[m]
+                    t, gp, proposal_grid, _flow_observation(self, y_mod[m][-1], ld), h=1.0) + _warp_score(liks, m, ld)
             else:
-                q_aux[-1, m, ld] = gp.log_sq_error(torch.from_numpy(np.array(self.x_train[-1])), y_mod[m][-1], i=-1) + liks[m]
-            if t > 0 and not classify and not self.hard_assignments and self.model_type[m] == 'dynamic':
+                q_aux[-1, m, ld] = gp.log_sq_error(self.x_train[-1], _flow_observation(self, y_mod[m][-1], ld), i=-1) + _warp_score(liks, m, ld)
+            if t > 0 and not self.hard_assignments and self.model_type[m] == 'dynamic':
                 latent_gp = self.gpmodel_deepcopy(gp)
                 _include_with_alignment(self, latent_gp, t, m, self.x_train[-1],
                                         y_mod[m][-1], 1.0, ld)
@@ -174,12 +287,6 @@ def update(self, x_train, y, warp=False, force_model=None, minibatch=0, classify
                     latent_gp, q_lat[:, m, ld], [t], h_ini=1.0)
             #q_aux[[-1], m, ld] = self.estimate_new(t, gp, self.x_train[-1], y_mod[m][-1], h=1.0)
     if t > 0:
-        resp, resp_log, respPair, respPair_log = self.variational_local_terms(q_aux, self.transTheta, self.startTheta)
-        q_all, elbo = self.compute_q_elbo(resp[:-1,:-1], respPair[:-1,:-1,:-1], self.weight_mean(q_aux)[:-1,:-1],
-                                                          self.weight_mean(q_lat)[:-1,:-1],
-                                                          self.gpmodels, self.M, snr='saved', post=False,
-                                                          one_sample=True, verb=False)
-    if t > 0:
         resp, resp_log, respPair, respPair_log = self.variational_local_terms(q_aux, self.transTheta,
                                                                               self.startTheta)
         q_all, elbo, baseline_parts = _online_objective(
@@ -187,7 +294,7 @@ def update(self, x_train, y, warp=False, force_model=None, minibatch=0, classify
             self.weight_mean(q_aux)[:-1, :-1],
             self.weight_mean(q_lat)[:-1, :-1], self.gpmodels, self.M,
             snr='saved', post=False, one_sample=True)
-    if t > 0 and not classify:
+    if t > 0:
         # Define order
         q_ord = torch.argsort(self.weight_mean(q_aux)[-1, :-1], descending=True)
         m = q_ord[-1].item()
@@ -196,35 +303,15 @@ def update(self, x_train, y, warp=False, force_model=None, minibatch=0, classify
         # m = q_ord[0].item()
         q_prev = torch.clone(q_aux)
         q_lat_prev = torch.clone(q_lat)
-        # Compute first birth cost
-        birth_observation_update = self.bayesian_params and self.model_type_def == 'dynamic'
         for ld in range(self.n_outputs):
-            prov_gp = self.gpmodel_deepcopy(self.gpmodels[ld][m])
-            prov_gp.reinit_GP(save_last=False)
-            prov_gp.reinit_LDS(save_last=False)
-            proposal_grid = _flow_grid(self, len(y_mod) - 1, self.x_train[-1])
-            if not birth_observation_update:
-                point_score = self.estimate_new(t, prov_gp, proposal_grid,
-                                                _flow_observation(self, y_mod[-1][-1], ld), h=1.0) + liks[-1]
-                q_prev[[-1], -1, ld] = _flow_score(self, len(y_mod) - 1, ld, prov_gp,
-                                                    y_mod[-1][-1], point_score)
-            _include_with_alignment(self, prov_gp, t, len(y_mod) - 1,
-                                    self.x_train[-1], y_mod[-1][-1], 1.0, ld)
-            if birth_observation_update:
-                prov_gp.bayesian_new_params(
-                    1.0, model_type=self.model_type_def, first_observation=True)
-                point_score = prov_gp.log_sq_error(
-                    proposal_grid, _flow_observation(self, y_mod[-1][-1], ld),
-                    i=-1, first=True) + liks[-1]
-                q_prev[-1, -1, ld] = _flow_score(
-                    self, len(y_mod) - 1, ld, prov_gp, y_mod[-1][-1], point_score)
+            prov_gp, q_prev[-1, -1, ld] = _birth_component(
+                self, t, m, ld, y_mod[-1][-1], liks)
             self.gpmodels[ld].append(prov_gp)
             # self.M = M + 1
-            q_lat_prev[:, -1, ld] = prov_gp.compute_q_lat_all(torch.from_numpy(np.array(self.x_train)), h_ini=1.0)
+            q_lat_prev[:, -1, ld] = prov_gp.compute_q_lat_all(grids, h_ini=1.0)
         resp_prev, resp_prev_log, respPair_prev, respPair_prev_log = self.variational_local_terms(q_prev,
                                                                                                   self.transTheta,
-                                                                                                  self.startTheta,
-                                                                                                  liks)
+                                                                                                  self.startTheta)
         q_prev_post, elbo_prev_post, birth_parts = _online_objective(
             self, resp_prev, respPair_prev, self.weight_mean(q_prev),
             self.weight_mean(q_lat_prev), self.gpmodels, self.M,
@@ -243,7 +330,7 @@ def update(self, x_train, y, warp=False, force_model=None, minibatch=0, classify
             self.M = M
         birth_gate = (bool(torch.argmax(resp_prev[-1]).item() == M)
                       if not self.hard_assignments else
-                      bool(torch.argmax(q_prev[-1]) == self.M))
+                      bool(torch.argmax(self.weight_mean(q_prev)[-1]) == self.M))
         if self.verbose:
             print(f"Sample {t + 1}: birth emission gate="
                   f"{'passed' if birth_gate else 'failed'}; "
@@ -264,22 +351,23 @@ def update(self, x_train, y, warp=False, force_model=None, minibatch=0, classify
                     post_gp = self.gpmodel_deepcopy(self.gpmodels[ld][m])
                     proposal_grid = _flow_grid(self, m, self.x_train[-1])
                     point_score = self.estimate_new(t, post_gp, proposal_grid,
-                                                    _flow_observation(self, y_mod[m][-1], ld), h=1.0) + liks[m]
+                                                    _flow_observation(self, y_mod[m][-1], ld), h=1.0) + _warp_score(liks, m, ld)
                     q_post[[-1], m, ld] = _flow_score(self, m, ld, post_gp,
                                                        y_mod[m][-1], point_score)
                     _include_with_alignment(self, post_gp, t, m,
                                             self.x_train[-1], y_mod[m][-1], 1.0, ld)
                     self.gpmodels[ld][m] = post_gp
                     post_gp.backwards_pair(1.0)
-                    if self.hard_assignments:
+                    if self.bayesian_params and self.hard_assignments:
                         post_gp.bayesian_new_params(1.0, first_observation=True)
-                    q_lat_post[:, m, ld] = post_gp.compute_q_lat_all(torch.from_numpy(np.array(self.x_train)),
+                    elif self.hard_assignments:
+                        _update_ml_component(self, post_gp, 1.0, m, minibatch)
+                    q_lat_post[:, m, ld] = post_gp.compute_q_lat_all(grids,
                                                                      h_ini=1.0)
                     # q_post[[-1], m, ld] = self.estimate_new(t, post_gp, self.x_train[-1], y_mod[m][-1], h=1.0)
                 resp_post, resp_post_log, respPair_post, respPair_post_log = self.variational_local_terms(q_post,
                                                                                                           self.transTheta,
-                                                                                                          self.startTheta,
-                                                                                                          liks)
+                                                                                                          self.startTheta)
                 q_bas_post, elbo_bas_post, absorb_parts = _online_objective(
                     self, resp_post[:, :-1], respPair_post[:, :-1, :-1],
                     self.weight_mean(q_post)[:, :-1],
@@ -296,7 +384,7 @@ def update(self, x_train, y, warp=False, force_model=None, minibatch=0, classify
 
                 if birth_gate and not absorb_chosen and q_bas_post + elbo_bas_post > q_prev_post + elbo_prev_post:
                     resp, resplog, respPair, respPairlog = self.variational_local_terms(q_post, self.transTheta,
-                                                                                        self.startTheta, liks)
+                                                                                        self.startTheta)
                     q_chos = torch.clone(q_post)
                     q_lat_chos = torch.clone(q_lat_post)
                     absorb_chosen = True
@@ -307,44 +395,29 @@ def update(self, x_train, y, warp=False, force_model=None, minibatch=0, classify
             if not birth_gate:
                 q_chos, q_lat_chos = q_aux, q_lat
                 resp, resplog, respPair, respPairlog = self.variational_local_terms(
-                    q_aux, self.transTheta, self.startTheta, liks)
+                    q_aux, self.transTheta, self.startTheta)
         else:
             q_chos = q_aux
             q_lat_chos = q_lat
             resp, resplog, respPair, respPairlog = self.variational_local_terms(q_chos, self.transTheta,
-                                                                                self.startTheta, liks)
+                                                                                self.startTheta)
     else:
-        if self.verbose and not classify:
+        if self.verbose:
             print(f"Sample {t + 1}: initial cluster; birth and absorb ELBO "
                   "comparisons need a previous sample.", flush=True)
         q_chos = q_aux
         q_lat_chos = q_lat
-        resp, resplog, respPair, respPairlog = self.variational_local_terms(q_aux, self.transTheta, self.startTheta,
-                                                                            liks)
+        resp, resplog, respPair, respPairlog = self.variational_local_terms(q_aux, self.transTheta, self.startTheta)
 
-    if len(resp.shape) == 1:
-        resp_mod = self.cond_to_numpy(self.cond_cpu(resp))
-        resp_modlog = self.cond_to_numpy(self.cond_cpu(resplog))
-    else:
-        resp_mod = self.cond_to_numpy(self.cond_cpu(resp[-1]))
-        resp_modlog = self.cond_to_numpy(self.cond_cpu(resplog[-1]))
-
-    if classify:
-        return q_chos[:-1], resp_mod[:-1], liks[:-1]
-
-    # Normalize when responsability is equally shared
-    if self.hard_assignments and sum(np.isclose(resp_mod, max(resp_mod), rtol=1e-2)) > 1:
-        h_argmax = np.nanargmax(resp_mod)
-        resp_mod[:] = 0.0
-        resp_mod[h_argmax] = 1.0
-
+    resp_mod = self.cond_to_numpy(self.cond_cpu(resp[-1]))
+    resp_modlog = self.cond_to_numpy(self.cond_cpu(resplog[-1]))
     model = np.argmax(resp_mod)
     if self.max_models is not None and model >= self.max_models:
         force_model = np.argmax(resp_modlog[:-1])
         model = force_model
 
     # When converged apply all transformations to real models.
-    if not force_model is None:
+    if force_model is not None:
         if self.verbose:
             print(f"Sample {t + 1}: assignment overridden by forced cluster "
                   f"{int(force_model) + 1}.", flush=True)
@@ -354,14 +427,10 @@ def update(self, x_train, y, warp=False, force_model=None, minibatch=0, classify
         force_last(resp, respPair, model)
         # resp = self.normalize_log(resp_mod)
 
-    # Birth of new model
-    birth = False
-    if model == self.M:
-        birth = True
+    birth = model == self.M
     if birth:
         self.M = self.M + 1
         M = self.M
-        y_mod.append(self.y.copy())
         for ld in range(self.n_outputs):
             fitted_kernel = (self.gpmodels[ld][m].gp.kernel
                              if not self.hard_assignments and self.gpmodels[ld][m].fitted
@@ -371,115 +440,16 @@ def update(self, x_train, y, warp=False, force_model=None, minibatch=0, classify
         if getattr(self.alignment, 'uses_candidate_input_warp', False) and warp:
             self.alignment.bind_birth(self, M - 1)
         self.x_basis.append(self.x_basis_ini)
+    if force_model is None or birth:
         resp, respPair, q_chos, q_lat_chos, reorder = self.reorder(resp, respPair, q_chos, q_lat_chos)
-        startStateCount = resp[0]
-        transStateCount = self.hdp.transition_counts(respPair)
-        if self.hmm_switch:
-            if M > 2:
-                self.reinit_global_params(M - 1, transStateCount, startStateCount)
-            if M >= 2:
-                nIters = 4
-                for giter in range(nIters):
-                    self.transTheta, self.startTheta = self._calcThetaFull(self.cond_cuda(transStateCount),
-                                                                           self.cond_cuda(startStateCount), M)
-                    self.rho, self.omega = self.find_optimum_rhoOmega()
-            transPi = self.hdp.stored_log_transitions(M, self.transTheta)
-        else:
-            self.hdp.update_iid_weights(resp[:, :M])
-            transPi = self.hdp.iid_log_transitions(M)
-        self.trans_A = transPi
     else:
-        if force_model is None:
-            resp, respPair, q_chos, q_lat_chos, reorder = self.reorder(resp, respPair, q_chos, q_lat_chos)
-        else:
-            reorder = torch.arange(M, device=resp.device)
-        startStateCount = resp[0, :M]
-        transStateCount = self.hdp.transition_counts(respPair[:, :M, :M])
-        if self.hmm_switch:
-            if M > 2:
-                self.reinit_global_params(M - 1, transStateCount, startStateCount)
-            if M >= 2:
-                nIters = 4
-                for giter in range(nIters):
-                    self.transTheta, self.startTheta = self._calcThetaFull(self.cond_cuda(transStateCount),
-                                                                           self.cond_cuda(startStateCount), M)
-                    self.rho, self.omega = self.find_optimum_rhoOmega()
-            transPi = self.hdp.stored_log_transitions(M, self.transTheta)
-        else:
-            self.hdp.update_iid_weights(resp[:, :M])
-            transPi = self.hdp.iid_log_transitions(M)
-        self.trans_A = transPi
-
-    if len(resp.shape) == 1:
-        resp_mod = self.cond_to_numpy(self.cond_cpu(resp))
-        resp_modlog = self.cond_to_numpy(self.cond_cpu(resplog))
-    else:
-        resp_mod = self.cond_to_numpy(self.cond_cpu(resp[-1]))
-        resp_modlog = self.cond_to_numpy(self.cond_cpu(resplog[-1]))
-
-    # Normalize when responsability is equally shared
-    if sum(np.isclose(resp_mod, max(resp_mod), rtol=1e-2)) > 1:
-        h_argmax = np.nanargmax(resp_mod)
-        resp_mod[:] = 0.0
-        resp_mod[h_argmax] = 1.0
-
-    model = np.argmax(resp_mod)
-    # The forced assignment was committed before HDP counts and then permuted
-    # with the whole chain. Its current slot is the label in resp, not the
-    # pre-reorder force_model index.
-    if not force_model is None:
+        reorder = torch.arange(M, device=resp.device)
+    if force_model is not None:
+        model = int(resp[-1].argmax())
         q_chos[-1, model] = torch.max(q_chos[-1])
         q_lat_chos[-1, model] = torch.max(q_lat_chos[-1])
-
-    # Assign and update GP model
-    self.actual_state = model
-    if minibatch == 0:
-        minibatch = None
-    for ld in range(self.n_outputs):
-        for m in range(M):
-            new_x_basis = _include_with_alignment(self, self.gpmodels[ld][m], t,
-                reorder[m], self.x_train[-1], y_mod[reorder[m]][-1], resp_mod[m], ld)
-            self.x_basis[m] = self.cond_cuda(self.cond_to_torch(new_x_basis.detach()))
-            if resp_mod[m] > 0.9 or (not self.hard_assignments and m == model):
-                self.y_train = torch.concatenate([self.y_train, torch.atleast_2d(y_mod[reorder[m]][-1]).T[:, :, np.newaxis]])
-            if self.bayesian_params:
-                self.gpmodels[ld][m].bayesian_new_params(
-                    resp_mod[m], model_type=self.model_type[m], first_observation=True)
-            else:
-                self.gpmodels[ld][m].new_params_weighted(resp_mod[m], batch=minibatch, min_samples=self.min_samples,
-                                                         max_samples=self.max_samples,
-                                                         div_samples=self.div_samples, verbose=False,
-                                                         model_type=self.model_type[m], check_var=self.check_var)
-            first_bayesian_observation = (self.bayesian_params and self.model_type[m] == 'dynamic' and
-                                          self.gpmodels[ld][m].N == 1)
-            if resp_mod[m] > 0 and (not self.hard_assignments or first_bayesian_observation):
-                proposal_grid = _flow_grid(self, reorder[m], self.x_train[-1])
-                observation = y_mod[reorder[m]][-1]
-                point_score = self.gpmodels[ld][m].log_sq_error(
-                    proposal_grid, _flow_observation(self, observation, ld),
-                    i=-1, first=first_bayesian_observation) + liks[reorder[m]]
-                q_chos[-1, m, ld] = _flow_score(self, reorder[m], ld,
-                                                self.gpmodels[ld][m], observation, point_score)
-                if self.model_type[m] == 'dynamic':
-                    q_lat_chos[:, m, ld] = self._update_q_lat_tail(
-                        self.gpmodels[ld][m], q_lat_chos[:, m, ld], [t], h_ini=1.0)
-    self.update_shared_observation(resp_mod, online=True)
-    _refresh_shared_point_scores(self, q_chos, resp_mod, reorder, y_mod, t, liks)
-    initial_q, initial_elbo, initial_parts = _online_objective(
-        self, resp[:, :M], respPair[:, :M, :M],
-        self.weight_mean(q_chos)[:, :M], self.weight_mean(q_lat_chos)[:, :M],
-        self.gpmodels, self.M, snr='saved', post=False, one_sample=True)
-    if t == 0:
-        _report_online_objective(self, t, 'initial assignment',
-                                 initial_q, initial_elbo, initial_parts)
-    # q_ = torch.zeros((self.T, self.M, self.n_outputs))
-    # for ld in range(self.n_outputs):
-    #     q_[:,:,ld] = self.compute_q(y=y_mod, gpmodels=self.gpmodels[ld], ld=ld)
-    self.resp_assigned.append(torch.argmax(resp, axis=1))
-    self.q.append(q_chos)
-    for ld in range(self.n_outputs):
-        _alignment.configured(self).update_selected(self, ld, model, x_train, warp)
-    _report_assignment(self, t, model, birth)
+    _commit_step(self, resp, respPair, q_chos, q_lat_chos, y_mod, liks,
+                 reorder, minibatch, warp, birth, fast=False)
 
 
 def _init_resp_cache_cold_start(self, init_state: int = 0):
@@ -537,7 +507,7 @@ def _ensure_fast_cache_online(self):
 
     # q_lat_last (if missing: one-time fill; afterwards we only patch tail indices)
     if not hasattr(self, "q_lat_last") or self.q_lat_last is None:
-        x_tr = self.cond_cuda(self.cond_to_torch(torch.from_numpy(np.array(self.x_train))))
+        x_tr = torch.stack(self.x_train)
         q_lat = torch.zeros((self.T, self.M, self.n_outputs), device=device, dtype=torch.float64)
         for ld in range(self.n_outputs):
             for m, gp in enumerate(self.gpmodels[ld]):
@@ -553,10 +523,10 @@ def _update_q_lat_tail(self, gp, q_lat_col, update_idxs, h_ini=1.0):
     for t_idx in update_idxs:
         if t_idx in gp.indexes:
             j = gp.indexes.index(t_idx)
-            try:
-                q_lat_col[t_idx] = gp.log_lat_error(j, h_ini)
-            except Exception:
-                pass
+            score = gp.log_lat_error(j, h_ini)
+            if not torch.isfinite(torch.as_tensor(score)).all():
+                raise FloatingPointError(f'Non-finite latent score at observation {t_idx}')
+            q_lat_col[t_idx] = score
     return q_lat_col
 
 
@@ -566,6 +536,19 @@ def _append_hard_step(self, resp_prev, respPair_prev, new_state, K):
     appending the last hard state + last transition.
     """
     return append_hard(resp_prev, respPair_prev, new_state, K)
+
+
+def _previous_fast_score(self, t):
+    base_q, base_elbo, base_parts = _online_objective(
+        self, self.resp_last, self.respPair_last,
+        self.weight_mean(self.q_last, self.snr_norm[:-1, np.newaxis]),
+        self.weight_mean(self.q_lat_last, self.snr_norm[:-1, np.newaxis]),
+        self.gpmodels, self.M,
+        snr='saved', post=False, one_sample=True
+    )
+    _report_online_objective(self, t, 'baseline before sample',
+                             base_q, base_elbo, base_parts)
+    return (base_q + base_elbo).detach()
 
 
 def update_fast(self, x_train, y, warp=False, force_model=None, minibatch=0, classify=False):
@@ -579,45 +562,11 @@ def update_fast(self, x_train, y, warp=False, force_model=None, minibatch=0, cla
       - past resp/respPair are reused; only last step is appended (hard).
       - q_lat is patched only at tail indices (t and maybe t-1).
     """
-    _prepare_sampling_clock(self,self.T)
-
-
-    one_sample = True
-    t = self.T
-    if not classify:
-        self.T = self.T + 1
-        self.snr_norm = torch.ones(self.T, self.n_outputs, device=self.device, dtype=torch.float64)
-
-    M = self.M
-    y = self.cond_cuda(self.cond_to_torch(y))
-    x_train = self.cond_cuda(self.cond_to_torch(x_train))
-
-    if minibatch == 0 and self.batch is not None:
-        minibatch = self.batch
-    if minibatch >= t:
-        minibatch = 0
-
-    # Caches from previous iteration
-    if t > 0:
-        self._ensure_fast_cache_online()
-    else:
-        self._init_resp_cache_cold_start()
-
-    # --- Warp (same as update) ---
-    y_mod = []
-    liks = np.array([0.0] * (M + 1))
-    for m in range(M):
-        y_ = self.y.copy()[-1 * minibatch:]
-        y_mod.append(y_)
-
-    if not classify:
-        self.y.append(y)
-        self.x_train.append(x_train)
-
-    y_mod, liks = _alignment.configured(self).prepare_online(
-        self, x_train, y, t, M, y_mod, liks, warp, force_model, fast=True)
-
-    # --- Build q_aux/q_lat using cached history; only compute the new row ---
+    if classify:
+        return _classify(self, x_train, y, warp)
+    t, M = self.T, self.M
+    x_train, y_mod, liks, minibatch = _begin_step(
+        self, x_train, y, warp, force_model, minibatch, fast=True)
     q_aux = torch.zeros(self.T, M + 1, self.n_outputs, device=self.device) - np.inf
     q_lat = torch.zeros(self.T, M + 1, self.n_outputs, device=self.device, dtype=torch.float64)
     prov_gps = None
@@ -630,18 +579,17 @@ def update_fast(self, x_train, y, warp=False, force_model=None, minibatch=0, cla
         for m, gp in enumerate(self.gpmodels[ld]):
             if getattr(self.alignment, 'uses_candidate_input_warp', False) and m in self._flow_online_scores:
                 q_aux[-1, m, ld] = self._flow_online_scores[m][ld]
-            elif t > 0 and not classify:
+            elif t > 0:
                 proposal_grid = _flow_grid(self, m, self.x_train[-1])
                 q_aux[-1, m, ld] = self.estimate_new(
                     t, gp, proposal_grid,
                     _flow_observation(self, y_mod[m][-1], ld), h=1.0)
             else:
                 q_aux[-1, m, ld] = gp.log_sq_error(
-                    self.cond_cuda(self.cond_to_torch(torch.from_numpy(np.array(self.x_train[-1])))),
-                    y_mod[m][-1],
+                    self.x_train[-1], _flow_observation(self, y_mod[m][-1], ld),
                     i=-1
                 )
-            if t > 0 and not classify and not self.hard_assignments and self.model_type[m] == 'dynamic':
+            if t > 0 and not self.hard_assignments and self.model_type[m] == 'dynamic':
                 latent_gp = self.gpmodel_deepcopy(gp)
                 _include_with_alignment(self, latent_gp, t, m, self.x_train[-1],
                                         y_mod[m][-1], 1.0, ld)
@@ -649,9 +597,12 @@ def update_fast(self, x_train, y, warp=False, force_model=None, minibatch=0, cla
                 q_lat[:, m, ld] = self._update_q_lat_tail(
                     latent_gp, q_lat[:, m, ld], [t], h_ini=1.0)
 
+    if t and warp and not getattr(self.alignment, 'uses_candidate_input_warp', False):
+        q_aux[-1, :M] += torch.as_tensor(liks[:M], device=q_aux.device).reshape(M, -1)
+
     # --- SPECIAL CASE: first sample (t == 0) ---
     if t == 0:
-        if self.verbose and not classify:
+        if self.verbose:
             print("Sample 1: initial cluster; birth and absorb ELBO "
                   "comparisons need a previous sample.", flush=True)
         init_state = 0 if (force_model is None) else int(force_model)
@@ -664,27 +615,11 @@ def update_fast(self, x_train, y, warp=False, force_model=None, minibatch=0, cla
 
         q_chos, q_lat_chos = q_aux, q_lat
 
-        # Initialize caches for next iterations (only real models, exclude birth column)
-        self.resp_last = resp[:, :M].detach()
-        self.respPair_last = respPair[:, :M, :M].detach()
-        self.q_last = q_chos[:, :M, :].detach()
-        self.q_lat_last = q_lat_chos[:, :M, :].detach()
-
-        # keep bookkeeping consistent with update
-        self.resp_assigned.append(torch.argmax(resp[:, :M], dim=1))
-        self.q.append(q_chos.detach())
     else:
-        # --- Baseline (previous step) score (used for deltas) ---
-        base_q, base_elbo, base_parts = _online_objective(
-            self, self.resp_last, self.respPair_last,
-            self.weight_mean(self.q_last, self.snr_norm[:-1, np.newaxis]),
-            self.weight_mean(self.q_lat_last, self.snr_norm[:-1, np.newaxis]),
-            self.gpmodels, self.M,
-            snr='saved', post=False, one_sample=True
-        )
-        base_total = (base_q + base_elbo).detach()
-        _report_online_objective(self, t, 'baseline before sample',
-                                 base_q, base_elbo, base_parts)
+        # Most hard steps fail the birth gate. Compute the previous score
+        # only for diagnostics or an actual comparison.
+        if self.verbose:
+            base_total = _previous_fast_score(self, t)
         if self.verbose and force_model is not None:
             print(f"Sample {t + 1}: proposal comparisons skipped because "
                   f"cluster {int(force_model) + 1} was forced.", flush=True)
@@ -704,12 +639,12 @@ def update_fast(self, x_train, y, warp=False, force_model=None, minibatch=0, cla
             resp, _, respPair, _ = self.variational_local_terms(
                 q_aux, self.transTheta, self.startTheta)
 
-    # No comparison if first sample or classify
-    if t > 0 and (not classify) and (force_model is None):
+    # Compare proposals only after the first sample.
+    if t > 0 and force_model is None:
         # Order candidates by their hypothetical posterior emission scores.
         q_ord = torch.argsort(self.weight_mean(q_aux)[-1, :-1], descending=True)
         m_template = int(
-            q_ord[-1].item())  # template for prov_gp (same as update) :contentReference[oaicite:5]{index=5}
+            q_ord[-1].item())  # template for prov_gp (same as update)
         if getattr(self.alignment, 'uses_candidate_input_warp', False) and warp:
             self.alignment.prepare_birth(self, m_template, self.x_train[-1], y_mod[-1][-1])
 
@@ -717,31 +652,9 @@ def update_fast(self, x_train, y, warp=False, force_model=None, minibatch=0, cla
         q_prev = torch.clone(q_aux)
         q_lat_prev = torch.clone(q_lat)
         prov_gps = []
-        birth_observation_update = self.bayesian_params and self.model_type_def == 'dynamic'
-
         for ld in range(self.n_outputs):
-            prov_gp = self.gpmodel_deepcopy(self.gpmodels[ld][m_template])
-            prov_gp.reinit_GP(save_last=False)
-            prov_gp.reinit_LDS(save_last=False)
-
-            # Keep original behavior: birth uses y_mod[-1][-1] :contentReference[oaicite:6]{index=6}
-            y_birth = y_mod[-1][-1]
-            proposal_grid = _flow_grid(self, len(y_mod) - 1, self.x_train[-1])
-            if not birth_observation_update:
-                point_score = self.estimate_new(t, prov_gp, proposal_grid,
-                                                _flow_observation(self, y_birth, ld), h=1.0)
-                q_prev[-1, -1, ld] = _flow_score(self, len(y_mod) - 1, ld,
-                                                 prov_gp, y_birth, point_score)
-            _include_with_alignment(self, prov_gp, t, len(y_mod) - 1,
-                                    self.x_train[-1], y_birth, 1.0, ld)
-            if birth_observation_update:
-                prov_gp.bayesian_new_params(
-                    1.0, model_type=self.model_type_def, first_observation=True)
-                point_score = prov_gp.log_sq_error(
-                    proposal_grid, _flow_observation(self, y_birth, ld),
-                    i=-1, first=True)
-                q_prev[-1, -1, ld] = _flow_score(
-                    self, len(y_mod) - 1, ld, prov_gp, y_birth, point_score)
+            prov_gp, q_prev[-1, -1, ld] = _birth_component(
+                self, t, m_template, ld, y_mod[-1][-1], liks)
             # The newborn contributes its initial-state term only at t.
             if self.model_type_def == 'dynamic':
                 q_lat_prev[:, -1, ld] = self._update_q_lat_tail(
@@ -749,7 +662,7 @@ def update_fast(self, x_train, y, warp=False, force_model=None, minibatch=0, cla
 
             prov_gps.append(prov_gp)
 
-        # Gate (same intent as original): only compare absorb if birth is best by emission :contentReference[oaicite:8]{index=8}
+        # Gate (same intent as original): only compare absorb if birth is best by emission
         birth_gate = (not self.hard_assignments or
                       int(torch.argmax(self.weight_mean(q_prev)[-1]).item()) == M)
         if self.verbose:
@@ -759,6 +672,8 @@ def update_fast(self, x_train, y, warp=False, force_model=None, minibatch=0, cla
                   f"candidate comparisons={'active' if birth_gate else 'diagnostic only'}.",
                   flush=True)
         if birth_gate or self.verbose:
+            if not self.verbose:
+                base_total = _previous_fast_score(self, t)
             # Birth marginal under the selected assignment policy.
             if self.hard_assignments:
                 resp_birth, respPair_birth = self._append_hard_step(
@@ -803,21 +718,17 @@ def update_fast(self, x_train, y, warp=False, force_model=None, minibatch=0, cla
                         point_score = self.estimate_new(t, post_gp, proposal_grid,
                                                         _flow_observation(self, y_mod[m_cand][-1], ld), h=1.0)
                         q_post[-1, m_cand, ld] = _flow_score(self, m_cand, ld, post_gp,
-                                                             y_mod[m_cand][-1], point_score)
+                                                             y_mod[m_cand][-1], point_score) + _warp_score(liks, m_cand, ld)
                     _include_with_alignment(self, post_gp, t, m_cand,
                                             self.x_train[-1], y_mod[m_cand][-1], 1.0, ld)
-                    post_gp.backwards_pair(1.0)  # tail-only smoothing :contentReference[oaicite:10]{index=10}
+                    post_gp.backwards_pair(1.0)  # tail-only smoothing
                     if self.hard_assignments and self.bayesian_params:
                         post_gp.bayesian_new_params(
                             1.0, model_type=self.model_type[m_cand], first_observation=True)
                     elif self.hard_assignments:
-                        post_gp.new_params_weighted(
-                            1.0, batch=None, min_samples=self.min_samples, max_samples=self.max_samples,
-                            div_samples=self.div_samples, verbose=False, model_type=self.model_type[m_cand],
-                            check_var=self.check_var
-                        )
+                        _update_ml_component(self, post_gp, 1.0, m_cand, minibatch)
 
-                    # Patch q_lat only at tail indices (t and maybe t-1) instead of compute_q_lat_all :contentReference[oaicite:11]{index=11}
+                    # Patch q_lat only at tail indices (t and maybe t-1) instead of compute_q_lat_all
                     if self.model_type[m_cand] == 'dynamic':
                         upd = [t]
                         if (t - 1) >= 0:
@@ -868,11 +779,6 @@ def update_fast(self, x_train, y, warp=False, force_model=None, minibatch=0, cla
     resp_mod = self.cond_to_numpy(self.cond_cpu(resp[-1]))
     resp_modlog = np.log(np.maximum(resp_mod, 1e-12))
 
-    if self.hard_assignments and sum(np.isclose(resp_mod, max(resp_mod), rtol=1e-2)) > 1:
-        h_argmax = np.nanargmax(resp_mod)
-        resp_mod[:] = 0.0
-        resp_mod[h_argmax] = 1.0
-
     model = int(np.argmax(resp_mod))
     if self.max_models is not None and model >= self.max_models:
         force_model = int(np.argmax(resp_modlog[:-1]))
@@ -891,7 +797,6 @@ def update_fast(self, x_train, y, warp=False, force_model=None, minibatch=0, cla
     if birth:
         self.M = self.M + 1
         M = self.M
-        y_mod.append(self.y.copy())
         for ld in range(self.n_outputs):
             fitted_kernel = (self.gpmodels[ld][m_template].gp.kernel
                              if prov_gps is not None and self.gpmodels[ld][m_template].fitted
@@ -903,94 +808,10 @@ def update_fast(self, x_train, y, warp=False, force_model=None, minibatch=0, cla
         self.x_basis.append(self.x_basis_ini)
     if force_model is None:
         resp, respPair, q_chos, q_lat_chos, reorder = self.reorder(resp, respPair, q_chos, q_lat_chos)
-        # Emission ownership and the reported state must use the same slots as
-        # the reordered assignments, in both hard and soft inference.
-        resp_mod = self.cond_to_numpy(self.cond_cpu(resp[-1]))
-        model = int(np.argmax(resp_mod))
     else:
         reorder = torch.arange(self.M, device=resp.device)
-
-    # Update HDP global params
-    M_eff = self.M
-    startStateCount = resp[0, :M_eff]
-    transStateCount = self.hdp.transition_counts(respPair[:, :M_eff, :M_eff])
-    if self.hmm_switch:
-        if M_eff > 2:
-            self.reinit_global_params(M_eff - 1, transStateCount, startStateCount)
-        if M_eff >= 2:
-            for _ in range(4):
-                self.transTheta, self.startTheta = self._calcThetaFull(self.cond_cuda(transStateCount),
-                                                                       self.cond_cuda(startStateCount), M_eff)
-                self.rho, self.omega = self.find_optimum_rhoOmega()
-    else:
-        self.hdp.update_iid_weights(resp[:, :M_eff])
-        self.trans_A = self.hdp.iid_log_transitions(M_eff)
-
-    # Update actual GP models with the selected marginal responsibilities.
-    self.actual_state = model
-
-    if minibatch == 0:
-        minibatch = None
-
-    for ld in range(self.n_outputs):
-        for m in range(self.M):
-            h = float(resp_mod[m]) if m < len(resp_mod) else 0.0
-            new_x_basis = _include_with_alignment(
-                self, self.gpmodels[ld][m], t, reorder[m], self.x_train[-1],
-                y_mod[reorder[m]][-1] if m < len(y_mod) else y, h, ld)
-            self.x_basis[m] = self.cond_cuda(self.cond_to_torch(new_x_basis.detach()))
-            if h == 1.0 or (not self.hard_assignments and m == model):
-                self.y_train = torch.concatenate(
-                    [self.y_train, torch.atleast_2d(y_mod[reorder[m]][-1]).T[:, :, np.newaxis]])
-
-            if self.bayesian_params:
-                self.gpmodels[ld][m].bayesian_new_params(
-                    h, model_type=self.model_type[m], first_observation=True)
-            else:
-                self.gpmodels[ld][m].new_params_weighted(h, batch=minibatch, min_samples=self.min_samples,
-                                                         max_samples=self.max_samples,
-                                                         div_samples=self.div_samples,
-                                                         verbose=False, model_type=self.model_type[m],
-                                                         check_var=self.check_var)
-            first_bayesian_observation = (self.bayesian_params and self.model_type[m] == 'dynamic' and
-                                          self.gpmodels[ld][m].N == 1)
-            if h > 0 and (not self.hard_assignments or first_bayesian_observation):
-                proposal_grid = _flow_grid(self, reorder[m], self.x_train[-1])
-                observation = y_mod[reorder[m]][-1] if m < len(y_mod) else y
-                point_score = self.gpmodels[ld][m].log_sq_error(
-                    proposal_grid, _flow_observation(self, observation, ld),
-                    i=-1, first=first_bayesian_observation)
-                q_chos[-1, m, ld] = _flow_score(self, reorder[m], ld,
-                                                self.gpmodels[ld][m], observation, point_score)
-                if self.model_type[m] == 'dynamic':
-                    q_lat_chos[:, m, ld] = self._update_q_lat_tail(
-                        self.gpmodels[ld][m], q_lat_chos[:, m, ld], [t], h_ini=1.0)
-
-    self.update_shared_observation(resp_mod, online=True)
-    _refresh_shared_point_scores(self, q_chos, resp_mod, reorder, y_mod, t)
-    # Store history + refresh caches for next call
-    self.resp_assigned.append(torch.argmax(resp[:, :self.M], axis=1))
-    self.q.append(q_chos.detach())
-
-    self.q_last = q_chos[:, :self.M, :].detach()
-    self.q_lat_last = q_lat_chos[:, :self.M, :].detach()
-    self.resp_last = resp[:, :self.M].detach()
-    self.respPair_last = respPair[:, :self.M, :self.M].detach()
-    if self.hard_assignments:
-        self._hard_pair_cache_consistent = True
-
-    if t == 0 and self.verbose:
-        initial_q, initial_elbo, initial_parts = _online_objective(
-            self, self.resp_last, self.respPair_last,
-            self.weight_mean(self.q_last), self.weight_mean(self.q_lat_last),
-            self.gpmodels, self.M, snr='saved', post=False, one_sample=True)
-        _report_online_objective(self, t, 'initial assignment',
-                                 initial_q, initial_elbo, initial_parts)
-
-    for ld in range(self.n_outputs):
-        _alignment.configured(self).update_selected(self, ld, model, x_train, warp)
-    _report_assignment(self, t, model, birth)
-
+    _commit_step(self, resp, respPair, q_chos, q_lat_chos, y_mod, liks,
+                 reorder, minibatch, warp, birth, fast=True)
 
 
 def _prepare_sampling_clock(state,index):

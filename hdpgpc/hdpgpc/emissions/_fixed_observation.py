@@ -15,6 +15,13 @@ import numpy as np
 import torch
 
 
+def _floating(value):
+    tensor = torch.as_tensor(value)
+    if tensor.is_complex():
+        raise ValueError('Expected real observation or latent values')
+    return tensor if tensor.is_floating_point() else tensor.to(dtype=torch.float64)
+
+
 def _chol_cov(value):
     matrix = 0.5 * (value + value.mT)
     eye = torch.eye(matrix.shape[-1], dtype=matrix.dtype, device=matrix.device)
@@ -153,7 +160,7 @@ class AffineGaussianObservation(FixedObservationModel):
         return self.C.shape[0]
 
     def _tensors(self, reference, noise):
-        ref = torch.as_tensor(reference)
+        ref = _floating(reference)
         C = torch.as_tensor(self.C.copy(), dtype=ref.dtype, device=ref.device)
         Sigma = torch.as_tensor(self.Sigma.copy() if noise is None else noise,
                                 dtype=ref.dtype, device=ref.device)
@@ -168,7 +175,7 @@ class AffineGaussianObservation(FixedObservationModel):
         return C, Sigma, offset
 
     def decode(self, latent):
-        value = torch.as_tensor(latent).reshape(-1, 1)
+        value = _floating(latent).reshape(-1, 1)
         if value.shape != (self.latent_dim, 1):
             raise ValueError('Latent mean has the wrong dimension')
         C, _, offset = self._tensors(value, None)
@@ -190,7 +197,7 @@ class AffineGaussianObservation(FixedObservationModel):
         Information form also supports a rank-deficient C, where a finite
         standalone latent measurement covariance does not exist.
         """
-        y = torch.as_tensor(observation).reshape(-1, 1)
+        y = _floating(observation).reshape(-1, 1)
         C, Sigma, offset = self._tensors(y, noise)
         if y.shape != (self.observation_dim, 1):
             raise ValueError('Observation has the wrong dimension')
@@ -222,7 +229,7 @@ class AffineGaussianObservation(FixedObservationModel):
 
     def condition(self, prior_mean, prior_covariance, observation, *,
                   responsibility=1.0, noise=None):
-        mean = torch.as_tensor(prior_mean).reshape(-1, 1)
+        mean = _floating(prior_mean).reshape(-1, 1)
         covariance = torch.as_tensor(prior_covariance, dtype=mean.dtype, device=mean.device)
         y = torch.as_tensor(observation, dtype=mean.dtype, device=mean.device).reshape(-1, 1)
         _, Sigma, _ = self._tensors(mean, noise)
@@ -243,7 +250,7 @@ class AffineGaussianObservation(FixedObservationModel):
 
     def expected_log_likelihood(self, observation, latent_mean,
                                 latent_covariance, *, noise=None, _factor_cache=None):
-        mean = torch.as_tensor(latent_mean).reshape(-1, 1)
+        mean = _floating(latent_mean).reshape(-1, 1)
         covariance = torch.as_tensor(latent_covariance, dtype=mean.dtype, device=mean.device)
         y = torch.as_tensor(observation, dtype=mean.dtype, device=mean.device).reshape(-1, 1)
         C, Sigma, offset = self._tensors(mean, noise)
@@ -272,7 +279,7 @@ class AffineGaussianObservation(FixedObservationModel):
         the initial-state prior from subsequent independent process priors.
         This method does not perform sequential parameter learning.
         """
-        mean = torch.as_tensor(prior_mean).reshape(-1, 1)
+        mean = _floating(prior_mean).reshape(-1, 1)
         covariance = torch.as_tensor(prior_covariance, dtype=mean.dtype, device=mean.device)
         values = torch.as_tensor(observations, dtype=mean.dtype, device=mean.device)
         if values.ndim == 3 and values.shape[-1] == 1:
@@ -308,7 +315,7 @@ class AffineGaussianObservation(FixedObservationModel):
     def expected_log_likelihood_batch(self, observations, latent_mean,
                                       latent_covariance, *, noise=None):
         """Score observations with one shared or one per-observation posterior."""
-        mean = torch.as_tensor(latent_mean)
+        mean = _floating(latent_mean)
         covariance = torch.as_tensor(latent_covariance, dtype=mean.dtype, device=mean.device)
         values = torch.as_tensor(observations, dtype=mean.dtype, device=mean.device)
         if values.ndim == 3 and values.shape[-1] == 1:
@@ -341,7 +348,7 @@ class AffineGaussianObservation(FixedObservationModel):
                        + self.observation_dim * np.log(2 * np.pi))
 
     def predictive_moments(self, latent_mean, latent_covariance, *, noise=None):
-        mean = torch.as_tensor(latent_mean).reshape(-1, 1)
+        mean = _floating(latent_mean).reshape(-1, 1)
         covariance = torch.as_tensor(latent_covariance, dtype=mean.dtype, device=mean.device)
         C, Sigma, offset = self._tensors(mean, noise)
         return offset + C @ mean, C @ covariance @ C.T + Sigma
@@ -394,7 +401,7 @@ class _AffineConditioner:
                 and reference.dtype == self.dtype and reference.device == self.device)
 
     def condition(self, prior_mean, prior_covariance, observation, *, responsibility):
-        mean = torch.as_tensor(prior_mean).reshape(-1, 1)
+        mean = _floating(prior_mean).reshape(-1, 1)
         covariance = torch.as_tensor(prior_covariance, dtype=mean.dtype, device=mean.device)
         y = torch.as_tensor(observation, dtype=mean.dtype, device=mean.device).reshape(-1, 1)
         if y.shape != (self.model.observation_dim, 1) or mean.shape != (self.model.latent_dim, 1):

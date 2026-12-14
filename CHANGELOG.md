@@ -1,3 +1,25 @@
+# Unreleased
+
+- Fixed online HDP counts and growth, sticky scoring of the inactive slot,
+  the legacy cluster limit and HMM inference under extreme score differences.
+  Online assignments and sticky model selection can change. Dimension scaling
+  of the LDS KL term remains enabled by default.
+- Shared the streaming commit path, fixed multi-output and initial GP warp
+  handling, and exposed `selected_outputs_` for channel reduction. Streaming
+  reduction requires an initial fit batch.
+- Preserved offline observation history across limited learning calls, checked
+  fixed prediction grids, and surfaced failures in retained latent scores.
+- Corrected device placement in GP inference, ML transition scoring and
+  integer inputs to affine decoders. Reduced unnecessary trajectory copying
+  in physical-clock proposals.
+- Unified LDS regression statistics, corrected the orientation and number of
+  retained transitions, and fixed static smoothing and prior reset scores.
+  ML fits and explicit full-data posterior updates can change.
+- Reduced redundant online HDP transfers, GP copies and fast proposal scoring.
+  Optional `online_history_limit` bounds the number of saved prefix snapshots.
+- Shared experiment settings across four builder families, propagated UCR
+  representer selection, recorded `runtime.json` and serialized CSV updates.
+
 # 0.3.0 — native implementation migration
 
 - Added default combined offline candidate search with per-family quotas for

@@ -1272,7 +1272,7 @@
       "entropy": 12.803149145646678
     },
     "objectives_sticky": {
-      "linear": -170.97831960765774,
+      "linear": -164.08574211480106,
       "mutated_counts": {
         "dtype": "float64",
         "shape": [
@@ -1302,7 +1302,7 @@
             3.3,
             3.55,
             3.8,
-            4.55
+            3.85
           ]
         ]
       },
@@ -2809,5 +2809,14 @@
         }
       ]
     }
-  }
+  },
+  "reviewed_changes": [
+    {
+      "date": "2026-12-14",
+      "cases": [
+        "objectives_sticky"
+      ],
+      "reason": "Exclude sticky self-mass on the padded source row."
+    }
+  ]
 }

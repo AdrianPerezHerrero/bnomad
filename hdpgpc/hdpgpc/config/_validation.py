@@ -25,6 +25,9 @@ def validate_inference(c):
     for name in ('batch', 'force_model'):
         integer(getattr(c, name), name, optional=True)
     integer(c.minibatch, 'minibatch')
+    integer(c.online_history_limit, 'online_history_limit', minimum=1, optional=True)
+    if c.online_history_limit is not None and c.schedule == 'offline':
+        raise ValueError('online_history_limit requires an online schedule')
     integer(c.n_explore_steps, 'n_explore_steps')
     if c.offline_representer_selection not in ('sorted', 'fixed'):
         raise ValueError('offline_representer_selection must be sorted or fixed')

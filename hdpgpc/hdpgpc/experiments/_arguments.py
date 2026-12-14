@@ -56,6 +56,8 @@ def add_common_arguments(parser, *, defaults=None, ordered=False):
                         dest='constant_input_strength', type=float, default=1.0,
                         help='Zero-centered latent intercept prior precision (default: 1).')
     parser.add_argument('--exploration-steps', type=int, default=10)
+    parser.add_argument('--online-history-limit', type=int, default=None,
+                        help='Keep this many full streaming score and label snapshots.')
     parser.add_argument('--hard-assignments', action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument('--birth-lds-kl-per-dimension', action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument('--verbose', choices=('silent', 'progress', 'debug'), default='progress')
@@ -83,6 +85,31 @@ def add_common_arguments(parser, *, defaults=None, ordered=False):
     return parser
 
 
+def inference_config(args, *, schedule, warp, refine_default=3, patience_default=3):
+    """Build the shared inference section while preserving study-specific defaults."""
+    from ..config import InferenceConfig
+    return InferenceConfig(
+        schedule=schedule, warp=warp, hard_assignments=args.hard_assignments,
+        online_history_limit=getattr(args, 'online_history_limit', None),
+        offline_strategy=getattr(args, 'offline_strategy', 'legacy'),
+        ordered_hdp_solver=getattr(args, 'ordered_hdp_solver', 'quadrature'),
+        offline_candidate_search=getattr(args, 'offline_candidate_search', 'combined'),
+        proposal_family_weights=tuple(getattr(args, 'proposal_family_weights', (1., 1., 1.))),
+        offline_representer_selection=getattr(args, 'offline_representer_selection', 'sorted'),
+        split_merge_refine_steps=getattr(args, 'split_merge_refine_steps', refine_default),
+        split_merge_stability_patience=getattr(args, 'split_merge_stability_patience', patience_default),
+        split_merge_score_rtol=getattr(args, 'split_merge_score_rtol', 1e-3),
+        birth_lds_kl_per_dimension=args.birth_lds_kl_per_dimension,
+        n_explore_steps=args.exploration_steps,
+        it_limit=args.iterations if schedule == 'offline' else None)
+
+
+def numerical_config(args):
+    """Use the same reproducible CPU settings across experiment families."""
+    from ..config import NumericalConfig
+    return NumericalConfig(seed=args.seed, num_threads=1, dtype='float64', deterministic=True)
+
+
 def alignment_policy(args):
     if args.warp is False:
         return 'none'
@@ -97,6 +124,9 @@ def lds_update(args):
 
 
 def validate_common(args):
+    history = getattr(args, 'online_history_limit', None)
+    if history is not None and (history < 1 or args.schedule == 'offline'):
+        raise ValueError('--online-history-limit requires a positive value and an online schedule')
     from ._prior_screen import validate_screen_arguments
     validate_screen_arguments(args)
     weights = getattr(args, 'proposal_family_weights', (1.,1.,1.))

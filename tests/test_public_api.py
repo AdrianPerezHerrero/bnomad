@@ -178,12 +178,17 @@ class PublicUsageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'classify=False'):
             HDPGPC(cfg).fit(waves())
 
-    def test_existing_online_multi_output_failure_is_not_hidden(self):
-        cfg = config('multi_output')
-        cfg = replace(cfg, inference=InferenceConfig(schedule='online', warp=False, n_explore_steps=2))
-        model = HDPGPC(cfg)
-        with self.assertRaises(IndexError):
-            for sample in waves(2)[:2]:
-                model.update(sample)
-        with self.assertRaisesRegex(RuntimeError, 'last inference call failed'):
-            _ = model.labels_
+    def test_two_output_stream_exposes_both_channels(self):
+        for schedule in ('online', 'online_fast'):
+            with self.subTest(schedule=schedule):
+                cfg = replace(config('multi_output'), inference=InferenceConfig(
+                    schedule=schedule, warp=False, n_explore_steps=2))
+                model = HDPGPC(cfg)
+                for sample in waves(2):
+                    model.update(sample)
+                self.assertEqual(len(model.labels_), 6)
+                for k in model.cluster_ids_:
+                    prediction = model.predictive(k)
+                    self.assertEqual(prediction.mean.shape, (5, 2))
+                    self.assertEqual(prediction.covariance.shape, (2, 5, 5))
+                    self.assertTrue(np.isfinite(prediction.mean).all())

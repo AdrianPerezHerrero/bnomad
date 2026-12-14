@@ -11,12 +11,13 @@ from .. import HDPGPC
 from .._defaults import DEFAULT_SIGMA_PRIOR, DEFAULT_GAMMA_PRIOR
 from ..config import (HDPGPCConfig, HDPConfig, GPEmissionConfig, DynamicsConfig,
                       MatrixPolicyConfig, NoisePolicyConfig, AlignmentConfig,
-                      InferenceConfig, MultiOutputConfig, NumericalConfig,
+                      MultiOutputConfig,
                       with_fixed_observation_model)
 from ..datasets import generate_switching_lds_images, load_switching_lds_images
 from ..diagnostics import (model_latent_trajectories, plot_latent_trajectories,
                            plot_image_clustering_summary)
 from ..emissions import AffineGaussianObservation, estimate_pca_observation
+from ._arguments import inference_config, numerical_config
 from ._arguments import add_common_arguments, validate_common, validate_affine, lds_update, NOISE_MODES
 from ._runs import (ExperimentRun, experiment_settings, save_results, append_summary,
                     log_configuration, source_digest, write_json)
@@ -97,19 +98,9 @@ def make_config(args, decoder, gamma):
             bayesian_params=True, free_deg_MNIV=args.lds_degrees, lds_update=lds_update(args),
             lds_scoring=args.lds_scoring, lds_step_size=args.lds_step_size),
         alignment=AlignmentConfig(policy='none'),
-        inference=InferenceConfig(schedule='offline', warp=False,
-            offline_strategy=args.offline_strategy, it_limit=args.iterations,
-            ordered_hdp_solver=getattr(args, 'ordered_hdp_solver', 'quadrature'),
-            offline_candidate_search=getattr(args, 'offline_candidate_search', 'combined'),
-            proposal_family_weights=tuple(getattr(args, 'proposal_family_weights', (1.,1.,1.))),
-            hard_assignments=args.hard_assignments, n_explore_steps=args.exploration_steps,
-            offline_representer_selection=args.offline_representer_selection,
-            split_merge_refine_steps=args.split_merge_refine_steps,
-            split_merge_stability_patience=args.split_merge_stability_patience,
-            split_merge_score_rtol=args.split_merge_score_rtol,
-            birth_lds_kl_per_dimension=args.birth_lds_kl_per_dimension),
+        inference=inference_config(args, schedule='offline', warp=False),
         multi_output=MultiOutputConfig(n_outputs=1, share_gp=True, use_snr=False),
-        numerics=NumericalConfig(seed=args.seed, num_threads=1, dtype='float64', deterministic=True))
+        numerics=numerical_config(args))
     config = with_fixed_observation_model(config, decoder,
                                          sigma_policy=NoisePolicyConfig(mode=args.sigma_mode))
     dynamics = replace(config.dynamics, Gamma_policy=NoisePolicyConfig(mode=args.gamma_mode))

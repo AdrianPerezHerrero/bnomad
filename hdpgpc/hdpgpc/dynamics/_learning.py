@@ -1,159 +1,48 @@
-"""Original ML LDS matrix update; operation order and stabilization retained."""
+"""Expected sufficient statistics for Gaussian regression and LDS transitions."""
 
 import torch
 
+from ._affine import fit_linear_moments
 
-def estimate_lds_parameters(backend, A_prior, Gamma_prior, C_prior, Sigma_prior, y_samples, means, covars, model='dynamic'):
-    """Compute new matrices of linear tranformation using ML approach following
-    the model described by:
-        f_t = A f_{t-1} + Gamma
-        y_t = C f_t + Sigma
-    Parameters
-    ----------
-    A_priors : list of matrix (txsxs_samples)
-        Previous matrices of linear transformation.
-    Gamma_priors : list of matrix (txsxs_samples)
-        Previous matrices of projection noise.
-    C_priors : list of matrix (txsxs_samples)
-        Previous matrices observations projection.
-    Sigma_priors : list of matrix (txsxs_samples)
-        Previous matrices observation projection noise.
-    y_samples : ordered array of arrays (txs_samples)
-        List of ovservations received till moment.
-    means : ordered array of arrays (txs_samples)
-        List of means computed till moment
-    covars : ordered array of matrix (txsxs_samples)
-        List of covariance computed till moment
-    Returns
-    -------
-    Matrices (sxs_samples) new matrices of linear transformation model
-    which maximize likelihood of the model (A,Gamma, C, Sigma).
+
+def lag_covariance(A, noise, filtered, smoothed_next, *, chol=torch.linalg.cholesky):
+    """RTS Cov(z[t+1], z[t] | y), with the destination on the left."""
+    if not A.requires_grad and not bool(torch.count_nonzero(A)):
+        return torch.zeros_like(filtered)
+    predicted = A @ filtered @ A.T + noise
+    gain = torch.cholesky_solve(A @ filtered.T, chol(predicted)).T
+    return smoothed_next @ gain.T
+
+
+def estimate_lds_parameters(backend, A_prior, Gamma_prior, C_prior, Sigma_prior,
+                            y_samples, means, covars, model='dynamic', *, filtered_covars=None):
+    """Fit one Gaussian M-step on an observation-indexed path without a prior row.
+
+    Pass the filtered source covariances separately for an RTS-smoothed path.
+    The original low-level interface supplied only a single covariance sequence,
+    so that sequence serves both roles when no filtered history is supplied.
     """
-
-    # Start computing essential means
-    exp_ft_ft1 = []
-    exp_ft1_ft = []
-    exp_ft_ft = []
-    T = len(means)
-    P = []
-    J = []
-
-    for t in range(T):
-        P.append(torch.matmul(A_prior, torch.matmul(covars[t], A_prior.T)) + Gamma_prior)
-        J.append(torch.linalg.solve(P[t].T, torch.matmul(A_prior, covars[t].T)).T)
-
-    for t in range(T - 1):
-        exp_ft_ft1.append(torch.matmul(covars[t + 1], J[t].T) + torch.matmul(means[t + 1], means[t].T))
-        exp_ft1_ft.append(torch.matmul(J[t], covars[t + 1]) + torch.matmul(means[t], means[t + 1].T))
-
-    for t in range(T):
-        exp_ft_ft.append(covars[t] + torch.matmul(means[t], means[t].T))
-
-    # Start computing of new matrices
-    # A
-    A_aux1 = torch.zeros(A_prior.shape)
-    A_aux2 = torch.zeros(A_prior.shape)
-    # Gamma
-    Gamma_aux = torch.zeros(Gamma_prior.shape)
-    # C
-    C_aux1 = torch.zeros(C_prior.shape)
-    C_aux2 = torch.zeros(C_prior.shape)
-    # Sigma
-    Sigma_aux = torch.zeros(Sigma_prior.shape)
-    zer = torch.tensor([0.0])
-    if torch.cuda.is_available() and backend.cuda:
-        A_aux1 = A_aux1.cuda()
-        A_aux2 = A_aux2.cuda()
-        Gamma_aux = Gamma_aux.cuda()
-        C_aux1 = C_aux1.cuda()
-        C_aux2 = C_aux2.cuda()
-        Sigma_aux = Sigma_aux.cuda()
-        zer = zer.cuda()
-
+    if model not in ('static', 'dynamic'):
+        raise ValueError('Expected static or dynamic LDS model')
+    n = len(means)
+    if not n or n != len(y_samples) or n != len(covars):
+        raise ValueError('Expected one latent mean and covariance per observation')
+    filtered = covars if filtered_covars is None else filtered_covars
+    if len(filtered) < n - 1:
+        raise ValueError('Missing filtered covariance for a transition')
+    x = torch.cat([m.reshape(-1, 1) for m in means], dim=1)
+    y = torch.cat([v.reshape(-1, 1) for v in y_samples], dim=1)
+    covariance = torch.stack(list(covars))
+    A, Q, C = A_prior, Gamma_prior, C_prior
     if model == 'static':
-
-        jitter = torch.mul(1e-8, torch.eye(A_prior.shape[0]))
-        A_new = torch.eye(A_prior.shape[0])
-        C_new = torch.eye(C_prior.shape[0])
-        Gamma_new = torch.zeros(Gamma_prior.shape)
-        if torch.cuda.is_available() and backend.cuda:
-            jitter = jitter.cuda()
-            A_new = A_new.cuda()
-            C_new = C_new.cuda()
-        for t in range(T):
-            # Sigma computations
-            Sigma_aux = Sigma_aux + (torch.matmul(y_samples[t], y_samples[t].T)
-                                     - torch.matmul(means[t], y_samples[t].T)
-                                     - torch.matmul(y_samples[t], means[t].T) + exp_ft_ft[t])
-        Sigma_new = Sigma_aux / T
-        Sigma_new = (Sigma_new + Sigma_new.T) / 2
-
-        if torch.isclose(torch.linalg.det(Sigma_new), zer):
-            Sigma_new = Sigma_new + jitter
-
-    elif model == 'dynamic':
-
-        jitter = torch.mul(1e-8, torch.eye(A_prior.shape[0]))
-        if torch.cuda.is_available() and backend.cuda:
-            jitter = jitter.cuda()
-        for t in range(T - 1):
-            # A computations
-            A_aux1 = A_aux1 + exp_ft_ft1[t]
-            A_aux2 = A_aux2 + exp_ft_ft[t]
-
-        for t in range(T):
-            # C computations
-            C_aux1 = C_aux1 + torch.matmul(y_samples[t], means[t].T)
-            C_aux2 = C_aux2 + exp_ft_ft[t]
-
-        # Numerical stability
-        if torch.isclose(torch.linalg.det(A_aux2), zer):
-            A_aux2 = A_aux2 + jitter
-        if torch.isclose(torch.linalg.det(A_aux1), zer):
-            A_aux1 = A_aux1 + jitter
-
-        if torch.isclose(torch.linalg.det(C_aux2), zer):
-            C_aux2 = C_aux2 + jitter
-        if torch.isclose(torch.linalg.det(C_aux1), zer):
-            C_aux1 = C_aux1 + jitter
-
-        A_new = torch.linalg.solve(A_aux2.T, A_aux1.T).T
-        C_new = torch.linalg.solve(C_aux2.T, C_aux1.T).T
-
-        for t in range(1, T):
-            # Gamma computations
-            Gamma_aux = Gamma_aux + (exp_ft_ft[t] - torch.matmul(A_new, exp_ft1_ft[t - 1])
-                                     - torch.matmul(exp_ft_ft1[t - 1], A_new.T)
-                                     + torch.linalg.multi_dot([A_new, exp_ft_ft[t - 1], A_new.T]))
-
-        for t in range(T):
-            # Sigma computations
-            Sigma_aux = Sigma_aux + (torch.matmul(y_samples[t], y_samples[t].T)
-                                     - torch.linalg.multi_dot([C_new, means[t], y_samples[t].T])
-                                     - torch.linalg.multi_dot([y_samples[t], means[t].T, C_new.T])
-                                     + torch.linalg.multi_dot([C_new, exp_ft_ft[t], C_new.T]))
-
-        # Compute the final covariance matrix and add a small noise for stability
-        if T == 1:
-            Gamma_new = Gamma_aux  # + jitter_gamma
-        else:
-            Gamma_new = Gamma_aux / (T - 1)  # + jitter_gamma/T
-
-        # Ensure symmetry of the covariance matrices
-        Gamma_new = (Gamma_new + Gamma_new.T) / 2
-
-        if torch.isclose(torch.linalg.det(Gamma_new), zer):
-            Gamma_new = Gamma_new + jitter
-
-        Sigma_new = Sigma_aux / T  # + jitter_alpha/T
-
-        # Ensure symmetry of the covariance matrices
-        Sigma_new = (Sigma_new + Sigma_new.T) / 2
-
-        if torch.isclose(torch.linalg.det(Sigma_new), zer):
-            Sigma_new = Sigma_new + jitter
-
-    else:
-        print("ERROR: Only dynamic and static models implemented.")
-
-    return A_new, Gamma_new, C_new, Sigma_new
+        A = torch.eye(len(A), dtype=A.dtype, device=A.device)
+        Q = torch.zeros_like(Q)
+        C = torch.eye(*C.shape, dtype=C.dtype, device=C.device)
+    elif n > 1:
+        cross = sum((lag_covariance(A, Q, filtered[i], covars[i+1]) for i in range(n-1)),
+                    torch.zeros_like(Q))
+        A, Q = fit_linear_moments(A, Q, n-1, x[:, 1:], x[:, :-1],
+                                  covariance[1:].sum(0), covariance[:-1].sum(0), cross)
+    C, R = fit_linear_moments(C, Sigma_prior, n, y, x, torch.zeros_like(Sigma_prior),
+                              covariance.sum(0), torch.zeros_like(C), fit_matrix=model != 'static')
+    return A, Q, C, R

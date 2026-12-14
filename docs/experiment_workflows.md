@@ -3,6 +3,21 @@
 Start with one dataset or a short record prefix. Every runner uses the ordinary
 `HDPGPC(config).fit(values, grid=grid)` API and the same reporting code.
 
+For streaming experiments, `--online-history-limit 1` keeps the latest
+complete assignment and score snapshots. The default retains every prefix.
+Record, UCR, affine and synthetic image experiments share inference and
+numerical settings. Domain-specific calibration, priors and HMM choices
+remain in their respective builders.
+
+A completed model run writes `runtime.json` beside `config.yaml`. The runtime
+file records the effective inference settings, dynamics clock, degrees of
+freedom, HDP concentrations, selected channels, seed, dependency versions,
+thread count and device. Keep both files when comparing results. Resuming
+still uses the existing code, data and settings fingerprint. Runtime details
+describe the process that produced the saved fit. The shared CSV summary
+serializes concurrent writers using an advisory lock in the output directory.
+Use distinct run IDs for workers that can run at the same time.
+
 Dataset examples follow `<dataset>_<representation>_clustering.py`, using
 `ucr`, `mitbih`, `daphnet` or `cas_colon` as the dataset prefix. `waveform` identifies the
 direct GP/LDS representation; alignment and online/offline inference remain

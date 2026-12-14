@@ -29,7 +29,7 @@ from tests.characterization._support import (
     make_model, model_state, waveform_data, np, torch)
 from tests.characterization._cases import CASES
 
-NAMES = tuple(n for n in CASES if n.startswith(('online_', 'offline_', 'known_failure_')))
+NAMES = tuple(n for n in CASES if n.startswith(('online_', 'offline_')))
 FIXTURE = Path(__file__).parent / 'fixtures/inference_reference.json.gz'
 SUPPLEMENTAL_FIXTURE = Path(__file__).parent / 'fixtures/inference_edge_reference.json.gz'
 MODEL_METHODS = (

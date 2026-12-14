@@ -57,6 +57,7 @@ class GaussianProcessEmission:
         self.Sigma = []
         self.likelihood = []
         self.N = 0
+        self._retained_weights = []
         self.indexes = []
         self.K = self.cond_to_torch(kernel(self.cond_to_cpu(x_basis), self.cond_to_cpu(x_basis)))
         self.annealing = annealing
@@ -490,6 +491,7 @@ class GaussianProcessEmission:
         if posterior:
             reset = _bouts.enabled(self) and (not self.indexes or index != self.indexes[-1] + 1)
             self.N = self.N + 1
+            self._retained_weights.append(float(h))
             self.indexes.append(index)
             self.x_train.append(x_train)
             self.y_train.append(self.cond_to_torch(y))
@@ -624,6 +626,7 @@ class GaussianProcessEmission:
         posterior_cov = torch.cholesky_inverse(posterior_chol)
         posterior_mean = posterior_cov @ natural_mean
         self.N += 1
+        self._retained_weights.append(float(h))
         self.indexes.append(index)
         self.x_train.append(mean_grid.detach())
         self.y_train.append(observation.detach())
@@ -681,7 +684,12 @@ class GaussianProcessEmission:
                 _trajectory.hold_lds_params(self)
             elif dynamic:
                 self.backwards_pair(h)
-                self.bayesian_new_params(h)
+                if self.bayesian:
+                    self.bayesian_new_params(h)
+                else:
+                    self.new_params_weighted(h, verbose=False)
+            elif not self.bayesian:
+                self.new_params_weighted(h, model_type='static', verbose=False)
         if dynamic:
             self.backwards()
         if batch_lds:
@@ -729,8 +737,13 @@ class GaussianProcessEmission:
                     _trajectory.hold_lds_params(self)
                 elif model_type == 'dynamic':
                     self.backwards_pair(h)
-                    self.bayesian_new_params(h, first_observation=(
-                        getattr(self, 'factor_analysis', False) and self.N == 1))
+                    if self.bayesian:
+                        self.bayesian_new_params(h, first_observation=(
+                            getattr(self, 'factor_analysis', False) and self.N == 1))
+                    else:
+                        self.new_params_weighted(h, verbose=False)
+                elif not self.bayesian:
+                    self.new_params_weighted(h, model_type=model_type, verbose=False)
 
         if model_type == 'dynamic':
             self.backwards()
@@ -764,13 +777,14 @@ class GaussianProcessEmission:
             self.var = self.var[:1]
             self.f_star = self.f_star[:1]
             self.f_star_sm = self.f_star[:1].copy()
-            self.cov_f = [torch.clone(self.ini_cov_def)]
-            self.cov_f_sm = [torch.clone(self.ini_cov_def)]
+            self.cov_f = [self.ini_cov_def.to(self.device).clone()]
+            self.cov_f_sm = [self.ini_cov_def.to(self.device).clone()]
             self.indexes = []
             self.y_train = []
             self.x_train = []
         self.likelihood = []
         self.N = 0
+        self._retained_weights = []
 
 
     def reinit_LDS(self, save_last=False, save_last_diag=False, return_likelihood=False,
@@ -1081,18 +1095,18 @@ class GaussianProcessEmission:
         """
         C = self.C[-1]
         Sigma = self.Sigma[-1]
+        fixed_model = getattr(self, 'fixed_observation_model', None)
+        if fixed_model is not None and not torch.equal(
+                self.cond_to_torch(x_post).reshape(-1, 1), self.direct_observation_grid):
+            raise ValueError('Fixed observation requires its configured waveform grid')
         if _clock.enabled(self):
             state=_clock.trajectory(self)
             tick = len(state.means)-1 if observation_index is None else observation_index
             mean,covariance=_clock.state_at(self,tick)
-            fixed=getattr(self,'fixed_observation_model',None)
-            if fixed is not None:return fixed.predictive_moments(mean,covariance,noise=Sigma)
+            if fixed_model is not None:
+                return fixed_model.predictive_moments(mean, covariance, noise=Sigma)
             return self._observation_distribution(x_post,self.x_basis,C @ mean,Sigma)
-        fixed_model = getattr(self, 'fixed_observation_model', None)
         if fixed_model is not None:
-            if not torch.equal(self.cond_to_torch(x_post).reshape(-1, 1),
-                               self.direct_observation_grid):
-                raise ValueError('Fixed observation requires its configured waveform grid')
             return fixed_model.predictive_moments(
                 self.f_star_sm[-1], self.cov_f_sm[-1], noise=Sigma)
         mean = torch.matmul(C, self.f_star_sm[-1])

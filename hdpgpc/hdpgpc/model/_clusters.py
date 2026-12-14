@@ -105,8 +105,6 @@ def create_gp_default(self, i=None, fitted_kernel=None):
         #                                       recursive=recursive_warp, cuda=self.cuda, mode=self.mode_warp))
         if self.cuda and torch.cuda.is_available():
             gp_.model_to_cuda()
-            for ld in range(self.n_outputs):
-                self.wp_sys[ld][-1].warp_gp.model_to_cuda()
         self.bound_sigma.append(bound_sigma)
         self.bound_gamma.append(bound_gamma)
         self.bound_sigma_warp.append(bound_noise_warp)
@@ -152,7 +150,6 @@ def create_gp_default(self, i=None, fitted_kernel=None):
                                                 recursive=recursive_warp, cuda=self.cuda, mode=self.mode_warp)
         if self.cuda and torch.cuda.is_available():
             gp_.model_to_cuda()
-            self.wp_sys[i].warp_gp.model_to_cuda()
         self.bound_sigma[i] = bound_sigma
         self.bound_gamma[i] = bound_gamma
         self.bound_sigma_warp[i] = bound_noise_warp
@@ -201,25 +198,37 @@ def refill(self, resp, respPair, startStateCount, transStateCount, q, q_lat, snr
     return resp, respPair, q, q_lat, snr, False
 
 
+def synchronize_cluster_slots(self, source_order, models):
+    """Align warpers and per-cluster settings with already reordered GP models."""
+    old_warpers = self.wp_sys
+    self.wp_sys = [[(old_warpers[ld][int(index)]
+                     if int(index) < len(old_warpers[ld]) else self.create_wp_sys_default())
+                    for index in source_order] for ld in range(self.n_outputs)]
+    for name in ('x_basis_warp', 'inducing_points', 'estimation_limit',
+                 'bound_sigma', 'bound_gamma', 'bound_sigma_warp', 'annealing',
+                 'recursive_warp', 'warp_updating', 'model_type',
+                 'ini_lengthscale', 'bound_lengthscale'):
+        values = getattr(self, name, None)
+        if isinstance(values, list) and values:
+            setattr(self, name, [values[int(index)] if int(index) < len(values)
+                                 else values[0] for index in source_order])
+    self.x_basis = [model.x_basis for model in models[0]]
+
+
 def reorder(self, resp, respPair, q, q_lat):
     """ Reorder the responsibility to have a sorted assignation.
     """
     resp_per_group = torch.sum(resp, axis=0)
-    reorder = torch.argsort(resp_per_group, descending=True)
+    reorder = torch.argsort(resp_per_group, descending=True, stable=True)
     resp = resp[:, reorder]
     respPair = respPair[:, reorder, :]
     respPair = respPair[:, :, reorder]
     q = q[:, reorder]
     q_lat = q_lat[:, reorder]
     M = self.M
-    gpmodels_temp = [[] * M] * self.n_outputs
-    wp_sys = [[] * M] * self.n_outputs
-    for ld in range(self.n_outputs):
-        for i in range(M):
-            gpmodels_temp[ld].append(self.gpmodels[ld][reorder[i]])
-            wp_sys[ld].append(self.wp_sys[ld][reorder[i]])
-    self.gpmodels = gpmodels_temp
-    self.wp_sys = wp_sys
+    sources = reorder[:M].tolist()
+    self.gpmodels = [[row[i] for i in sources] for row in self.gpmodels]
+    synchronize_cluster_slots(self, sources, self.gpmodels)
     return resp, respPair, q, q_lat, reorder
 
 
@@ -331,6 +340,11 @@ def selected_gpmodels(self):
 
 
 def gpmodel_deepcopy(self, gpmodel):
+    return copy_emission(self, gpmodel, reset_trajectory=False)
+
+
+def copy_emission(self, gpmodel, *, reset_trajectory, for_birth=False):
+    """Clone a component, optionally starting a fresh independent path."""
     gp_ = gp.GaussianProcessEmission(gpmodel.gp.kernel.clone_with_theta(gpmodel.gp.kernel.theta), gpmodel.x_basis.clone(),
                        annealing=gpmodel.annealing, bayesian=gpmodel.bayesian,
                        cuda=gpmodel.cuda, fit_gp=gpmodel.fit_gp,
@@ -344,34 +358,30 @@ def gpmodel_deepcopy(self, gpmodel):
     gp_.constant_input = getattr(gpmodel, 'constant_input', False)
     gp_.constant_input_strength = getattr(gpmodel, 'constant_input_strength', 1.0)
     if gp_.constant_input:
-        gp_.b = deepcopy(gpmodel.b.copy())
+        gp_.b = [gpmodel.b[0]] if for_birth else deepcopy(gpmodel.b.copy())
         gp_.b_def = deepcopy(gpmodel.b_def)
     if hasattr(gpmodel, '_sampling_trajectory'):
-        gp_._sampling_trajectory = deepcopy(gpmodel._sampling_trajectory)
+        gp_._sampling_trajectory = None if reset_trajectory else deepcopy(gpmodel._sampling_trajectory)
     if hasattr(gpmodel, '_clock_target_index'):
         gp_._clock_target_index = gpmodel._clock_target_index
-    gp_.y_train = gpmodel.y_train.copy()
-    gp_.x_train = gpmodel.x_train.copy()
-    gp_.f_star = gpmodel.f_star.copy()
-    gp_.f_star_sm = gpmodel.f_star_sm.copy()
-    gp_.cov_f = gpmodel.cov_f.copy()
-    gp_.cov_f_sm = gpmodel.cov_f_sm.copy()
-    gp_.y_var = gpmodel.y_var.copy()
-    gp_.var = gpmodel.var.copy()
-    gp_.A = gpmodel.A.copy()
-    gp_.Gamma = gpmodel.Gamma.copy()
-    gp_.C = gpmodel.C.copy()
-    gp_.Sigma = gpmodel.Sigma.copy()
+    # Branches that start a new path only need the initial state. The GP
+    # reset below allocates its own covariances and clears observation lists.
+    for name in ('f_star', 'f_star_sm', 'cov_f', 'cov_f_sm', 'y_var', 'var',
+                 'A', 'Gamma', 'C', 'Sigma'):
+        history = getattr(gpmodel, name)
+        setattr(gp_, name, [history[0]] if for_birth else history.copy())
     gp_.gp.assign_alpha_ini(gp_.Sigma[0], gp_.Gamma[0])
-    gp_.likelihood = gpmodel.likelihood.copy()
-    gp_.N = gpmodel.N
-    gp_.indexes = gpmodel.indexes.copy()
+    if not for_birth:
+        for name in ('y_train', 'x_train', 'likelihood', 'indexes', '_retained_weights'):
+            setattr(gp_, name, getattr(gpmodel, name).copy())
+        gp_.N = gpmodel.N
     gp_.fitted = gpmodel.fitted
     gp_.ini_cov_def = gpmodel.ini_cov_def
     gp_.A_def, gp_.Gamma_def = gpmodel.A_def, gpmodel.Gamma_def
     gp_.C_def, gp_.Sigma_def = gpmodel.C_def, gpmodel.Sigma_def
-    gp_.internal_params = deepcopy(gpmodel.internal_params)
-    gp_.observation_params = deepcopy(gpmodel.observation_params)
+    for name in ('internal_params', 'observation_params'):
+        if not for_birth and hasattr(gpmodel, name):
+            setattr(gp_, name, deepcopy(getattr(gpmodel, name)))
     gp_.lds_pair_policies = getattr(gpmodel, 'lds_pair_policies', None)
     for name in ('factor_analysis', 'factor_mean_precision', 'factor_loading_precision'):
         if hasattr(gpmodel, name):
@@ -393,7 +403,7 @@ def gpmodel_deepcopy(self, gpmodel):
         if fixed_model is not None:
             gp_.fixed_observation_model = fixed_model
             gp_.gp.fixed_observation_model = fixed_model
-    if gpmodel.lds_scoring == 'historical':
+    if not for_birth and gpmodel.lds_scoring == 'historical':
         gp_.lds_internal_score_history = gpmodel.lds_internal_score_history.copy()
         gp_.lds_observation_score_history = gpmodel.lds_observation_score_history.copy()
     gp_.ini_kernel_theta = gpmodel.ini_kernel_theta
@@ -402,5 +412,8 @@ def gpmodel_deepcopy(self, gpmodel):
         gpmodel.observation_policy.attach(gp_)
     if self.transition_policies:
         self.transition_policies[0].attach(gp_)
+    if for_birth:
+        gp_.reinit_GP(save_last=False)
+        gp_.reinit_LDS(save_last=False)
     return gp_
 
