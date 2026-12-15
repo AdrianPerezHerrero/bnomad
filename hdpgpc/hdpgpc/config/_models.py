@@ -194,9 +194,13 @@ class InferenceConfig:
     minibatch: int = 0
     classify: bool = False
     it_limit: int | None = None
-    # Divide LDS KL by the latent state dimension in proposal scoring.
-    # Raw ELBO reporting remains unscaled.
+    # Structure decisions (birth, absorb, reallocation, split/merge) divide each
+    # output's LDS parameter KL by d ** birth_lds_kl_exponent, d being that
+    # output's latent state dimension: 1 is the per-dimension score, 0.5 a
+    # square-root tempering, 0 the raw KL. False scores with the raw ELBO.
+    # Reported ELBOs and parameter posteriors are never tempered.
     birth_lds_kl_per_dimension: bool = True
+    birth_lds_kl_exponent: float = 1.0
     offline_strategy: Literal['legacy', 'split_merge'] = 'legacy'
     offline_candidate_search: Literal['score_guided', 'noise_aware', 'dynamics', 'combined', 'legacy'] = 'combined'
     # Relative split/merge screening quotas: score_guided, noise_aware, dynamics.
@@ -357,7 +361,8 @@ class HDPGPCConfig:
                            (f.name == 'online_history_limit' and self.inference.online_history_limit is None)
                            or (f.name == 'offline_candidate_search' and self.inference.offline_candidate_search == 'combined')
                            or (f.name == 'ordered_hdp_solver' and self.inference.ordered_hdp_solver == 'quadrature')
-                           or (f.name == 'proposal_family_weights' and tuple(self.inference.proposal_family_weights) == (1.,1.,1.))))
+                           or (f.name == 'proposal_family_weights' and tuple(self.inference.proposal_family_weights) == (1.,1.,1.))
+                           or (f.name == 'birth_lds_kl_exponent' and self.inference.birth_lds_kl_exponent == 1.0)))
                        and not (name == 'dynamics' and (
                            (f.name == 'clock' and self.dynamics.clock == 'cluster-clock')
                            or (f.name == 'constant_input' and not self.dynamics.constant_input)

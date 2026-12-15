@@ -29,6 +29,11 @@ def validate_inference(c):
     if c.online_history_limit is not None and c.schedule == 'offline':
         raise ValueError('online_history_limit requires an online schedule')
     integer(c.n_explore_steps, 'n_explore_steps')
+    exponent = c.birth_lds_kl_exponent
+    if isinstance(exponent, bool) or not isinstance(exponent, Real) or not math.isfinite(exponent) or exponent < 0:
+        raise ValueError('birth_lds_kl_exponent must be a finite number >= 0')
+    if not c.birth_lds_kl_per_dimension and exponent != 1.0:
+        raise ValueError('birth_lds_kl_exponent requires birth_lds_kl_per_dimension=True')
     if c.offline_representer_selection not in ('sorted', 'fixed'):
         raise ValueError('offline_representer_selection must be sorted or fixed')
     if c.offline_strategy not in ('legacy', 'split_merge'):

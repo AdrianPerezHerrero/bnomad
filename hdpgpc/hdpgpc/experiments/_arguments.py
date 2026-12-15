@@ -60,6 +60,8 @@ def add_common_arguments(parser, *, defaults=None, ordered=False):
                         help='Keep this many full streaming score and label snapshots.')
     parser.add_argument('--hard-assignments', action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument('--birth-lds-kl-per-dimension', action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument('--birth-lds-kl-exponent', type=float, default=1.0,
+                        help='Structure scores divide the LDS KL by state dimension ** this (default: 1).')
     parser.add_argument('--verbose', choices=('silent', 'progress', 'debug'), default='progress')
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--fit-gp', action=argparse.BooleanOptionalAction, default=True)
@@ -100,6 +102,7 @@ def inference_config(args, *, schedule, warp, refine_default=3, patience_default
         split_merge_stability_patience=getattr(args, 'split_merge_stability_patience', patience_default),
         split_merge_score_rtol=getattr(args, 'split_merge_score_rtol', 1e-3),
         birth_lds_kl_per_dimension=args.birth_lds_kl_per_dimension,
+        birth_lds_kl_exponent=getattr(args, 'birth_lds_kl_exponent', 1.0),
         n_explore_steps=args.exploration_steps,
         it_limit=args.iterations if schedule == 'offline' else None)
 

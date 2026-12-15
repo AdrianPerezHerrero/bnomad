@@ -121,19 +121,28 @@ algorithm. This option applies to online and fast online models. With
 `schedule=None`, choose `update` for the first observation.
 
 `InferenceConfig.birth_lds_kl_per_dimension` defaults to `True`. When enabled,
-the local birth and absorb proposal score divides the summed LDS parameter
-KL by the latent LDS state dimension in every inference schedule. With an
-inducing basis, this is the inducing-point count rather than the observed
-waveform point count. The same divisor applies to the
-baseline and every proposal.
-This is an experimental score, not an ELBO;
-the MNIW posterior updates remain unchanged. Offline iteration summaries
-still report the raw ELBO, while proposal logs report the adjusted LDS score
-and its unscaled value. The full-record example enables the experiment and
-provides `--no-birth-lds-kl-per-dimension` to restore ordinary proposal scoring.
-Set `birth_lds_kl_per_dimension=False` in a package configuration to disable it.
-Saved configurations containing the old `birth_lds_kl_per_sqrt_point` key
-are read with that value preserved; newly saved configurations use the new key.
+every structure decision (birth, absorb, legacy reallocation, split and merge)
+divides each output's LDS parameter KL by `d ** birth_lds_kl_exponent`, in
+every inference schedule. `d` is that output's latent LDS state dimension:
+with an inducing basis, the inducing-point count rather than the observed
+waveform point count. The same divisor applies to the baseline and every
+proposal.
+
+`birth_lds_kl_exponent` defaults to `1` (the per-dimension score). `0.5`
+tempers by the square root of the dimension and `0` keeps the raw KL inside
+the structure score. It must be a finite number `>= 0`, and a value other
+than `1` requires `birth_lds_kl_per_dimension=True`. Saved configurations
+omit the exponent when it is `1`, so existing recipes are unchanged. The
+experiment CLI exposes it as `--birth-lds-kl-exponent`.
+
+The tempered score is a structure-selection criterion, not an ELBO: the
+MNIW posterior updates remain unchanged, offline iteration summaries still
+report the raw ELBO, and proposal logs report both the adjusted LDS score and
+its unscaled value. Use `--no-birth-lds-kl-per-dimension` in the experiment
+CLI, or `birth_lds_kl_per_dimension=False` in a package configuration, to
+score structures with the ordinary ELBO. Saved configurations containing the
+old `birth_lds_kl_per_sqrt_point` key are read with that value preserved;
+newly saved configurations use the new key.
 `InferenceConfig.offline_candidate_search` defaults to `"combined"` for both
 offline strategies. Its three candidate families are `"score_guided"` (the original
 fit-score rules), `"noise_aware"` (calibrated affine screening), and `"dynamics"`

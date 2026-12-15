@@ -83,7 +83,7 @@ on the representation; see [noise prior defaults](noise_priors.md).
 | Offline optimizer | `--offline-strategy legacy/split_merge`, `--offline-candidate-search score_guided/noise_aware/dynamics/combined`, `--proposal-family-weights SCORE NOISE DYNAMICS`, `--split-merge-refine-steps`, `--offline-representer-selection sorted/fixed` |
 | Split/merge stopping | `--split-merge-stability-patience` (3), `--split-merge-score-rtol` (0.001) |
 | Exploration | `--hdp-preset`, `--max-clusters`, `--exploration-steps` |
-| LDS | `--dynamics-clock cluster-clock/physical-clock`, `--lds-update`, `--lds-scoring`, `--lds-degrees`, `--lds-step-size`, `--birth-lds-kl-per-dimension` |
+| LDS | `--dynamics-clock cluster-clock/physical-clock`, `--lds-update`, `--lds-scoring`, `--lds-degrees`, `--lds-step-size`, `--birth-lds-kl-per-dimension`, `--birth-lds-kl-exponent` |
 | Latent location | `--constant-input` / `--latent-equilibrium` (off), `--constant-input-strength` (1); [affine transition interpretation](latent_equilibrium.md) |
 | GP/alignment | `--fit-gp` / `--no-fit-gp`, `--alignment`, `--warp` / `--no-warp` |
 | Resolution/subset | `--max-points`, `--max-series` |

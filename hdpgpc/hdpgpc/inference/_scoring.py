@@ -10,12 +10,24 @@ from ..emissions import _gaussian_process as gp
 from ..dynamics import _bouts
 
 
-def _lds_point_dimension(self, gpmodels):
-    """Dimension of the latent LDS matrices used in this score."""
-    for output in gpmodels:
-        if output:
-            return int(output[0].A[-1].shape[0])
-    return len(self.x_basis_ini)
+def _tempered_lds(self, gpmodels, terms, raw):
+    """Structure-score LDS term: each output's KL divided by d ** exponent.
+
+    d is the output's latent state dimension. Outputs normally share one d;
+    their summed term is then divided once, the historical raw / d arithmetic.
+    Returns the tempered term and a readable divisor for verbose logs.
+    """
+    exponent = getattr(self, 'birth_lds_kl_exponent', 1.0)
+    dimensions = [int(output[0].A[-1].shape[0]) if output else None for output in gpmodels[:len(terms)]]
+    distinct = sorted({d for d in dimensions if d is not None})
+    if len(distinct) <= 1:
+        dimension = distinct[0] if distinct else len(self.x_basis_ini)
+        return raw / dimension ** exponent, f'{dimension}**{exponent:g}'
+    tempered = torch.zeros_like(raw)
+    for term, dimension in zip(terms, dimensions):
+        if dimension is not None:
+            tempered = tempered + term / dimension ** exponent
+    return tempered, 'per output ' + ', '.join(f'{d}**{exponent:g}' for d in distinct)
 
 
 def compute_q_elbo(self, resp, respPair, q, q_lat, gpmodels, M, new_indexes=None, snr=None, post=False,
@@ -23,8 +35,9 @@ def compute_q_elbo(self, resp, respPair, q, q_lat, gpmodels, M, new_indexes=None
     """Compute ELBO terms, optionally tempering the LDS KL for birth scoring.
 
     ``birth_score=False`` always returns the unmodified ELBO. The optional
-    score divides the LDS KL by the LDS state dimension in every schedule.
-    This is an experiment, not an evidence lower bound.
+    score divides each output's LDS KL by its state dimension raised to
+    ``birth_lds_kl_exponent`` in every schedule. It is a structure-selection
+    criterion, not an evidence lower bound.
     """
     if verb is None:
         verb = self.verbose
@@ -61,18 +74,16 @@ def compute_q_elbo(self, resp, respPair, q, q_lat, gpmodels, M, new_indexes=None
         elbo_bas = self.elbo_Linears(resp, respPair, one_sample=one_sample)
     # Final scoring counts the final parameter KL once per cluster/output.
     # Historical scoring uses that cluster's mean over scored beat states.
-    elbo_bas_LDS = torch.zeros((), dtype=q.dtype, device=q.device)
     cluster_counts = torch.sum(resp, dim=0)
-    for output in range(self.n_outputs):
-        elbo_bas_LDS = elbo_bas_LDS + self.full_LDS_elbo(
-            gpmodels[output], cluster_counts, one_sample=one_sample)
-    raw_lds = elbo_bas_LDS
+    lds_terms = [self.full_LDS_elbo(gpmodels[output], cluster_counts, one_sample=one_sample)
+                 for output in range(self.n_outputs)]
+    raw_lds = torch.zeros((), dtype=q.dtype, device=q.device)
+    for term in lds_terms:
+        raw_lds = raw_lds + term
+    elbo_bas_LDS = raw_lds
     adjusted_lds = birth_score and self.birth_lds_kl_per_dimension
     if adjusted_lds:
-        dimension = _lds_point_dimension(self, gpmodels)
-        divisor = dimension
-        divisor_name = str(dimension)
-        elbo_bas_LDS = raw_lds / divisor
+        elbo_bas_LDS, divisor_name = _tempered_lds(self, gpmodels, lds_terms, raw_lds)
 
     chain_entropy = torch.zeros_like(q_bas)
     if one_sample and not self.hard_assignments:
@@ -99,7 +110,7 @@ def compute_q_elbo(self, resp, respPair, q, q_lat, gpmodels, M, new_indexes=None
         print("Sum resp_temp: " + str(torch.sum(resp, dim=0).int().numpy()) + " - Total samples: " + str(
             torch.sum(resp).int().numpy()))
         lds_label = (f"BirthScore_LDS: {elbo_bas_LDS.item():.2f} "
-                     f"(raw {raw_lds.item():.2f} / {divisor_name}; divisor={divisor:.6g})"
+                     f"(raw {raw_lds.item():.2f} / {divisor_name})"
                      if adjusted_lds else
                      f"Elbo_LDS: {elbo_bas_LDS.item():.2f}")
         print(f"Q_em: {q_bas.item():.2f}, Q_lat: {elbo_latent.item():.2f}, "

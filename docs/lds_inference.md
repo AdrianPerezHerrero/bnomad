@@ -242,11 +242,12 @@ analytic parameter KLs. A low in-sample emission error is not a pre-update
 predictive guarantee.
 
 `birth_lds_kl_per_dimension=True` divides only the LDS parameter KL in
-proposal scoring by the *latent LDS dimension*. This is enabled by default;
-set it to `False` to use the unscaled LDS KL for proposals.
-The same divisor applies to the baseline and proposal. It can ease births,
-but the resulting comparison is an experimental score rather than the
-original ELBO. The ordinary iteration report still uses the raw LDS KL.
+structure scoring, output by output, by the *latent LDS dimension* raised to
+`birth_lds_kl_exponent` (default `1`; `0.5` is a square-root tempering).
+This is enabled by default; set it to `False` to use the unscaled LDS KL for
+proposals. The same divisor applies to the baseline and proposal. It can ease
+births, but the resulting comparison is a structure-selection criterion rather
+than the original ELBO. The ordinary iteration report still uses the raw LDS KL.
 
 The [configuration guide](configuration.md) gives the complete fields and
 validation rules. The [record workflow](record_workflow.md) shows how to log
