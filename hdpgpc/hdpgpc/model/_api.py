@@ -95,6 +95,11 @@ class HDPGPC:
         For offline hard affine fits, initial_labels seeds the partition only.
         Recompute all parameters before resuming the ordinary structural search.
         """
+        return self._fit(X, grid=grid, birth_diagnostic_limit=birth_diagnostic_limit,
+                         initial_labels=initial_labels)
+
+    def _fit(self, X, *, grid, birth_diagnostic_limit, initial_labels, on_birth=None):
+        """Allow alternating calibration to pause after a committed offline birth."""
         if (isinstance(birth_diagnostic_limit, bool)
                 or not isinstance(birth_diagnostic_limit, Integral)
                 or birth_diagnostic_limit < 0):
@@ -117,7 +122,8 @@ class HDPGPC:
         try:
             if self._mode == 'offline':
                 backend.offline.fit(coordinates, values, it_limit=inference.it_limit,
-                                    warp=inference.warp, initial_labels=initial_labels)
+                                    warp=inference.warp, initial_labels=initial_labels,
+                                    on_birth=on_birth)
             else:
                 if backend.reduce_outputs:
                     # Select once on the fit batch, then keep the same channels

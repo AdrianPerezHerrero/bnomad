@@ -280,7 +280,7 @@ def _update_hdp_after_step(self, resp, respPair, M):
     return startStateCount, transStateCount, self.hdp.iid_log_transitions(M)
 
 
-def fit(self, x_trains, y_trains, it_limit=None, warp=False, *, initial_labels=None):
+def fit(self, x_trains, y_trains, it_limit=None, warp=False, *, initial_labels=None, on_birth=None):
     """Fit the full model (HDP, LDS and emissions) to a batch with the legacy offline schedule.
 
     Each iteration runs the local step (variational_local_terms_batch: one reallocation or
@@ -423,6 +423,9 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False, *, initial_labels=N
         self.elbo_last = elbo_
         self.train_elbo.append(elbo_)
         self.resp_assigned.append(torch.argmax(resp, dim=1))
+        # Call only after committing the entire path and its fitted emissions.
+        if birth_accepted and on_birth is not None and on_birth(self):
+            break
         if it_limit is not None and iteration >= it_limit:
             _log(self, 'Stopping offline inference: configured iteration limit reached.')
             break

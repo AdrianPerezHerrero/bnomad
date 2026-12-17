@@ -38,7 +38,8 @@ The two video runners default to the jump clock for this representation. The
 synthetic runner keeps its existing clock default. All three expose the usual
 HDP, structural search, prior and inference controls. `--screen-priors` screens
 the frozen starting decoder and exits before alternating. The ranking can
-change after training. Each accepted update costs one additional full fit.
+change after training. Each accepted update starts a new fit. With the
+birth trigger, the previous fit can end before convergence.
 
 ## Training loop
 
@@ -60,6 +61,37 @@ change after training. Each accepted update costs one additional full fit.
    initializes the next fit. The returned model and decoder always refer to
    the same basis.
 
+### When to train the encoder
+
+The default `--koopman-trigger round` waits for a complete fit before each
+encoder update. Use `--koopman-trigger birth` to update immediately after a
+winning split in split/merge inference or an accepted birth in legacy
+inference. For example, try the same synthetic case with an eight-update
+budget.
+
+```bash
+python examples/synthetic_lds_clustering.py \
+  --representation koopman --scenario dynamics_only --components 4 \
+  --image-size 8 8 --segment-length 24 --iterations 16 \
+  --exploration-steps 3 --split-merge-refine-steps 1 --candidate-search dynamics \
+  --dynamics-clock cluster-clock-jump --constant-input --epochs 30 \
+  --koopman-trigger birth --koopman-rounds 8
+```
+
+In Python, use `trainer.fit(build_config, trigger="birth", rounds=8)`.
+Candidate comparisons use a single fixed decoder. Only after committing a
+birth does the shared encoder train on the new partition, using all supported
+regimes. Merges and rejected proposals never trigger training. If the update
+improves its own loss, the current search ends and the next fit starts with
+the accepted partition. This mode requires `--koopman-initialization partition`
+so the new cluster is present when the model is rebuilt.
+
+An unsupported partition skips training. A failed improvement leaves the
+current fit running. If no birth is accepted, the initial encoder stays
+frozen. After the last permitted update, structural search continues with the
+decoder fixed. `--koopman-rounds` caps encoder optimization attempts, including
+unsuccessful ones. `--iterations` applies to each bnomad fit separately.
+
 ### What survives an encoder update
 
 The first fit uses ordinary initialization. After an accepted encoder update,
@@ -75,7 +107,7 @@ boundaries, reassign observations and change the number of clusters under
 its normal proposal, topology and cluster limits. With `left_to_right`, the
 path must remain nondecreasing. Cluster IDs can change during search.
 
-Use `--koopman-initialization fresh` to restart the search after every
+With the round trigger, use `--koopman-initialization fresh` to restart the search after every
 accepted update. In Python, set `trainer.fit(build_config, initialization="fresh")`.
 Both choices require a new fit. Starting from the previous partition may
 reduce iterations, but can also lead to a different local optimum.
@@ -102,6 +134,7 @@ exact Koopman invariant subspace.
 
 | Control | Effect |
 | --- | --- |
+| `--koopman-trigger round` (default) | Train after a full fit. Select `birth` to train after each accepted birth up to the update budget. |
 | `--koopman-initialization partition` (default) | Start each refit with the previous assignments. Choose `fresh` for the original initialization. |
 | `--koopman-feedback lds` (default) | Use the fitted \(A_k,b_k\) directly. Intercepts are zero unless constant input is enabled. |
 | `--koopman-feedback profiled` | Refit a separate ridge predictor on each inferred regime at each encoder step. Weight by pair count. The intercept, if enabled, is unpenalized. The auxiliary matrices never replace bnomad's operators. |
@@ -111,9 +144,10 @@ exact Koopman invariant subspace.
 | `--prediction-ridge 1e-6` | Add this coefficient times the squared Frobenius norm of the predictor to the per-regime mean squared residual before dividing by width. Only applies to profiled fits. |
 | `--prediction-whitening-components 64` | Limit the CLI whitening rank. Set this above the requested code width to leave room to learn a different subspace. |
 
-Training stops early if the full whitening subspace is retained, no eligible
-prediction pairs survive, both weights vanish, or a round fails to improve
-its own initial loss. Losses from different rounds have different targets.
+The encoder remains frozen when it spans the full whitening subspace or both
+weights vanish. With the round trigger, training also stops when no eligible
+prediction pairs survive or a round fails to improve its own initial loss.
+Losses from different rounds have different targets.
 
 ## Python API
 
@@ -166,10 +200,15 @@ from an offline fit on the full sequence.
 The normal config, observation calibration, assignments, plots and metrics
 describe the last refit. `koopman_history.json` reports initialization, stopping,
 eligible pair counts, skipped regimes, losses and in-sample reconstruction.
-Each round records the incoming cluster count, `refit_iterations` and
-`refit_clusters`. Both refit fields are zero if the encoder update was rejected.
-In
-`koopman_calibration.npz`, `encoder`, `codes`, `C`, `offset` and
+Each update records its source fit and iteration, incoming cluster count,
+`refit_iterations` and `refit_clusters`. Both refit fields are zero if the
+encoder update was rejected. The `koopman_searches` list includes the initial
+search and each refit. It reports whether the partition changed up to label
+permutation. For split/merge, it also counts proposed, scored and accepted
+moves for each type. `accepted_birth` identifies an intentional pause to
+replace the decoder. Ordinary model diagnostics describe the final fit.
+
+In `koopman_calibration.npz`, `encoder`, `codes`, `C`, `offset` and
 `Sigma_unscaled` describe the final calibration. Each `round_N_` group records
 the incoming encoder, partition, operators, process covariances, smoothed
 means on `indices`, pair indices in original row coordinates and optimizer

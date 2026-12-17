@@ -421,7 +421,7 @@ def _family_moves(state, *, path_cache=None):
         yield description, proposed, proposed_pair, sources
 
 
-def fit(self, x_trains, y_trains, it_limit=None, warp=False, *, initial_labels=None):
+def fit(self, x_trains, y_trains, it_limit=None, warp=False, *, initial_labels=None, on_birth=None):
     """Separate offline optimizer; preserve the public state/score/plot layouts."""
     state = copy(self)
     ordered = _topology.enabled(state)
@@ -567,6 +567,12 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False, *, initial_labels=N
                   f'stable iterations={stable_iterations}/{convergence["patience"]}', flush=True)
         stable = stable_iterations >= convergence['patience']
         state = best
+        # The callback sees only the winning, fully refined split. Never mix
+        # proposal scores from different encoders within one search iteration.
+        if (on_birth is not None and chosen is not None and chosen['kind'] == 'split'
+                and on_birth(state)):
+            state._split_merge_convergence = dict(convergence, reason='accepted_birth', iteration=iteration)
+            break
         if stable or (it_limit is not None and iteration >= it_limit):
             reason = 'stable_assignments_and_small_score_change' if stable else 'iteration_limit'
             state._split_merge_convergence = dict(convergence, reason=reason, iteration=iteration)

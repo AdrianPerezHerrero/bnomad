@@ -196,7 +196,6 @@ def run_image_sequence(sequence, args, run, *, title, segment, sequence_metadata
         decoder, indices = trainer.initial_observation, trainer.indices
         representation_name = 'Koopman affine AE'
         calibration_metadata = {}
-        calibration_description = f'{len(indices)} calibration rows, {args.koopman_rounds} feedback rounds'
     elif args.representation == 'linear_prediction':
         estimate = estimate_linear_prediction_observation(values, grid, components=dimension,
             max_samples=args.calibration_samples, epochs=args.epochs, learning_rate=args.learning_rate,
@@ -292,6 +291,8 @@ def run_image_sequence(sequence, args, run, *, title, segment, sequence_metadata
         fit, codes, feedback = _koopman.fit_koopman(trainer, values,
             lambda observation: make_config(grid, args, observation), args, run)
         decoder, calibration_encoder = fit.observation, fit.encoder
+        calibration_description = (f'{len(indices)} calibration rows, {len(fit.steps)} encoder attempts, '
+                                   f'trigger={args.koopman_trigger}')
         calibration_metadata.update(feedback)
         model, config = fit.model, fit.model.config
     else:

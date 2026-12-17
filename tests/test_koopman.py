@@ -130,6 +130,82 @@ class KoopmanTests(unittest.TestCase):
         self.assertTrue(np.all(np.diff(model.labels_) >= 0))
         self.assertGreater(model.split_merge_convergence_['iteration'], 0)
 
+    def _birth_fixture(self, strategy):
+        x = self.x[:36] * .3
+        x[12:24, :2] += 4
+        self.args.offline_strategy = strategy
+        self.args.iterations = 3
+        self.args.max_clusters = 3
+        self.args.hdp_preset = 'max'
+        self.args.gamma_prior = .075
+        self.args.lds_degrees = 5
+        self.args.exploration_steps = 3
+        self.args.split_merge_refine_steps = 1
+        return KoopmanAutoencoder(x, self.grid, components=2, epochs=3)
+
+    def test_birth_trigger_uses_committed_state_and_rebuilds_after_each_update(self):
+        for strategy in ('split_merge', 'legacy'):
+            with self.subTest(strategy=strategy):
+                trainer = self._birth_fixture(strategy)
+                fits = []
+                fit = HDPGPC._fit
+                def observe(model, *args, **kwargs):
+                    result = fit(model, *args, **kwargs)
+                    fits.append((kwargs['initial_labels'], result.labels_))
+                    return result
+                with patch.object(HDPGPC, '_fit', observe):
+                    result = trainer.fit(self.build, rounds=2, trigger='birth')
+                self.assertGreater(len(result.steps), 0)
+                self.assertLessEqual(len(result.steps), 2)
+                self.assertEqual(len(fits), len(result.searches))
+                self.assertIsNone(fits[0][0])
+                for step in result.steps:
+                    i = step.source_fit - 1
+                    np.testing.assert_array_equal(step.labels, fits[i][1])
+                    self.assertGreater(len(step.cluster_ids), 1)
+                    if step.best_iteration:
+                        np.testing.assert_array_equal(step.labels, fits[i+1][0])
+                        self.assertEqual(result.searches[i]['iterations'], step.source_iteration)
+                        self.assertEqual(result.searches[i+1]['iterations'], step.refit_iterations)
+                        if strategy == 'split_merge':
+                            self.assertEqual(result.searches[i]['split']['accepted'], 1)
+                            self.assertEqual(result.searches[i]['stop'], 'accepted_birth')
+                self.assertGreater(result.steps[0].best_iteration, 0)
+                self.assertNotEqual(result.searches[-1].get('stop'), 'accepted_birth')
+                np.testing.assert_array_equal(result.model.config.observation.C_policy.value,
+                                              result.observation.C)
+
+    def test_no_birth_and_zero_budget_leave_frozen_fit_intact(self):
+        trainer = self._birth_fixture('split_merge')
+        self.args.max_clusters = 1
+        with patch('hdpgpc.emissions._koopman.optimize_basis') as optimize:
+            result = trainer.fit(self.build, trigger='birth')
+            frozen = trainer.fit(self.build, trigger='birth', rounds=0)
+            optimize.assert_not_called()
+        self.assertEqual(result.stop_reason, 'no_birth')
+        self.assertEqual(frozen.stop_reason, 'frozen')
+        self.assertEqual(len(result.searches), 1)
+        np.testing.assert_array_equal(result.encoder, trainer.initial_encoder)
+        np.testing.assert_array_equal(result.model.labels_, frozen.model.labels_)
+        with self.assertRaisesRegex(ValueError, 'partition'):
+            trainer.fit(self.build, trigger='birth', initialization='fresh')
+        with self.assertRaisesRegex(ValueError, 'trigger'):
+            trainer.fit(self.build, trigger='candidate')
+
+    def test_rejected_encoder_step_continues_same_search(self):
+        trainer = self._birth_fixture('split_merge')
+        control = trainer.fit(self.build, rounds=0)
+        def reject(basis, loss, **kwargs):
+            return basis.numpy(), loss(basis).numpy()[None, :], 0
+        with patch('hdpgpc.emissions._koopman.optimize_basis', side_effect=reject) as optimize:
+            result = trainer.fit(self.build, trigger='birth', rounds=1)
+        optimize.assert_called_once()
+        self.assertEqual(result.steps[0].refit_iterations, 0)
+        self.assertEqual(result.searches, control.searches)
+        self.assertEqual(len(result.searches), 1)
+        np.testing.assert_array_equal(result.model.labels_, control.model.labels_)
+        np.testing.assert_array_equal(result.encoder, trainer.initial_encoder)
+
     def test_feedback_handles_returns_and_weak_clusters(self):
         labels = np.array([0, 0, 1, 1, 0, 0, 0, 1])
         gps = []
@@ -137,8 +213,8 @@ class KoopmanTests(unittest.TestCase):
             rows = np.flatnonzero(labels == k)
             gps.append(SimpleNamespace(indexes=rows, A=[torch.eye(2)*(k+1)], Gamma=[torch.eye(2)],
                 f_star_sm=[None] + [torch.tensor([i, k]) for i in rows]))
-        model = SimpleNamespace(labels_=labels, _backend=SimpleNamespace(gpmodels=[gps]),
-            config=SimpleNamespace(x_basis=np.arange(2), dynamics=SimpleNamespace(constant_input=False)))
+        model = SimpleNamespace(resp_assigned=[torch.as_tensor(labels)], gpmodels=[gps],
+                                constant_input=False)
         feedback = _feedback(model, np.arange(8), np.column_stack((np.arange(7), np.arange(1,8))), 2)
         np.testing.assert_array_equal(feedback.pair_counts, [3, 1])
         np.testing.assert_array_equal(feedback.pair_indices, [[0, 1], [4, 5], [5, 6]])
@@ -233,6 +309,9 @@ class KoopmanTests(unittest.TestCase):
             history = json.loads((run.path/'koopman_history.json').read_text())
             self.assertEqual(len(history['koopman_history']), 1)
             self.assertEqual(history['koopman_initialization'], 'partition')
+            self.assertEqual(history['koopman_trigger'], 'round')
+            self.assertEqual(len(history['koopman_searches']), 2)
+            self.assertIn('scored', history['koopman_searches'][1]['split'])
             self.assertEqual(history['koopman_history'][0]['refit_iterations'], 1)
             with (np.load(run.path/'koopman_calibration.npz') as data,
                   np.load(run.path/'observation_calibration.npz') as decoder):

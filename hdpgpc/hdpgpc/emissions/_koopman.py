@@ -3,7 +3,7 @@
 The fitted decoder is frozen during each ordinary HDPGPC fit. Only the encoder
 step uses an auxiliary loss. It never modifies bnomad's structural score.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from numbers import Integral
 from typing import TYPE_CHECKING
 
@@ -41,6 +41,8 @@ class KoopmanStep(_Feedback):
     minimum_pairs: int
     losses: np.ndarray
     best_iteration: int
+    source_fit: int
+    source_iteration: int
     refit_iterations: int
     refit_clusters: int
 
@@ -53,6 +55,7 @@ class KoopmanFit:
     encoder: np.ndarray
     steps: tuple[KoopmanStep, ...]
     stop_reason: str
+    searches: tuple[dict, ...]
 
     def transform(self, observations):
         """Raw encoder coordinates, distinct from smoothed LDS states."""
@@ -64,28 +67,51 @@ class KoopmanFit:
         return (x - self.observation.offset) @ self.encoder
 
 
-def _feedback(model, indices, pairs, minimum):
+def _search_summary(model, previous, skipped):
+    """Distinguish a stable partition from a search with no candidates."""
+    state = model._backend
+    labels = model.labels_
+    current = np.unique(labels)
+    unchanged = None
+    if previous is not None:
+        # A permutation of state IDs alone does not change the partition.
+        mapping = set(zip(previous.tolist(), labels.tolist()))
+        unchanged = len(np.unique(previous)) == len(current) == len(mapping)
+    result = dict(iterations=len(state.train_elbo), clusters=len(current),
+                  unchanged_partition=unchanged, skipped_for_support=skipped)
+    if state.offline_strategy == 'split_merge':
+        history = state._split_merge_history
+        result['stop'] = state._split_merge_convergence['reason']
+        for kind in ('split', 'merge'):
+            moves = [move for move in history if move['kind'] == kind]
+            result[kind] = dict(proposed=len(moves),
+                                scored=sum('proposal_score' in move for move in moves),
+                                accepted=sum(move['accepted'] for move in moves))
+    return result
+
+
+def _feedback(state, indices, pairs, minimum):
     """Gather only the small latent quantities needed for calibration.
 
     All three clocks agree on adjacent observations retained by the same
     component. Never treat a skipped tick or an independent join as one step.
     """
-    labels = np.asarray(model.labels_, dtype=np.int64)
+    labels = state.resp_assigned[-1].detach().cpu().numpy().astype(np.int64, copy=False)
     ids = np.unique(labels)
     same = labels[pairs[:, 0]] == labels[pairs[:, 1]]
     pairs = pairs[same]
     sources = labels[pairs[:, 0]]
     counts = np.bincount(np.searchsorted(ids, sources), minlength=len(ids))
     pairs = pairs[np.isin(sources, ids[counts >= minimum])]
-    means = np.empty((len(indices), len(model.config.x_basis)))
+    means = np.empty((len(indices), len(state.gpmodels[0][int(ids[0])].A[-1])))
     matrices, offsets, covariances = [], [], []
     for cluster in ids:
-        gp = model._backend.gpmodels[0][int(cluster)]
+        gp = state.gpmodels[0][int(cluster)]
         A = gp.A[-1].detach().cpu().numpy()
         matrices.append(A)
         covariances.append(gp.Gamma[-1].detach().cpu().numpy())
         offsets.append(gp.b[-1].detach().cpu().numpy().reshape(-1)
-                       if model.config.dynamics.constant_input else np.zeros(len(A)))
+                       if state.constant_input else np.zeros(len(A)))
         rows = np.flatnonzero(labels[indices] == cluster)
         if not len(rows):
             continue
@@ -192,22 +218,29 @@ class KoopmanAutoencoder:
         return AffineGaussianObservation(C=decoder, Sigma=noise, offset=s.mean,
             observation_grid=s.coordinates, latent_covariance=np.eye(s.dimension)), encoder
 
-    def fit(self, build_config, *, rounds=2, initialization='partition', birth_diagnostic_limit=0):
+    def fit(self, build_config, *, rounds=2, initialization='partition', trigger='round',
+            birth_diagnostic_limit=0):
         """Alternate held-fixed LDS fits and encoder steps. Return the last matched fit.
 
         Zero rounds or both weights zero gives one ordinary PCA-initialized fit.
         A step must improve its own frozen objective before a new fit is run.
         By default each refit starts from the preceding hard partition, with
         fresh parameters. Set initialization='fresh' to restart the search.
+        trigger='birth' attempts a step immediately after each accepted birth
+        up to the rounds budget. Rejected steps leave the search running.
         """
         from ..model import HDPGPC
         if initialization not in ('partition', 'fresh'):
             raise ValueError('initialization must be partition or fresh')
+        if trigger not in ('round', 'birth'):
+            raise ValueError('trigger must be round or birth')
+        if trigger == 'birth' and initialization != 'partition':
+            raise ValueError('birth feedback requires partition initialization to keep the accepted split')
         if isinstance(rounds, bool) or not isinstance(rounds, Integral) or rounds < 0:
             raise ValueError('rounds must be a nonnegative integer')
         s = self._space
 
-        def fit_one(observation, labels=None):
+        def checked_config(observation):
             config = build_config(observation)
             if config.inference.schedule not in (None, 'offline') or not config.inference.hard_assignments:
                 raise ValueError('Koopman calibration requires offline hard assignments')
@@ -219,48 +252,81 @@ class KoopmanAutoencoder:
                 raise ValueError('build_config must install the supplied fixed affine decoder')
             if config.dynamics.A_policy is None or config.dynamics.A_policy.mode != 'cluster':
                 raise ValueError('Koopman calibration requires learned per-cluster A')
-            return HDPGPC(config).fit(s.values[..., None], grid=s.coordinates,
-                                       birth_diagnostic_limit=birth_diagnostic_limit,
-                                       initial_labels=labels)
+            return config
 
         basis = self._initial
         observation, encoder = self.initial_observation, self.initial_encoder
-        model = fit_one(observation)
-        steps = []
-        reason = 'round_limit' if rounds else 'frozen'
-        for iteration in range(rounds):
-            if not (self.prediction_weight or self.posterior_weight):
-                reason = 'zero_weights'
-                break
-            if s.dimension == self.whitening_dimension:
-                reason = 'full_subspace'
-                break
-            intercept = model.config.dynamics.constant_input
+        steps, searches = [], []
+        previous = None
+        pending = None
+        reason = None
+        if not rounds:
+            reason = 'frozen'
+        elif not (self.prediction_weight or self.posterior_weight):
+            reason = 'zero_weights'
+        elif s.dimension == self.whitening_dimension:
+            reason = 'full_subspace'
+
+        def attempt(state):
+            """Return true only when the current fit must yield to a new basis."""
+            nonlocal proposed, skipped
+            if len(steps) >= rounds:
+                return False
+            intercept = state.constant_input
             profile = self.feedback == 'profiled'
             minimum = max(self.min_pairs, s.dimension + int(intercept) + 1) if profile else self.min_pairs
-            feedback = _feedback(model, self.indices, self.pair_indices, minimum)
+            feedback = _feedback(state, self.indices, self.pair_indices, minimum)
             if not len(feedback.pair_indices) and self.prediction_weight:
-                reason = 'no_supported_pairs'
-                break
+                skipped += 1
+                return False
             loss = _objective(s, feedback, self.prediction_weight, self.posterior_weight,
                               profile, self.prediction_ridge, intercept)
-            basis, losses, best = optimize_basis(torch.from_numpy(basis), loss, epochs=self.epochs,
-                learning_rate=self.learning_rate, warm_start=True)
-            incoming_encoder = encoder
-            if model.config.verbose != 'silent':
-                print(f'Koopman round {iteration+1}: {len(feedback.pair_indices)} pairs, '
+            with torch.enable_grad():
+                candidate, losses, best = optimize_basis(torch.from_numpy(basis), loss,
+                    epochs=self.epochs, learning_rate=self.learning_rate, warm_start=True)
+            steps.append(KoopmanStep(**vars(feedback), incoming_encoder=encoder,
+                minimum_pairs=minimum, losses=losses, best_iteration=best,
+                source_fit=len(searches)+1, source_iteration=len(state.train_elbo),
+                refit_iterations=0, refit_clusters=0))
+            if state.progress:
+                print(f'Koopman {trigger} update {len(steps)}: {len(feedback.pair_indices)} pairs, '
                       f'frozen objective {losses[0, 0]:.6g} -> {losses[best, 0]:.6g}, step {best}', flush=True)
             if best:
-                # The previous model informs the encoder only. Rebuild the entire
-                # LDS and HDP in the new basis, optionally seeding its hard path.
-                del model
-                observation, encoder = self._decode(basis)
-                model = fit_one(observation, feedback.labels if initialization == 'partition' else None)
-            steps.append(KoopmanStep(**vars(feedback), incoming_encoder=incoming_encoder,
-                minimum_pairs=minimum, losses=losses, best_iteration=best,
-                refit_iterations=len(model._backend.train_elbo) if best else 0,
-                refit_clusters=model.n_clusters_ if best else 0))
-            if best == 0:
-                reason = 'no_improvement'
-                break
-        return KoopmanFit(model, observation, encoder, tuple(steps), reason)
+                proposed = candidate
+            return bool(best)
+
+        while True:
+            proposed, skipped = None, 0
+            active = reason is None and len(steps) < rounds
+            model = HDPGPC(checked_config(observation))
+            labels = previous if initialization == 'partition' else None
+            options = dict(grid=s.coordinates, birth_diagnostic_limit=birth_diagnostic_limit,
+                           initial_labels=labels)
+            if active and trigger == 'birth':
+                model._fit(s.values[..., None], on_birth=attempt, **options)
+            else:
+                model.fit(s.values[..., None], **options)
+            state = model._backend
+            if pending is not None:
+                steps[pending] = replace(steps[pending], refit_iterations=len(state.train_elbo),
+                                         refit_clusters=model.n_clusters_)
+            if active and trigger == 'round' and not attempt(state):
+                reason = 'no_supported_pairs' if skipped else 'no_improvement'
+            searches.append(_search_summary(model, previous, skipped))
+            if proposed is None:
+                if reason is None:
+                    if len(steps) >= rounds:
+                        reason = 'round_limit'
+                    elif not steps and skipped:
+                        reason = 'no_supported_pairs'
+                    else:
+                        reason = 'search_finished' if steps else 'no_birth'
+                return KoopmanFit(model, observation, encoder, tuple(steps), reason, tuple(searches))
+
+            # A new basis invalidates the posterior, HDP scores and search caches.
+            # Only the committed assignment path may seed the next inference.
+            previous = steps[-1].labels
+            pending = len(steps)-1
+            del state, model
+            basis = proposed
+            observation, encoder = self._decode(basis)

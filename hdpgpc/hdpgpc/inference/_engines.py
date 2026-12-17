@@ -62,12 +62,14 @@ class OfflineInference(InferenceEngine):
 
     __slots__ = ()
 
-    def fit(self, x_trains, y_trains, it_limit=None, warp=False, *, initial_labels=None):
+    def fit(self, x_trains, y_trains, it_limit=None, warp=False, *, initial_labels=None, on_birth=None):
         """Run the selected offline optimizer; legacy remains the default."""
         if (getattr(self._model, 'transition_topology', 'ergodic') != 'ergodic'
                 and getattr(self._model, 'offline_strategy', 'legacy') != 'split_merge'):
             raise ValueError('Ordered topology requires the constrained split_merge proposal adapter')
         options = {}
+        if on_birth is not None:
+            options['on_birth'] = on_birth
         if initial_labels is not None:
             from ._assignments import prepare_partition
             if warp:
