@@ -6,6 +6,9 @@ the fitted HDP-GPC still uses its ordinary Gaussian observation likelihood,
 filtering, smoothing, matrix policies and serialization. The representation is
 calibrated independently, then frozen before clustering.
 
+To condition the encoder on inferred regimes and fitted dynamics, see the
+[switching Koopman autoencoder](koopman_autoencoder.md).
+
 ## CAS-Colon experiment
 
 Use the extracted data described in the [CAS-Colon PCA guide](cas_colon_pca.md).

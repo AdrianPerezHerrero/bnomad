@@ -239,6 +239,7 @@ apply one observation at a time.
 | Common script arguments and saved results | [Experiment workflows](docs/experiment_workflows.md) |
 | Complete sensor/ECG records | [Record workflow](docs/record_workflow.md) |
 | CAS-Colon observations and learned MFA | [Image workflow](docs/cas_colon_pca.md), [MFA](docs/mfa_emission.md) |
+| Train an affine encoder using inferred regimes and dynamics | [Switching Koopman autoencoder](docs/koopman_autoencoder.md) |
 | Discover recurring regimes in CalMS21 videos | [CalMS21 workflow](docs/calms21.md) |
 | All-gene zebrafish expression states, independent versus evolving factors | [Zebrafish workflow](docs/zebrafish_workflow.md) |
 | Denser Xenopus expression trajectories and independent clutches | [Xenopus workflow](docs/xenopus_workflow.md) |

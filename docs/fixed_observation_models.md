@@ -71,6 +71,10 @@ encoder output. The script reports their numerical agreement on calibration
 beats. The final latent state may differ from that output because of the
 dynamic prior.
 
+The [switching affine Koopman autoencoder](koopman_autoencoder.md) uses this
+same decoder interface. It updates the encoder between offline fits using the
+inferred regimes, dynamics and smoothed states.
+
 The helper sets a latent grid of component indices, a fixed C, and learned
 per-cluster A/Gamma. It requires one output, CPU inference, a fixed GP kernel,
 and no alignment warp. The serialized configuration contains the arrays and

@@ -7,6 +7,9 @@ recur later in the recording. Autoencoder and PCA use fixed affine decoders.
 MFA learns the cluster means, loadings and diagonal observation noise, with
 dynamic factors and HMM transitions enabled by default for this experiment.
 
+The experimental [Koopman autoencoder](koopman_autoencoder.md) alternates a
+shared affine encoder update with a fresh fit using the inferred regimes.
+
 ## Data and execution
 
 Install the optional video dependencies and YAML support.
@@ -28,6 +31,7 @@ python examples/calms21_clustering.py --list-records
 python examples/calms21_clustering.py --records 43
 python examples/calms21_clustering.py --records 43 --representation mfa
 python examples/calms21_clustering.py --records 43 --representation pca
+python examples/calms21_clustering.py --records 43 --representation koopman --koopman-rounds 1
 python examples/calms21_clustering.py --split test --records all --resume
 ```
 
