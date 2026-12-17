@@ -41,6 +41,8 @@ class KoopmanStep(_Feedback):
     minimum_pairs: int
     losses: np.ndarray
     best_iteration: int
+    refit_iterations: int
+    refit_clusters: int
 
 
 @dataclass(frozen=True)
@@ -190,18 +192,22 @@ class KoopmanAutoencoder:
         return AffineGaussianObservation(C=decoder, Sigma=noise, offset=s.mean,
             observation_grid=s.coordinates, latent_covariance=np.eye(s.dimension)), encoder
 
-    def fit(self, build_config, *, rounds=2, birth_diagnostic_limit=0):
+    def fit(self, build_config, *, rounds=2, initialization='partition', birth_diagnostic_limit=0):
         """Alternate held-fixed LDS fits and encoder steps. Return the last matched fit.
 
         Zero rounds or both weights zero gives one ordinary PCA-initialized fit.
         A step must improve its own frozen objective before a new fit is run.
+        By default each refit starts from the preceding hard partition, with
+        fresh parameters. Set initialization='fresh' to restart the search.
         """
         from ..model import HDPGPC
+        if initialization not in ('partition', 'fresh'):
+            raise ValueError('initialization must be partition or fresh')
         if isinstance(rounds, bool) or not isinstance(rounds, Integral) or rounds < 0:
             raise ValueError('rounds must be a nonnegative integer')
         s = self._space
 
-        def fit_one(observation):
+        def fit_one(observation, labels=None):
             config = build_config(observation)
             if config.inference.schedule not in (None, 'offline') or not config.inference.hard_assignments:
                 raise ValueError('Koopman calibration requires offline hard assignments')
@@ -214,7 +220,8 @@ class KoopmanAutoencoder:
             if config.dynamics.A_policy is None or config.dynamics.A_policy.mode != 'cluster':
                 raise ValueError('Koopman calibration requires learned per-cluster A')
             return HDPGPC(config).fit(s.values[..., None], grid=s.coordinates,
-                                       birth_diagnostic_limit=birth_diagnostic_limit)
+                                       birth_diagnostic_limit=birth_diagnostic_limit,
+                                       initial_labels=labels)
 
         basis = self._initial
         observation, encoder = self.initial_observation, self.initial_encoder
@@ -239,16 +246,21 @@ class KoopmanAutoencoder:
                               profile, self.prediction_ridge, intercept)
             basis, losses, best = optimize_basis(torch.from_numpy(basis), loss, epochs=self.epochs,
                 learning_rate=self.learning_rate, warm_start=True)
-            steps.append(KoopmanStep(**vars(feedback), incoming_encoder=encoder,
-                                     minimum_pairs=minimum, losses=losses, best_iteration=best))
+            incoming_encoder = encoder
             if model.config.verbose != 'silent':
                 print(f'Koopman round {iteration+1}: {len(feedback.pair_indices)} pairs, '
                       f'frozen objective {losses[0, 0]:.6g} -> {losses[best, 0]:.6g}, step {best}', flush=True)
+            if best:
+                # The previous model informs the encoder only. Rebuild the entire
+                # LDS and HDP in the new basis, optionally seeding its hard path.
+                del model
+                observation, encoder = self._decode(basis)
+                model = fit_one(observation, feedback.labels if initialization == 'partition' else None)
+            steps.append(KoopmanStep(**vars(feedback), incoming_encoder=incoming_encoder,
+                minimum_pairs=minimum, losses=losses, best_iteration=best,
+                refit_iterations=len(model._backend.train_elbo) if best else 0,
+                refit_clusters=model.n_clusters_ if best else 0))
             if best == 0:
                 reason = 'no_improvement'
                 break
-            # Release the previous full history before constructing the next fit.
-            del model
-            observation, encoder = self._decode(basis)
-            model = fit_one(observation)
         return KoopmanFit(model, observation, encoder, tuple(steps), reason)

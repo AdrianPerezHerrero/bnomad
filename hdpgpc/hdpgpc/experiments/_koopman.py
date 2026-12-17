@@ -12,6 +12,8 @@ def add_koopman_arguments(parser):
     group = parser.add_argument_group('Koopman affine autoencoder (offline, hard assignments)')
     group.add_argument('--koopman-rounds', type=int, default=2,
                        help='Feedback rounds after the PCA fit. Zero runs only the frozen control.')
+    group.add_argument('--koopman-initialization', choices=('partition', 'fresh'), default='partition',
+                       help='Seed each refit with the previous assignments (default) or restart search.')
     group.add_argument('--koopman-feedback', choices=('lds', 'profiled'), default='lds',
                        help='Use fitted A and b, or regress a predictor per inferred regime.')
     group.add_argument('--prediction-weight', type=float, default=1.)
@@ -45,7 +47,8 @@ def prepare_koopman(values, grid, a, *, times=None, segment_ids=None):
 def fit_koopman(trainer, values, build_config, a, run):
     """Fit once per basis and persist both the incoming feedback and final calibration."""
     start = perf_counter()
-    fit = trainer.fit(build_config, rounds=a.koopman_rounds, birth_diagnostic_limit=a.birth_plots)
+    fit = trainer.fit(build_config, rounds=a.koopman_rounds, initialization=a.koopman_initialization,
+                      birth_diagnostic_limit=a.birth_plots)
     seconds = perf_counter() - start
     codes = fit.transform(values)
     decoder = fit.observation
@@ -60,13 +63,15 @@ def fit_koopman(trainer, values, build_config, a, run):
         history.append(dict(round=i, source_clusters=len(step.cluster_ids),
             calibration_pairs=len(step.pair_indices), minimum_pairs=step.minimum_pairs,
             skipped_clusters=step.cluster_ids[step.pair_counts < step.minimum_pairs],
-            best_iteration=step.best_iteration,
+            best_iteration=step.best_iteration, refit_iterations=step.refit_iterations,
+            refit_clusters=step.refit_clusters,
             initial=step.losses[0], selected=step.losses[step.best_iteration]))
     np.savez_compressed(run.path / 'koopman_calibration.npz', **arrays)
     x = np.asarray(values).reshape(len(values), -1)
     rss = np.sum((x - decoder.offset - codes @ decoder.C.T)**2)
     variance = np.sum((x - x.mean(0))**2)
     metadata = dict(encoder='koopman', koopman_feedback=a.koopman_feedback,
+        koopman_initialization=a.koopman_initialization,
         koopman_stop=fit.stop_reason, koopman_fit_seconds=seconds,
         koopman_loss_columns=trainer.loss_columns, koopman_history=history,
         numerical_rank=trainer.numerical_rank, whitening_dimension=trainer.whitening_dimension,

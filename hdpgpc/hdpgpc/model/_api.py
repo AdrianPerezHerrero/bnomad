@@ -89,14 +89,20 @@ class HDPGPC:
             raise ValueError(f'grid must have shape {expected} (or a shared (points, 1) grid for fit)')
         return data, coordinates
 
-    def fit(self, X, *, grid=None, birth_diagnostic_limit=0) -> HDPGPC:
-        """Fit a fresh model; honor offline or explicitly configured online order."""
+    def fit(self, X, *, grid=None, birth_diagnostic_limit=0, initial_labels=None) -> HDPGPC:
+        """Fit a fresh model using the configured schedule.
+
+        For offline hard affine fits, initial_labels seeds the partition only.
+        Recompute all parameters before resuming the ordinary structural search.
+        """
         if (isinstance(birth_diagnostic_limit, bool)
                 or not isinstance(birth_diagnostic_limit, Integral)
                 or birth_diagnostic_limit < 0):
             raise ValueError('birth_diagnostic_limit must be a nonnegative integer')
         values, coordinates = self._inputs(X, grid, batch=True)
         inference = self._config.inference
+        if initial_labels is not None and inference.schedule not in (None, 'offline'):
+            raise ValueError('initial_labels requires offline inference')
         if birth_diagnostic_limit and inference.schedule not in (None, 'offline'):
             raise ValueError('Birth diagnostics currently require offline inference')
         if inference.classify:
@@ -110,7 +116,8 @@ class HDPGPC:
         self._failed = False
         try:
             if self._mode == 'offline':
-                backend.offline.fit(coordinates, values, it_limit=inference.it_limit, warp=inference.warp)
+                backend.offline.fit(coordinates, values, it_limit=inference.it_limit,
+                                    warp=inference.warp, initial_labels=initial_labels)
             else:
                 if backend.reduce_outputs:
                     # Select once on the fit batch, then keep the same channels

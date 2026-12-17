@@ -10,7 +10,8 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
-from hdpgpc.emissions import KoopmanAutoencoder, estimate_linear_prediction_observation
+from hdpgpc import HDPGPC
+from hdpgpc.emissions import GaussianProcessEmission, KoopmanAutoencoder, estimate_linear_prediction_observation
 from hdpgpc.emissions._koopman import _feedback
 from hdpgpc.experiments import calms21, cas_colon, records, _image_sequences
 from hdpgpc.experiments._runs import ExperimentRun, experiment_settings
@@ -59,6 +60,75 @@ class KoopmanTests(unittest.TestCase):
             post = np.mean((h - step.posterior_means)**2)
             np.testing.assert_allclose(step.losses[0], [rec + .7*pred + .2*post, rec, pred, post])
             self.assertEqual(step.best_iteration, np.argmin(step.losses[:, 0]))
+
+    def test_partition_default_and_fresh_control(self):
+        trainer = KoopmanAutoencoder(self.x, self.grid, components=2, epochs=5)
+        calls = []
+        fit = HDPGPC.fit
+        def observe(model, *args, **kwargs):
+            result = fit(model, *args, **kwargs)
+            calls.append((kwargs.get('initial_labels'), result.labels_))
+            return result
+        with patch.object(HDPGPC, 'fit', observe):
+            updated = trainer.fit(self.build, rounds=2)
+            self.assertIsNone(calls[0][0])
+            self.assertGreater(len(calls), 1)
+            for i, (seed, _) in enumerate(calls[1:]):
+                np.testing.assert_array_equal(seed, calls[i][1])
+                np.testing.assert_array_equal(seed, updated.steps[i].labels)
+                self.assertGreater(updated.steps[i].refit_iterations, 0)
+            calls.clear()
+            trainer.fit(self.build, rounds=1, initialization='fresh')
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(all(seed is None for seed, _ in calls))
+        with self.assertRaisesRegex(ValueError, 'initialization'):
+            trainer.fit(self.build, initialization='invalid')
+
+    def test_partition_rebuilds_each_cluster_from_new_priors_before_search(self):
+        # A returning cluster and a hole in the label space exercise both clocks
+        # and distinguish actual assignments from equal-duration initialization.
+        trainer = KoopmanAutoencoder(self.x, self.grid, components=2)
+        decoder = trainer.initial_observation
+        initial = np.repeat([8, 3, 8], [12, 14, 16])
+        dense = (initial == 8).astype(int)
+        fit_emission = GaussianProcessEmission.full_pass_weighted
+        for strategy, clock in [('legacy', 'physical-clock'), ('split_merge', 'cluster-clock-jump')]:
+            self.args.offline_strategy = strategy
+            self.args.dynamics_clock = clock
+            seen = []
+            def capture(gp, x, y, resp, *args, **kwargs):
+                if len(seen) < 2:
+                    self.assertEqual(len(gp.indexes), 0)
+                    self.assertEqual(len(gp.f_star_sm), 1)
+                    np.testing.assert_allclose(gp.C[-1], decoder.C)
+                    np.testing.assert_allclose(gp.Sigma[-1], .3 * decoder.Sigma)
+                    np.testing.assert_allclose(gp.A[-1], np.eye(2))
+                    np.testing.assert_allclose(gp.b[-1], 0.)
+                    seen.append(resp.detach().cpu().numpy().copy())
+                return fit_emission(gp, x, y, resp, *args, **kwargs)
+            with self.subTest(strategy=strategy), patch.object(GaussianProcessEmission,
+                                                               'full_pass_weighted', capture):
+                model = HDPGPC(self.build(decoder)).fit(self.x, grid=self.grid, initial_labels=initial)
+                np.testing.assert_array_equal(np.array(seen).T, np.eye(2)[dense])
+                np.testing.assert_array_equal(initial, np.repeat([8, 3, 8], [12, 14, 16]))
+                self.assertTrue(model._backend.train_elbo)
+                final = model._backend.resp_last
+                np.testing.assert_array_equal(final.argmax(1), model.labels_)
+                np.testing.assert_array_equal(model._backend.transStateCount_last,
+                                              final[:-1].T @ final[1:])
+
+    def test_ordered_seed_and_invalid_paths(self):
+        trainer = KoopmanAutoencoder(self.x, self.grid, components=2)
+        self.args.transition_topology = 'left_to_right'
+        self.args.ordered_hdp_solver = 'row_ratio'
+        config = self.build(trainer.initial_observation)
+        for invalid in (np.arange(41), np.zeros(42, dtype=float), np.full(42, -1),
+                        np.arange(42) % 2, np.arange(42), np.zeros((42, 1), dtype=int)):
+            with self.assertRaisesRegex(ValueError, 'initial_labels'):
+                HDPGPC(config).fit(self.x, grid=self.grid, initial_labels=invalid)
+        model = HDPGPC(config).fit(self.x, grid=self.grid, initial_labels=np.repeat([0, 1], [9, 33]))
+        self.assertTrue(np.all(np.diff(model.labels_) >= 0))
+        self.assertGreater(model.split_merge_convergence_['iteration'], 0)
 
     def test_feedback_handles_returns_and_weak_clusters(self):
         labels = np.array([0, 0, 1, 1, 0, 0, 0, 1])
@@ -162,6 +232,8 @@ class KoopmanTests(unittest.TestCase):
             self.assertEqual(execute(run)['status'], 'ok')
             history = json.loads((run.path/'koopman_history.json').read_text())
             self.assertEqual(len(history['koopman_history']), 1)
+            self.assertEqual(history['koopman_initialization'], 'partition')
+            self.assertEqual(history['koopman_history'][0]['refit_iterations'], 1)
             with (np.load(run.path/'koopman_calibration.npz') as data,
                   np.load(run.path/'observation_calibration.npz') as decoder):
                 np.testing.assert_allclose(decoder['C'], data['C'])

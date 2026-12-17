@@ -22,6 +22,46 @@ def from_labels(labels, count, reference):
     return states, hard_pairs(states)
 
 
+def prepare_partition(owner, labels, n_rows):
+    """Allocate fresh affine prior slots for an offline hard partition.
+
+    Only the path comes from the earlier fit. All additional components are
+    copies of an unused prior from the *new* model, before any filtering.
+    """
+    import numpy as np
+    from ..model._clusters import synchronize_cluster_slots
+
+    if (owner.T or not owner.hard_assignments or owner.n_outputs != 1
+            or getattr(owner, 'fixed_observation_model', None) is None):
+        raise ValueError('initial_labels requires a fresh hard-assignment affine model')
+    if isinstance(labels, torch.Tensor):
+        labels = labels.detach().cpu().numpy()
+    labels = np.asarray(labels)
+    if (labels.shape != (n_rows,) or n_rows == 0 or labels.dtype.kind not in 'iu'
+            or np.any(labels < 0)):
+        raise ValueError('initial_labels must contain one nonnegative integer per observation')
+    # Remove unoccupied slots while preserving the original ordering of states.
+    ids, dense = np.unique(labels, return_inverse=True)
+    count = len(ids)
+    if owner.max_models is not None and count > owner.max_models:
+        raise ValueError('initial_labels exceeds max_models')
+    if owner.transition_topology == 'left_to_right' and np.any(np.diff(dense) < 0):
+        raise ValueError('initial_labels must be nondecreasing for left_to_right')
+
+    if count != owner.M:
+        sources = list(range(min(count, owner.M))) + [0] * max(0, count - owner.M)
+        models = owner.gpmodels[0]
+        slots = models[:count] + [owner.gpmodel_deepcopy(models[0]) for _ in range(count - owner.M)]
+        owner.gpmodels = [slots]
+        owner.M = count
+        synchronize_cluster_slots(owner, sources, owner.gpmodels)
+    # No reference index from a different decoder may influence this fit.
+    owner.f_ind_old = owner.f_ind_old.new_full((count,), -1)
+    if owner.progress:
+        print(f'Initializing from {count} clusters. Rebuilding LDS and HDP parameters.', flush=True)
+    return dense
+
+
 def from_log_marginals(owner, log_states, log_pairs=None, *, hard=None):
     """Harden one sequence or retain the existing coherent soft marginals."""
     hard = getattr(owner, 'hard_assignments', True) if hard is None else hard

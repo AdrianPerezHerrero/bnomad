@@ -421,7 +421,7 @@ def _family_moves(state, *, path_cache=None):
         yield description, proposed, proposed_pair, sources
 
 
-def fit(self, x_trains, y_trains, it_limit=None, warp=False):
+def fit(self, x_trains, y_trains, it_limit=None, warp=False, *, initial_labels=None):
     """Separate offline optimizer; preserve the public state/score/plot layouts."""
     state = copy(self)
     ordered = _topology.enabled(state)
@@ -448,7 +448,9 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False):
     state._flow_offline_posteriors = {}
     state._dtw_offline_references = {}
     state.M = min(state.M, state.T, state.max_models or state.T)
-    labels = torch.arange(state.T, device=state.device) * state.M // state.T
+    labels = initial_labels
+    if labels is None:
+        labels = torch.arange(state.T, device=state.device) * state.M // state.T
     resp, pair = from_labels(labels, state.M, state._split_merge_y)
     state.resp_last, state.respPair_last = resp, pair
     state.q_last = resp.new_zeros((state.T, state.M, state.n_outputs))

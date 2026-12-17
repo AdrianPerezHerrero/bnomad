@@ -55,9 +55,30 @@ change after training. Each accepted update costs one additional full fit.
    error. Use all sampled rows for reconstruction and posterior agreement.
 4. Keep the lowest finite loss from this round, including its initial basis.
    After an improvement, recompute the decoder and diagonal residual noise,
-   apply the requested Sigma multiplier once and refit from scratch.
-   Cluster IDs are local to each fit. The returned model and decoder always
-   refer to the same basis.
+   apply the requested Sigma multiplier once and rebuild bnomad in the new
+   coordinates. By default, only the previous hard assignment of each row
+   initializes the next fit. The returned model and decoder always refer to
+   the same basis.
+
+### What survives an encoder update
+
+The first fit uses ordinary initialization. After an accepted encoder update,
+`--koopman-initialization partition` reconstructs the state indicators and
+adjacent transition pairs from the previous path. Each occupied state starts
+from the **new** decoder and the configured priors. Both offline strategies
+recompute the HDP weights, emission scores, transition parameters, latent
+trajectories and representative samples. No posterior or optimization history
+is transferred between fits.
+
+The partition is a starting point. The selected optimizer can still move
+boundaries, reassign observations and change the number of clusters under
+its normal proposal, topology and cluster limits. With `left_to_right`, the
+path must remain nondecreasing. Cluster IDs can change during search.
+
+Use `--koopman-initialization fresh` to restart the search after every
+accepted update. In Python, set `trainer.fit(build_config, initialization="fresh")`.
+Both choices require a new fit. Starting from the previous partition may
+reduce iterations, but can also lead to a different local optimum.
 
 Let \(X\) be the centered calibration matrix, \(W\) its whitening map, and
 \(Q\) a matrix with orthonormal columns. The raw codes are \(H=XWQ\).
@@ -81,6 +102,7 @@ exact Koopman invariant subspace.
 
 | Control | Effect |
 | --- | --- |
+| `--koopman-initialization partition` (default) | Start each refit with the previous assignments. Choose `fresh` for the original initialization. |
 | `--koopman-feedback lds` (default) | Use the fitted \(A_k,b_k\) directly. Intercepts are zero unless constant input is enabled. |
 | `--koopman-feedback profiled` | Refit a separate ridge predictor on each inferred regime at each encoder step. Weight by pair count. The intercept, if enabled, is unpenalized. The auxiliary matrices never replace bnomad's operators. |
 | `--prediction-weight 1`, `--posterior-weight 0.1` | Set \(\lambda\) and \(\eta\). Zero posterior weight isolates the prediction term alongside reconstruction. Both zero give the frozen control. |
@@ -125,6 +147,12 @@ holds the actual noise prior. A fixed affine decoder requires CPU inference,
 one vector output, and no warping. This procedure requires hard offline
 assignments and learned per-cluster transitions.
 
+The underlying `HDPGPC(config).fit(x, grid=grid, initial_labels=previous_path)`
+also accepts a partition for an unwarped offline hard affine fit. Supply one
+nonnegative integer per observation. Unoccupied slots are removed. Omitting
+the argument preserves ordinary initialization. The Koopman loop always
+obtains the path from the previous fit on the same ordered observations.
+
 The encoder uses adjacent, regularly spaced, same-regime pairs with all
 three clocks. bnomad retains the selected clock for its own filtering,
 smoothing and parameter updates. Pass `times=` and `segment_ids=` to
@@ -136,8 +164,11 @@ from an offline fit on the full sequence.
 ## Evidence saved per run
 
 The normal config, observation calibration, assignments, plots and metrics
-describe the last refit. `koopman_history.json` reports stopping, eligible pair
-counts, skipped regimes, losses and in-sample reconstruction. In
+describe the last refit. `koopman_history.json` reports initialization, stopping,
+eligible pair counts, skipped regimes, losses and in-sample reconstruction.
+Each round records the incoming cluster count, `refit_iterations` and
+`refit_clusters`. Both refit fields are zero if the encoder update was rejected.
+In
 `koopman_calibration.npz`, `encoder`, `codes`, `C`, `offset` and
 `Sigma_unscaled` describe the final calibration. Each `round_N_` group records
 the incoming encoder, partition, operators, process covariances, smoothed
