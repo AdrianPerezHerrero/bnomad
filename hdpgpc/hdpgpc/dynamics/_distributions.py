@@ -1,11 +1,43 @@
 """Conjugate distributions for LDS parameter updates; native pickle paths."""
 
+import warnings
+
 import numpy as np
 import torch
 
 
+_JITTER_LADDER = (1e-8, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2)
+
+
 def _spd_cholesky(matrix):
-    return torch.linalg.cholesky(0.5 * (matrix + matrix.T))
+    """Cholesky factor of the symmetric part of ``matrix``.
+
+    The plain factorization runs first, so every matrix that factors keeps its exact
+    previous factor. Extreme prior scales (for example sigma/gamma = 1e5 on MIT-BIH)
+    can leave an LDS posterior scale numerically indefinite; the factor is then
+    retried with a diagonal jitter that grows relative to the matrix scale, as for
+    the emission covariances.
+    """
+    matrix = 0.5 * (matrix + matrix.T)
+    try:
+        return torch.linalg.cholesky(matrix)
+    except torch.linalg.LinAlgError as error:
+        last_error = error
+    eye = torch.eye(matrix.shape[0], dtype=matrix.dtype, device=matrix.device)
+    scale = torch.maximum(torch.diagonal(matrix).abs().mean(), matrix.abs().amax())
+    scale = scale.clamp_min(torch.finfo(matrix.dtype).eps)
+    for relative_jitter in _JITTER_LADDER:
+        try:
+            factor = torch.linalg.cholesky(matrix + relative_jitter * scale * eye)
+        except torch.linalg.LinAlgError as error:
+            last_error = error
+            continue
+        warnings.warn('Cholesky of an LDS parameter matrix recovered with relative jitter '
+                      f'{relative_jitter:.0e}', RuntimeWarning, stacklevel=2)
+        return factor
+    raise torch.linalg.LinAlgError(
+        'Cholesky failed for an LDS parameter matrix after relative jitter up to '
+        f'{_JITTER_LADDER[-1]:.0e}; the matrix may be indefinite or non-finite') from last_error
 
 
 def _logdet_cholesky(chol):
