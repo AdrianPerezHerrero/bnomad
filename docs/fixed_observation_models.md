@@ -71,10 +71,6 @@ encoder output. The script reports their numerical agreement on calibration
 beats. The final latent state may differ from that output because of the
 dynamic prior.
 
-The [switching affine Koopman autoencoder](koopman_autoencoder.md) uses this
-same decoder interface. It updates the encoder between offline fits using the
-inferred regimes, dynamics and smoothed states.
-
 The helper sets a latent grid of component indices, a fixed C, and learned
 per-cluster A/Gamma. It requires one output, CPU inference, a fixed GP kernel,
 and no alignment warp. The serialized configuration contains the arrays and
@@ -135,3 +131,10 @@ adapter must include decoder predictive uncertainty as well as observation
 noise. The current conjugate LDS fitter accepts only the exact affine class;
 it rejects other models instead of scoring an encoder reconstruction as if it
 were a likelihood.
+
+## Learning the affine representation during inference
+
+Use the [Koopman emission](koopman_autoencoder.md) to update a common affine
+encoder and decoder from smoothed state moments during inference. The synthetic
+image runner accepts `--representation koopman` with `--components`,
+`--koopman-rank` and `--koopman-steps`.

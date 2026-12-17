@@ -1,12 +1,13 @@
 """Reconstructive, linearly predictive calibration for fixed affine emissions."""
 
 from dataclasses import dataclass
+from numbers import Integral
 
 import numpy as np
 import torch
 
 from ._fixed_observation import AffineGaussianObservation
-from ._predictive_basis import prepare_space, optimize_basis
+from ._temporal import calibration_pairs
 
 
 @dataclass(frozen=True)
@@ -76,23 +77,57 @@ def estimate_linear_prediction_observation(observations, grid, *, components=10,
     fixed observation helper preserves exact affine Gaussian LDS inference.
     Its likelihood encoder generally differs from these raw calibration codes.
     """
-    space = prepare_space(observations, grid, components=components, max_samples=max_samples,
-        epochs=epochs, learning_rate=learning_rate, prediction_weight=prediction_weight,
-        prediction_ridge=prediction_ridge, whitening_components=whitening_components,
-        rank_tolerance=rank_tolerance, sampling=sampling, random_state=random_state, lag=lag,
-        times=times, segment_ids=segment_ids, noise_floor=noise_floor)
-    values, coordinates, mean = space.values, space.coordinates, space.mean
-    indices, pairs, durations = space.indices, space.pairs, space.durations
-    whitening, decoder_basis = space.whitening, space.decoder_basis
-    dimension, white_dim = space.dimension, len(space.scales)
-    centered = values[indices] - mean
+    values = np.asarray(observations, dtype=np.float64)
+    if values.ndim == 3 and values.shape[-1] == 1:
+        values = values[..., 0]
+    coordinates = np.asarray(grid, dtype=np.float64)
+    if coordinates.ndim == 1:
+        coordinates = coordinates[:, None]
+    if (values.ndim != 2 or len(values) < 2 or values.shape[1] < 2
+            or coordinates.shape != (values.shape[1], 1)
+            or not np.isfinite(values).all() or not np.isfinite(coordinates).all()):
+        raise ValueError('Linear prediction calibration requires finite ordered rows, one output and a matching grid')
+    for name, value, minimum in (('components', components, 1), ('max_samples', max_samples, 2),
+                                  ('epochs', epochs, 1), ('lag', lag, 1)):
+        if isinstance(value, bool) or not isinstance(value, Integral) or value < minimum:
+            raise ValueError(f'{name} must be an integer >= {minimum}')
+    if components > values.shape[1] or lag >= len(values):
+        raise ValueError('Components cannot exceed observation dimension; lag must be smaller than row count')
+    if whitening_components is not None and (
+            isinstance(whitening_components, bool) or not isinstance(whitening_components, Integral)
+            or whitening_components < components):
+        raise ValueError('whitening_components must be None or an integer >= components')
+    if sampling not in ('uniform', 'prefix'):
+        raise ValueError('Calibration sampling must be uniform or prefix')
+    if not np.isfinite(prediction_weight) or prediction_weight < 0:
+        raise ValueError('prediction_weight must be finite and nonnegative')
+    if any(not np.isfinite(x) or x <= 0 for x in (learning_rate, prediction_ridge, noise_floor)):
+        raise ValueError('Learning rate, predictor ridge and noise floor must be finite and positive')
+    if not np.isfinite(rank_tolerance) or not 0 < rank_tolerance < 1:
+        raise ValueError('rank_tolerance must lie strictly between zero and one')
+    indices, pairs, durations = calibration_pairs(len(values), max_samples=max_samples,
+        sampling=sampling, random_state=random_state, lag=lag, times=times, segment_ids=segment_ids)
+    if not np.allclose(durations, durations[0], rtol=1e-6, atol=1e-9):
+        raise ValueError('A single calibration predictor requires constant lag duration; resample or split irregular data')
+    batch = values[indices]
+    mean = batch.mean(axis=0)
+    centered = batch - mean
+    _, singular, right = np.linalg.svd(centered, full_matrices=False)
+    rank = int(np.sum(singular > rank_tolerance * singular[0]))
+    if not rank:
+        raise ValueError('Linear prediction calibration has zero numerical covariance rank')
+    white_dim = min(rank, len(pairs), rank if whitening_components is None else int(whitening_components))
+    dimension = min(int(components), white_dim)
+    scales = singular[:white_dim] / np.sqrt(len(batch))
+    whitening = right[:white_dim].T / scales
+    decoder_basis = right[:white_dim].T * scales
     source = (values[pairs[:, 0]] - mean) @ whitening
     target = (values[pairs[:, 1]] - mean) @ whitening
     source_cov = torch.as_tensor(source.T @ source / len(pairs), dtype=torch.float64)
     target_cov = torch.as_tensor(target.T @ target / len(pairs), dtype=torch.float64)
     cross_cov = torch.as_tensor(target.T @ source / len(pairs), dtype=torch.float64)
-    variance = torch.as_tensor(space.scales ** 2, dtype=torch.float64)
-    total_variance = space.total_variance
+    variance = torch.as_tensor(scales ** 2, dtype=torch.float64)
+    total_variance = float(np.sum(singular ** 2) / len(batch))
     eye = torch.eye(dimension, dtype=torch.float64)
 
     def objective(basis):
@@ -109,9 +144,36 @@ def estimate_linear_prediction_observation(observations, grid, *, components=10,
 
     # A local RNG does not alter the model's global random state.
     baseline = torch.eye(white_dim, dimension, dtype=torch.float64)
-    basis, history, best_iteration = optimize_basis(baseline, objective,
-        epochs=epochs if prediction_weight else 0, learning_rate=learning_rate,
-        random_state=random_state)
+    with torch.no_grad():
+        initial = objective(baseline)
+    if not bool(torch.isfinite(initial).all()):
+        raise ValueError('Linear prediction calibration produced a nonfinite initial objective')
+    history = [initial.numpy().copy()]
+    best_basis, best_loss, best_iteration = baseline.clone(), float(initial[0]), 0
+    if prediction_weight > 0 and dimension < white_dim:
+        rng = np.random.default_rng(random_state)
+        raw = torch.nn.Parameter(baseline + torch.as_tensor(
+            .01 * rng.standard_normal((white_dim, dimension)), dtype=torch.float64))
+        optimizer = torch.optim.Adam([raw], lr=learning_rate)
+        for iteration in range(1, int(epochs) + 1):
+            optimizer.zero_grad()
+            basis = torch.linalg.qr(raw, mode='reduced').Q
+            losses = objective(basis)
+            if not bool(torch.isfinite(losses).all()):
+                raise ValueError('Nonfinite calibration objective; reduce learning_rate or whitening rank')
+            losses[0].backward()
+            if raw.grad is None or not bool(torch.isfinite(raw.grad).all()):
+                raise ValueError('Nonfinite calibration gradient; reduce learning_rate or whitening rank')
+            optimizer.step()
+            with torch.no_grad():
+                basis = torch.linalg.qr(raw, mode='reduced').Q
+                losses = objective(basis)
+                if not bool(torch.isfinite(losses).all()):
+                    raise ValueError('Nonfinite calibration step; reduce learning_rate or whitening rank')
+                history.append(losses.numpy().copy())
+                if float(losses[0]) < best_loss:
+                    best_basis, best_loss, best_iteration = basis.clone(), float(losses[0]), iteration
+    basis = best_basis.numpy()
     encoder = whitening @ basis
     signs = np.sign(encoder[np.abs(encoder).argmax(axis=0), np.arange(dimension)])
     encoder *= signs
@@ -127,6 +189,6 @@ def estimate_linear_prediction_observation(observations, grid, *, components=10,
                                       offset=mean, latent_covariance=np.eye(dimension))
     return LinearPredictionObservationEstimate(model=model, encoder=encoder, predictor=predictor,
         indices=indices, pair_indices=pairs, pair_durations=durations,
-        losses=np.asarray(history), best_iteration=best_iteration, numerical_rank=space.rank,
+        losses=np.asarray(history), best_iteration=best_iteration, numerical_rank=rank,
         whitening_dimension=white_dim, prediction_weight=float(prediction_weight),
         prediction_ridge=float(prediction_ridge))

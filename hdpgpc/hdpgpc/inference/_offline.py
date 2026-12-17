@@ -280,7 +280,7 @@ def _update_hdp_after_step(self, resp, respPair, M):
     return startStateCount, transStateCount, self.hdp.iid_log_transitions(M)
 
 
-def fit(self, x_trains, y_trains, it_limit=None, warp=False, *, initial_labels=None, on_birth=None):
+def fit(self, x_trains, y_trains, it_limit=None, warp=False):
     """Fit the full model (HDP, LDS and emissions) to a batch with the legacy offline schedule.
 
     Each iteration runs the local step (variational_local_terms_batch: one reallocation or
@@ -317,12 +317,9 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False, *, initial_labels=N
     # original observations for a later learning append.
     self.y_train = y_trains
     iteration = 0
-    if initial_labels is None:
-        resp = self.cond_cuda(torch.zeros((n_samples, M)))
-        resp[:, 0] = resp[:, 0] + 1.0
-        respPair = hard_pairs(resp)
-    else:
-        resp, respPair = from_labels(initial_labels, M, y_trains)
+    resp = self.cond_cuda(torch.zeros((n_samples, M)))
+    resp[:, 0] = resp[:, 0] + 1.0
+    respPair = hard_pairs(resp)
     q = self.cond_cuda(torch.zeros((n_samples, M, n_outputs)))
     q_lat = self.cond_cuda(torch.zeros((n_samples, M, n_outputs)))
     snr = self.snr_norm
@@ -334,18 +331,6 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False, *, initial_labels=N
         self.redefine_default(x_trains, y_trains, resp)
     startStateCount = None
     transStateCount = None
-    if initial_labels is not None:
-        # Seed the incumbent before the first reallocation or birth. Use the
-        # new decoder's priors and score all observations under each component.
-        snr = torch.zeros_like(q)
-        _fit_labelled_clusters(self, x_trains, y_trains, resp, q, q_lat, snr, M, fresh=True)
-        if _has_shared_terms(self):
-            self.update_shared_observation(resp)
-            _rescore_shared(self, x_trains, y_trains, q, q_lat, M)
-        self.snr_norm = self.normalize_snr(snr)
-        self.f_ind_old = _best_scoring_representers(resp, self.weight_mean(q, snr), self.f_ind_old)
-        if M > 1:
-            startStateCount, transStateCount, self.trans_A = _update_hdp_after_step(self, resp, respPair, M)
     reallocate = False
     while True:
         resp, respPair, q, q_lat, snr, end = self.refill(resp, respPair, startStateCount, transStateCount, q, q_lat,
@@ -423,9 +408,6 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False, *, initial_labels=N
         self.elbo_last = elbo_
         self.train_elbo.append(elbo_)
         self.resp_assigned.append(torch.argmax(resp, dim=1))
-        # Call only after committing the entire path and its fitted emissions.
-        if birth_accepted and on_birth is not None and on_birth(self):
-            break
         if it_limit is not None and iteration >= it_limit:
             _log(self, 'Stopping offline inference: configured iteration limit reached.')
             break
@@ -1252,12 +1234,11 @@ def classify_batch(self, x_trains, y_trains, learning=False, it_limit=None, warp
             q, q_lat, warp_computed, _ = self.compute_warp_actual_state(x_trains, y_trains, q=q, q_lat=q_lat)
 
 
-def _fit_labelled_clusters(self, x_trains, y_trains, resp, q, q_lat, snr, M, *, fresh=False):
-    """Fit each cluster on its labels, using untouched priors or resetting an existing model."""
+def _fit_labelled_clusters(self, x_trains, y_trains, resp, q, q_lat, snr, M):
+    """Fit every cluster, from a reset copy of the first emission, on its labelled observations."""
     for ld in range(self.n_outputs):
         for m in range(M):
-            gp = (self.gpmodels[ld][m] if fresh else
-                  _reset(self.gpmodel_deepcopy(self.gpmodels[0][0]), warm_start=False))
+            gp = _reset(self.gpmodel_deepcopy(self.gpmodels[0][0]), warm_start=False)
             q[:, m, ld], q_lat[:, m, ld] = gp.full_pass_weighted(x_trains, y_trains[:, :, [ld]], resp[:, m])
             snr[:, m, ld] = self.compute_snr(y_trains[:, :, ld], gp)
             self.gpmodels[ld][m] = gp

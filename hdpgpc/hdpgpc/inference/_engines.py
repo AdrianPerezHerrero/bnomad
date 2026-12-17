@@ -62,24 +62,17 @@ class OfflineInference(InferenceEngine):
 
     __slots__ = ()
 
-    def fit(self, x_trains, y_trains, it_limit=None, warp=False, *, initial_labels=None, on_birth=None):
+    def fit(self, x_trains, y_trains, it_limit=None, warp=False):
         """Run the selected offline optimizer; legacy remains the default."""
         if (getattr(self._model, 'transition_topology', 'ergodic') != 'ergodic'
                 and getattr(self._model, 'offline_strategy', 'legacy') != 'split_merge'):
             raise ValueError('Ordered topology requires the constrained split_merge proposal adapter')
-        options = {}
-        if on_birth is not None:
-            options['on_birth'] = on_birth
-        if initial_labels is not None:
-            from ._assignments import prepare_partition
-            if warp:
-                raise ValueError('initial_labels requires unwarped affine observations')
-            options['initial_labels'] = prepare_partition(self._model, initial_labels, len(y_trains))
         if getattr(self._model, 'offline_strategy', 'legacy') == 'split_merge':
-            from . import _split_merge as strategy
-        else:
-            from . import _offline as strategy
-        return strategy.fit(self._model, x_trains, y_trains, it_limit, warp, **options)
+            from . import _split_merge
+            return _split_merge.fit(self._model, x_trains, y_trains, it_limit, warp)
+        from . import _offline
+
+        return _offline.fit(self._model, x_trains, y_trains, it_limit, warp)
 
     def variational_local_terms_batch(self, M, x_trains, y_trains, y_trains_w, transTheta, startTheta, resp, respPair, q, q_lat, snr, reallocate):
         """Run the existing variational_local_terms_batch schedule on the bound owner."""

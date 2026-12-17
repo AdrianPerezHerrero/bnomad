@@ -17,11 +17,11 @@ from ..datasets import generate_switching_lds_images, load_switching_lds_images
 from ..diagnostics import (model_latent_trajectories, plot_latent_trajectories,
                            plot_image_clustering_summary)
 from ..emissions import AffineGaussianObservation, estimate_pca_observation
-from . import _koopman
 from ._arguments import inference_config, numerical_config
 from ._arguments import add_common_arguments, validate_common, validate_affine, lds_update, NOISE_MODES
 from ._runs import (ExperimentRun, experiment_settings, save_results, append_summary,
                     log_configuration, source_digest, write_json)
+from . import _koopman
 
 
 def build_parser(description=None):
@@ -45,19 +45,17 @@ def build_parser(description=None):
     parser.add_argument('--input', type=Path, help='Saved generator dataset.npz; otherwise generate in memory.')
     parser.add_argument('--output-dir', type=Path, default=Path('agents/synthetic_lds_clustering_runs'))
     parser.add_argument('--representation', choices=('oracle', 'pca', 'koopman'), default='oracle',
-                        help='Known decoder, PCA or an alternating affine Koopman autoencoder.')
-    _koopman.add_koopman_arguments(parser)
-    parser.add_argument('--epochs', type=int, default=50, help='Encoder steps per Koopman round.')
-    parser.add_argument('--learning-rate', type=float, default=.01)
+                        help='Known decoder, frozen PCA or a shared affine Koopman autoencoder learned inside inference.')
+    _koopman.add_arguments(parser)
     parser.add_argument('--components', type=int,
-                        help='Latent width. Defaults to 5 for Koopman and the generator dimension for PCA.')
+                        help='PCA or Koopman components; default matches the saved/generated dimension (6 for fields/tissue, 4 for dynamics_only).')
     parser.add_argument('--calibration-samples', type=int, default=400)
     parser.add_argument('--calibration-sampling', choices=('uniform', 'prefix'), default='uniform')
-    parser.add_argument('--noise-floor', type=float, default=1e-8, help='Residual variance floor for learned projections.')
+    parser.add_argument('--noise-floor', type=float, default=1e-8, help='PCA residual variance floor.')
     parser.add_argument('--sigma-prior', type=float, default=DEFAULT_SIGMA_PRIOR, help='Multiplier of known/calibrated observation covariance.')
     parser.add_argument('--gamma-prior', type=float, default=DEFAULT_GAMMA_PRIOR,
                         help='Initial per-coordinate process variance (default: 0.1).')
-    parser.add_argument('--sigma-mode', choices=NOISE_MODES, default='fixed')
+    parser.add_argument('--sigma-mode', choices=NOISE_MODES, default=None)
     parser.add_argument('--a-mode', choices=('cluster', 'fixed'), default='cluster',
                         help='Learn cluster A, or fix A=0 for an independence control.')
     parser.add_argument('--gamma-mode', choices=('cluster', 'fixed'), default='cluster',
@@ -105,24 +103,28 @@ def make_config(args, decoder, gamma):
         inference=inference_config(args, schedule='offline', warp=False),
         multi_output=MultiOutputConfig(n_outputs=1, share_gp=True, use_snr=False),
         numerics=numerical_config(args))
+    sigma_mode = args.sigma_mode or ('shared_diagonal' if args.representation == 'koopman' else 'fixed')
     config = with_fixed_observation_model(config, decoder,
-                                         sigma_policy=NoisePolicyConfig(mode=args.sigma_mode))
+                                         sigma_policy=NoisePolicyConfig(mode=sigma_mode))
     dynamics = replace(config.dynamics, Gamma_policy=NoisePolicyConfig(mode=args.gamma_mode))
     if args.a_mode == 'fixed':
         dynamics = replace(dynamics, A_policy=MatrixPolicyConfig(
             mode='fixed', value=np.zeros((decoder.latent_dim, decoder.latent_dim))))
-    return replace(config, dynamics=dynamics)
+    config = replace(config, dynamics=dynamics)
+    return _koopman.configure(config, decoder, args) if args.representation == 'koopman' else config
 
 
 def _validate(args):
+    if args.sigma_mode is None:
+        args.sigma_mode = 'shared_diagonal' if args.representation == 'koopman' else 'fixed'
+    if args.representation == 'koopman':
+        _koopman.validate(args)
+    elif hasattr(args, 'koopman_steps') or hasattr(args, 'koopman_rank'):
+        raise ValueError('Koopman options require --representation koopman')
     validate_common(args)
     validate_affine(args)
     if args.schedule != 'offline':
         raise ValueError('Synthetic image trajectory reports require offline inference')
-    if args.representation == 'koopman':
-        _koopman.validate_koopman(args)
-        if args.gamma_prior is None:
-            raise ValueError('Supply --gamma-prior for Koopman. Truth-informed calibration is disabled.')
     if args.gamma_mode == 'fixed' and args.a_mode != 'fixed':
         raise ValueError('The current affine path requires --a-mode fixed when --gamma-mode fixed')
     if (args.normalize_samples or args.birth_plots or args.warp_plots):
@@ -141,7 +143,7 @@ def _state_comparison(model, data, indices, decoder, paths, representation):
     """Evaluate states in true coordinates, using only MAP-owned retained states.
 
     Truth is used for diagnostics only; it never selects assignments or moves.
-    Learned representations are projected into the true subspace for an interpretable error.
+    PCA states are projected into the true subspace for an interpretable error.
     Exact parameter errors are reported only for the identical oracle basis.
     """
     inferred = np.full((len(indices), data.states.shape[1]), np.nan)
@@ -173,7 +175,7 @@ def _state_comparison(model, data, indices, decoder, paths, representation):
                   latent_rmse=float(np.sqrt(np.mean((inferred[available]-truth[available])**2))) if available.any() else None,
                   zero_state_rmse=float(np.sqrt(np.mean(truth[available]**2))) if available.any() else None,
                   parameter_comparisons=parameters,
-                  note='Smoothed in-sample states; majority mapping is diagnostic. State errors use projection into true coordinates.')
+                  note='Smoothed in-sample states; majority mapping is diagnostic. PCA errors use projection into true coordinates.')
     return inferred, scores
 
 
@@ -211,12 +213,12 @@ def run_synthetic_clustering(args):
                 shuffle=args.shuffle, dynamics_step='successive observations assigned to each cluster',
                 observation='Exact fixed affine Gaussian; no GP fit and no 1D image warp',
                 evaluation='In-sample clustering; truth is used only by metrics/plots except explicitly oracle C/noise calibration')
-            if args.representation == 'koopman':
-                trainer = _koopman.prepare_koopman(values, data.grid, args)
-                decoder = trainer.initial_observation
-                metadata.update(calibration_fit_rows=trainer.indices, dynamics_step=args.dynamics_clock)
-            elif args.representation == 'oracle':
+            if args.representation == 'oracle':
                 decoder = data.observation_model()
+            elif args.representation == 'koopman':
+                decoder = _koopman.initialize(values, data.grid, args, args.components or data.C.shape[1])
+                metadata.update(observation='Shared affine Koopman, learned during inference',
+                                calibration_fit_rows=decoder.indices, dynamics_step=args.dynamics_clock)
             else:
                 estimate = estimate_pca_observation(values, data.grid,
                     components=args.components if args.components is not None else data.C.shape[1],
@@ -230,17 +232,15 @@ def run_synthetic_clustering(args):
             # In PCA coordinates a scalar process variance changes scale. Use
             # the true covariance projected into that basis as a calibration
             # control, or the practitioner's explicit absolute variance.
-            gamma = args.gamma_prior
-            if gamma is None:
-                transform = np.linalg.pinv(decoder.C) @ data.C
-                gamma = float(np.mean([np.trace(transform @ g @ transform.T) / decoder.latent_dim
-                                       for g in data.Gamma]))
+            transform = np.linalg.pinv(decoder.C) @ data.C
+            calibration_gamma = np.mean([np.trace(transform @ g @ transform.T) / decoder.latent_dim
+                                         for g in data.Gamma])
+            gamma = float(calibration_gamma if args.gamma_prior is None else args.gamma_prior)
             metadata.update(gamma_prior=gamma, gamma_prior_source=(
                 'truth-informed mean variance in decoder coordinates' if args.gamma_prior is None else 'explicit'),
                 sigma_prior_multiplier=args.sigma_prior,
                 sigma_prior_diagonal_mean=float(np.diag(decoder.Sigma).mean()),
-                source_state_matches_cluster_convention=(data.state_mode == 'per_regime'
-                    and not args.shuffle and args.dynamics_clock == 'cluster-clock'))
+                source_state_matches_cluster_convention=data.state_mode == 'per_regime' and not args.shuffle)
             from copy import copy
             from ._prior_screen import screen_experiment
             screen_args = copy(args)
@@ -252,19 +252,7 @@ def run_synthetic_clustering(args):
             if screened is not None:
                 append_summary(args.output_dir, screened)
                 return screened
-            calibration_encoder = None
-            if args.representation == 'koopman':
-                def build(observation):
-                    scaled = replace(observation, Sigma=observation.Sigma * args.sigma_prior)
-                    return make_config(args, scaled, gamma)
-                fit, codes, feedback = _koopman.fit_koopman(trainer, values, build, args, run)
-                model, config = fit.model, fit.model.config
-                decoder = replace(fit.observation, Sigma=config.observation.Sigma_policy.value)
-                calibration_encoder = fit.encoder
-                metadata.update(feedback, sigma_prior_diagonal_mean=config.emission.ini_sigma)
-            else:
-                config = make_config(args, decoder, gamma)
-                codes = (values[:, :, 0]-decoder.offset) @ np.linalg.pinv(decoder.C).T
+            config = make_config(args, decoder, gamma)
             config.validate(for_build=True)
             (run.path / 'config.yaml').write_text(config.to_yaml(), encoding='utf-8')
             np.savez_compressed(run.path / 'observation_calibration.npz', **decoder.state_dict())
@@ -285,8 +273,12 @@ def run_synthetic_clustering(args):
                 if data.state_mode != 'per_regime':
                     print('The generated global switching state differs from the model\'s resumed cluster states.')
             log_configuration(config, args, source=metadata['gamma_prior_source'])
-            if args.representation != 'koopman':
-                model = HDPGPC(config).fit(values, grid=data.grid)
+            model = HDPGPC(config).fit(values, grid=data.grid)
+            encoder = None
+            if args.representation == 'koopman':
+                decoder, encoder, codes = _koopman.save_fit(model, values, run.path, metadata)
+            else:
+                codes = (values[:, :, 0]-decoder.offset) @ np.linalg.pinv(decoder.C).T
             trajectories = model_latent_trajectories(model)
             inferred, comparison = _state_comparison(model, data, indices, decoder, trajectories, args.representation)
             write_json(run.path / 'ground_truth_comparison.json', comparison)
@@ -299,8 +291,7 @@ def run_synthetic_clustering(args):
                 return plot_image_clustering_summary(fitted, observations, annotations,
                     image_shape=data.images.shape[1:], times=np.arange(len(values)),
                     frames_per_cluster=args.frames_per_cluster, trajectories=trajectories,
-                    representation_name=args.representation.capitalize(), random_state=args.seed,
-                    calibration_encoder=calibration_encoder,
+                    calibration_encoder=encoder, representation_name=args.representation.capitalize(), random_state=args.seed,
                     time_label='Fit row', time_unit='', reference_title='True dynamical regimes (evaluation only)',
                     image_limits=(min(0., float(values.min())), max(1., float(values.max()))), **kwargs)
             def extra_figures():

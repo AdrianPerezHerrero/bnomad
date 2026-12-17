@@ -92,6 +92,8 @@ class ObservationConfig:
     affine grids but learns the intercept, rectangular C and diagonal Sigma.
     Factor-analysis policies can pair shared C/shared_diagonal Sigma while
     retaining cluster-specific intercepts (conjugate_batch, sequential online).
+    The koopman family shares the intercept too and constrains the posterior
+    loading mean to a learned orthonormal projection in a whitened basis.
     """
     scope: Literal['cluster', 'shared', 'fixed'] = 'cluster'
     C: ndarray | None = None
@@ -108,9 +110,12 @@ class ObservationConfig:
     fixed_offset: ndarray | None = None
     fixed_latent_covariance: ndarray | None = None
     # Factor analysis learns the affine decoder rather than freezing it.
-    family: Literal['linear', 'factor_analysis'] = 'linear'
+    family: Literal['linear', 'factor_analysis', 'koopman'] = 'linear'
     factor_mean_precision: float = 1.0
     factor_loading_precision: float = 1.0
+    # Fixed unwhitening basis. The learned rotation belongs to the fitted policy.
+    koopman_basis: ndarray | None = None
+    koopman_steps: int = 5
 
 
 @dataclass(frozen=True)
@@ -288,6 +293,7 @@ NON_CONSTRUCTOR = {'alignment': {'policy', 'flow_inducing', 'flow_features',
                    'numerics': {'seed', 'num_threads', 'dtype', 'deterministic'},
                    'observation': {'C_policy', 'Sigma_policy',
                                    'family', 'factor_mean_precision', 'factor_loading_precision',
+                                   'koopman_basis', 'koopman_steps',
                                    'pca_grid', 'pca_mean', 'pca_variances',
                                    'fixed_grid', 'fixed_offset', 'fixed_latent_covariance'},
                    'dynamics': {'A_policy', 'Gamma_policy'}}
@@ -363,6 +369,8 @@ class HDPGPCConfig:
                            or (f.name == 'ordered_hdp_solver' and self.inference.ordered_hdp_solver == 'quadrature')
                            or (f.name == 'proposal_family_weights' and tuple(self.inference.proposal_family_weights) == (1.,1.,1.))
                            or (f.name == 'birth_lds_kl_exponent' and self.inference.birth_lds_kl_exponent == 1.0)))
+                       and not (name == 'observation' and self.observation.family != 'koopman'
+                                and f.name in ('koopman_basis', 'koopman_steps'))
                        and not (name == 'dynamics' and (
                            (f.name == 'clock' and self.dynamics.clock == 'cluster-clock')
                            or (f.name == 'constant_input' and not self.dynamics.constant_input)

@@ -33,6 +33,27 @@ def estimate_pca_observation(observations, grid, *, components, max_beats=256,
     The residual covariance is diagonal, with a scalar residual variance floor.
     No clustering labels or LDS posteriors are used in this independent pilot.
     """
+    coordinates, indices, mean, centered, singular, decoder = _calibration_svd(
+        observations, grid, components, max_beats, random_state, sampling, noise_floor)
+    count = len(indices)
+    scores = centered @ decoder
+    variances = np.maximum(singular[:components] ** 2 / (count - 1), noise_floor)
+    residual = centered - scores @ decoder.T
+    residual_variance = np.maximum(residual.var(axis=0, ddof=1), noise_floor)
+    total = float(np.sum(singular ** 2))
+    ratio = float(np.sum(singular[:components] ** 2) / total) if total > 0 else 0.0
+    return PCAObservationEstimate(
+        mean=mean.copy(), components=decoder,
+        latent_variances=variances,
+        residual_covariance=np.diag(residual_variance),
+        grid=coordinates.copy(), beat_indices=tuple(int(i) for i in indices),
+        explained_variance_ratio=ratio,
+    )
+
+
+def _calibration_svd(observations, grid, components, max_beats, random_state,
+                     sampling, noise_floor, *, full_rank=False):
+    """Deterministic calibration rows and signed right singular vectors."""
     values = np.asarray(observations, dtype=np.float64)
     if values.ndim == 3 and values.shape[2] == 1:
         values = values[:, :, 0]
@@ -43,7 +64,7 @@ def estimate_pca_observation(observations, grid, *, components, max_beats=256,
             or not np.isfinite(values).all() or not np.isfinite(coordinates).all()):
         raise ValueError('PCA requires finite (beats, points, one output) data and a matching grid')
     if (isinstance(components, bool) or not isinstance(components, int)
-            or components < 1 or components >= values.shape[1]):
+            or components < 1 or components > values.shape[1] or (components == values.shape[1] and not full_rank)):
         raise ValueError('components must be between 1 and points - 1')
     if isinstance(max_beats, bool) or not isinstance(max_beats, int) or max_beats < components + 1:
         raise ValueError('max_beats must contain at least components + 1 beats')
@@ -67,16 +88,4 @@ def estimate_pca_observation(observations, grid, *, components, max_beats=256,
     # Fix arbitrary SVD signs so recorded configurations are reproducible.
     signs = np.sign(decoder[np.abs(decoder).argmax(axis=0), np.arange(components)])
     decoder *= signs
-    scores = centered @ decoder
-    variances = np.maximum(singular[:components] ** 2 / (count - 1), noise_floor)
-    residual = centered - scores @ decoder.T
-    residual_variance = np.maximum(residual.var(axis=0, ddof=1), noise_floor)
-    total = float(np.sum(singular ** 2))
-    ratio = float(np.sum(singular[:components] ** 2) / total) if total > 0 else 0.0
-    return PCAObservationEstimate(
-        mean=mean.copy(), components=decoder,
-        latent_variances=variances,
-        residual_covariance=np.diag(residual_variance),
-        grid=coordinates.copy(), beat_indices=tuple(int(i) for i in indices),
-        explained_variance_ratio=ratio,
-    )
+    return coordinates, indices, mean, centered, singular, decoder

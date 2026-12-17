@@ -89,25 +89,14 @@ class HDPGPC:
             raise ValueError(f'grid must have shape {expected} (or a shared (points, 1) grid for fit)')
         return data, coordinates
 
-    def fit(self, X, *, grid=None, birth_diagnostic_limit=0, initial_labels=None) -> HDPGPC:
-        """Fit a fresh model using the configured schedule.
-
-        For offline hard affine fits, initial_labels seeds the partition only.
-        Recompute all parameters before resuming the ordinary structural search.
-        """
-        return self._fit(X, grid=grid, birth_diagnostic_limit=birth_diagnostic_limit,
-                         initial_labels=initial_labels)
-
-    def _fit(self, X, *, grid, birth_diagnostic_limit, initial_labels, on_birth=None):
-        """Allow alternating calibration to pause after a committed offline birth."""
+    def fit(self, X, *, grid=None, birth_diagnostic_limit=0) -> HDPGPC:
+        """Fit a fresh model; honor offline or explicitly configured online order."""
         if (isinstance(birth_diagnostic_limit, bool)
                 or not isinstance(birth_diagnostic_limit, Integral)
                 or birth_diagnostic_limit < 0):
             raise ValueError('birth_diagnostic_limit must be a nonnegative integer')
         values, coordinates = self._inputs(X, grid, batch=True)
         inference = self._config.inference
-        if initial_labels is not None and inference.schedule not in (None, 'offline'):
-            raise ValueError('initial_labels requires offline inference')
         if birth_diagnostic_limit and inference.schedule not in (None, 'offline'):
             raise ValueError('Birth diagnostics currently require offline inference')
         if inference.classify:
@@ -121,9 +110,7 @@ class HDPGPC:
         self._failed = False
         try:
             if self._mode == 'offline':
-                backend.offline.fit(coordinates, values, it_limit=inference.it_limit,
-                                    warp=inference.warp, initial_labels=initial_labels,
-                                    on_birth=on_birth)
+                backend.offline.fit(coordinates, values, it_limit=inference.it_limit, warp=inference.warp)
             else:
                 if backend.reduce_outputs:
                     # Select once on the fit batch, then keep the same channels
@@ -266,6 +253,13 @@ class HDPGPC:
                 tuple({'C': _snapshot(gp.C[-1]), 'Sigma': _snapshot(gp.Sigma[-1])}
                       for gp in output) for output in backend.gpmodels)}
         owner = backend.observation_policies[0]
+        if getattr(owner, 'family', None) == 'koopman':
+            snapshot = backend.gpmodels[0][0].fixed_observation_model
+            return {'scope': 'shared', 'family': 'koopman',
+                    'C': _snapshot(owner.C), 'Sigma': _snapshot(owner.Sigma),
+                    'offset': _snapshot(snapshot.offset), 'posterior': snapshot.state_dict(),
+                    'encoder': _snapshot(owner.encoder), 'rotation': _snapshot(owner.rotation),
+                    'updates': owner.updates, 'last_gain': owner.last_gain}
         if getattr(backend, 'factor_analysis', False):
             return {'scope': 'shared', 'family': 'factor_analysis',
                     'C': _snapshot(owner.C), 'Sigma': _snapshot(owner.Sigma),

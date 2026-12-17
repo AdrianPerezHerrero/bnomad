@@ -20,7 +20,7 @@ from ._runs import (ExperimentRun, experiment_settings, save_results,
 
 
 def build_image_parser(dataset, description, defaults, *, representation):
-    if representation not in ('pca', 'autoencoder', 'sfa', 'linear_prediction', 'koopman', 'mfa'):
+    if representation not in ('pca', 'autoencoder', 'sfa', 'linear_prediction', 'mfa', 'koopman'):
         raise ValueError('Unknown image observation representation')
     selected = dict(records=['1'], components=10, calibration_samples=400,
                     sigma_prior=DEFAULT_SIGMA_PRIOR, gamma_prior=DEFAULT_GAMMA_PRIOR, sigma_mode='fixed',
@@ -30,10 +30,10 @@ def build_image_parser(dataset, description, defaults, *, representation):
                     lds_dynamics_plots=False, trajectory_plots=True)
     if representation in ('autoencoder', 'linear_prediction'):
         selected['epochs'] = 250
-    if representation == 'koopman':
-        selected.update(epochs=50, learning_rate=.01, dynamics_clock='cluster-clock-jump')
     if representation == 'mfa':
         selected.update(sigma_mode='cluster_diagonal', hard_assignments=False)
+    if representation == 'koopman':
+        selected.update(sigma_mode='shared_diagonal', c_mode='shared')
     selected.update(defaults or {})
     parser = records.build_parser(dataset, representation, description, selected)
     parser.add_argument('--image-size', nargs=2, type=int, default=(32, 32), metavar=('HEIGHT', 'WIDTH'))
@@ -50,7 +50,7 @@ def build_image_parser(dataset, description, defaults, *, representation):
         parser.add_argument('--mean-precision', type=float, default=1.)
         parser.add_argument('--loading-precision', type=float, default=1.)
     if representation == 'koopman':
-        _koopman.add_koopman_arguments(parser)
+        _koopman.add_arguments(parser)
     if representation == 'sfa':
         parser.add_argument('--sfa-lag', type=int, default=1,
                             help='Temporal lag in selected frame steps; pairs never cross segment boundaries.')
@@ -103,18 +103,20 @@ def make_config(grid, args, decoder):
         if args.a_mode != 'fixed':
             raise ValueError('Fixed Gamma with this affine decoder requires --a-mode fixed')
         dynamics = replace(dynamics, Gamma_policy=NoisePolicyConfig(mode='fixed'))
-    return replace(config, dynamics=dynamics,
-                   hdp=replace(config.hdp, hmm_switch=args.hmm_switch))
+    config = replace(config, dynamics=dynamics, hdp=replace(config.hdp, hmm_switch=args.hmm_switch))
+    return _koopman.configure(config, decoder, args) if args.representation == 'koopman' else config
 
 
 def _validate(args):
+    if args.representation == 'koopman':
+        _koopman.validate(args)
     validate_common(args)
     validate_affine(args)
     if args.schedule != 'offline':
         raise ValueError('Image trajectory reports currently require offline inference')
     if args.transition_topology == 'left_to_right' and not args.hmm_switch:
         raise ValueError('left_to_right requires --hmm-switch')
-    if args.representation not in ('pca', 'autoencoder', 'sfa', 'linear_prediction', 'koopman', 'mfa'):
+    if args.representation not in ('pca', 'autoencoder', 'sfa', 'linear_prediction', 'mfa', 'koopman'):
         raise ValueError('Unknown image observation representation')
     if args.representation == 'mfa':
         if args.shared_emission:
@@ -133,8 +135,6 @@ def _validate(args):
             raise ValueError('MFA requires --gamma-mode cluster with --dynamic or fixed with --no-dynamic')
         if args.hmm_switch and not args.dynamic and args.transition_topology == 'ergodic':
             raise ValueError('Static MFA uses independent assignments; use --dynamic --hmm-switch for HMM factors')
-    if args.representation == 'koopman':
-        _koopman.validate_koopman(args)
     if args.representation == 'linear_prediction' and (
             args.prediction_lag < 1 or args.prediction_whitening_components < args.components
             or not np.isfinite(args.prediction_rank_tolerance) or not 0 < args.prediction_rank_tolerance < 1
@@ -158,7 +158,7 @@ def _validate(args):
         raise ValueError('Image, calibration and prior controls must be finite and positive')
     if (args.normalize_samples or args.scaling != 'none' or args.unit_grid or args.max_points is not None
             or args.lds_inducing_points or args.calibrate_lds_noise_priors
-            or (args.c_mode not in (None, 'cluster', 'shared') if args.representation == 'mfa'
+            or (args.c_mode not in (None, 'cluster', 'shared') if args.representation in ('mfa', 'koopman')
                 else args.c_mode not in (None, 'fixed')) or args.channels != [0] or args.channel is not None):
         raise ValueError('Use grayscale [0,1] frames, --image-size/--crop, fixed affine C and no extra inducing grid; '
                          'waveform/grid scaling, channels, --max-points and waveform noise calibration do not apply')
@@ -179,7 +179,13 @@ def run_image_sequence(sequence, args, run, *, title, segment, sequence_metadata
     sampling = args.calibration_sampling or 'uniform'
     calibration_start = perf_counter()
     calibration_encoder = None
-    if args.representation == 'mfa':
+    if args.representation == 'koopman':
+        decoder = _koopman.initialize(values, grid, args, dimension)
+        indices = decoder.indices
+        representation_name = 'Affine Koopman'
+        calibration_metadata = dict(initialization='whitened PCA')
+        calibration_description = 'shared decoder updated inside inference'
+    elif args.representation == 'mfa':
         decoder = estimate_mfa_observation(values, grid, components=dimension,
             max_samples=args.calibration_samples, sampling=sampling,
             random_state=args.seed, noise_floor=args.noise_floor)
@@ -191,11 +197,6 @@ def run_image_sequence(sequence, args, run, *, title, segment, sequence_metadata
             decoder_is_fixed=False, factor_coordinates_are_cluster_local=args.c_mode != 'shared')
         codes = (values[:, :, 0]-decoder.offset) @ np.linalg.pinv(decoder.C).T
         calibration_description = 'spectral prior initialization; cluster means/loadings/diagonal noise are learned'
-    elif args.representation == 'koopman':
-        trainer = _koopman.prepare_koopman(values, grid, args, times=sequence.seconds)
-        decoder, indices = trainer.initial_observation, trainer.indices
-        representation_name = 'Koopman affine AE'
-        calibration_metadata = {}
     elif args.representation == 'linear_prediction':
         estimate = estimate_linear_prediction_observation(values, grid, components=dimension,
             max_samples=args.calibration_samples, epochs=args.epochs, learning_rate=args.learning_rate,
@@ -287,16 +288,7 @@ def run_image_sequence(sequence, args, run, *, title, segment, sequence_metadata
         lambda candidate: make_config(grid, candidate, decoder))
     if screened is not None:
         return screened
-    if args.representation == 'koopman':
-        fit, codes, feedback = _koopman.fit_koopman(trainer, values,
-            lambda observation: make_config(grid, args, observation), args, run)
-        decoder, calibration_encoder = fit.observation, fit.encoder
-        calibration_description = (f'{len(indices)} calibration rows, {len(fit.steps)} encoder attempts, '
-                                   f'trigger={args.koopman_trigger}')
-        calibration_metadata.update(feedback)
-        model, config = fit.model, fit.model.config
-    else:
-        config = make_config(grid, args, decoder)
+    config = make_config(grid, args, decoder)
     prior_state = decoder.state_dict()
     prior_state['Sigma'] = config.observation.Sigma_policy.value
     np.savez_compressed(run.path / 'observation_calibration.npz', **prior_state)
@@ -309,8 +301,9 @@ def run_image_sequence(sequence, args, run, *, title, segment, sequence_metadata
         print(f'MFA affine row prior: mean precision={args.mean_precision:g}; '
               f'loading precision={args.loading_precision:g}; emission scope={config.observation.C_policy.mode}; '
               f'factors={"native LDS" if args.dynamic else "independent N(0,I)"}')
-    if args.representation != 'koopman':
-        model = HDPGPC(config).fit(values, grid=grid)
+    model = HDPGPC(config).fit(values, grid=grid)
+    if args.representation == 'koopman':
+        decoder, calibration_encoder, codes = _koopman.save_fit(model, values, run.path, calibration_metadata)
     if args.representation == 'mfa':
         save_mfa_posteriors(model, run.path)
     trajectories = model_latent_trajectories(model)

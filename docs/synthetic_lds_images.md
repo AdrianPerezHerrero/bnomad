@@ -236,11 +236,6 @@ assignments, eight-cluster cap, balanced HDP, final LDS scoring and conjugate
 batch updates. The three true regime labels are never passed to fitting or used
 to initialize proposals. The known A matrices are **not** used as A priors.
 
-The [switching affine Koopman autoencoder](koopman_autoencoder.md) is available
-with `--representation koopman`. It alternates bnomad inference with updates to
-a shared affine encoder. Use `--koopman-rounds 0` to freeze its whitened PCA
-starting point. The encoder receives no regime labels or generator parameters.
-
 The `oracle` representation supplies true C, offset and base observation covariance.
 `--sigma-prior` defaults to 0.1 and multiplies that covariance (or the PCA-calibrated covariance).
 `--sigma-mode` accepts the existing fixed/full/diagonal, cluster/shared policies.
@@ -303,3 +298,10 @@ Prefer `per_regime` for the first model-compatible experiment. Conventional
 cluster-state convention; record that mismatch when interpreting their results.
 This script does not guarantee three recovered clusters. Regime discovery from
 dynamics alone can still be difficult for the current proposal initialization.
+
+## Learning the affine representation during inference
+
+Use the [Koopman emission](koopman_autoencoder.md) to update a common affine
+encoder and decoder from smoothed state moments during inference. The synthetic
+image runner accepts `--representation koopman` with `--components`,
+`--koopman-rank` and `--koopman-steps`.

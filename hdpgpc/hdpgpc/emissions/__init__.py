@@ -3,9 +3,9 @@ __all__ = (
     'EmissionModel', 'GaussianProcessEmission',
     'FixedObservationModel', 'AffineGaussianObservation',
     'FactorAnalysisEmission', 'estimate_mfa_observation',
+    'estimate_koopman_observation',
     'PCAObservationEstimate', 'estimate_pca_observation',
     'SFAObservationEstimate', 'estimate_sfa_observation',
-    'KoopmanAutoencoder', 'KoopmanFit',
     'LinearPredictionObservationEstimate', 'estimate_linear_prediction_observation',
     'real_fourier_basis', 'make_fourier_observation',
     'real_wavelet_basis', 'make_wavelet_observation',
@@ -13,12 +13,12 @@ __all__ = (
 )
 
 def __getattr__(name):
+    if name == 'estimate_koopman_observation':
+        from ._koopman import estimate_koopman_observation
+        return estimate_koopman_observation
     if name in ('FactorAnalysisEmission', 'estimate_mfa_observation'):
         from . import _factor_analysis
         return getattr(_factor_analysis, name)
-    if name in ('KoopmanAutoencoder', 'KoopmanFit'):
-        from . import _koopman
-        return getattr(_koopman, name)
     if name in ('LinearPredictionObservationEstimate', 'estimate_linear_prediction_observation'):
         from . import _linear_prediction
         return getattr(_linear_prediction, name)

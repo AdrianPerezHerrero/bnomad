@@ -27,6 +27,7 @@ import remain **`hdpgpc`**. This guide describes the 0.3 API in this checkout.
 | Advance components through missing assignments on a regular sampling grid | Optional physical-clock; cluster-clock remains the core default | [Dynamics clocks](docs/dynamics_clocks.md) |
 | Learn a persistent latent location or drift | Optional `--constant-input` / `--latent-equilibrium`; default off | [Constant latent input](docs/latent_equilibrium.md) |
 | Cluster long waveforms or image-derived observations in a smaller state space | Fixed PCA, affine autoencoder, SFA, Fourier/wavelet decoders; learned MFA emissions | [Observation models](docs/fixed_observation_models.md), [MFA](docs/mfa_emission.md) |
+| Learn a shared affine autoencoder with regime-specific linear dynamics during inference | Constrained loading mean, one learned offset and shared diagonal noise | [Koopman emission](docs/koopman_autoencoder.md) |
 | Use a common learned observation map across clusters | Shared MFA C and diagonal Sigma, with separate cluster means | [Shared MFA](docs/mfa_emission.md#shared-loadings-and-diagonal-noise) |
 | Align waveforms or constrain temporal progression | Optional GP/DTW-GP/GP-flow alignment; left-to-right HMM stages | [Alignment](docs/alignment_choices.md), [ordered stages](docs/transition_topology.md) |
 
@@ -239,7 +240,6 @@ apply one observation at a time.
 | Common script arguments and saved results | [Experiment workflows](docs/experiment_workflows.md) |
 | Complete sensor/ECG records | [Record workflow](docs/record_workflow.md) |
 | CAS-Colon observations and learned MFA | [Image workflow](docs/cas_colon_pca.md), [MFA](docs/mfa_emission.md) |
-| Train an affine encoder using inferred regimes and dynamics | [Switching Koopman autoencoder](docs/koopman_autoencoder.md) |
 | Discover recurring regimes in CalMS21 videos | [CalMS21 workflow](docs/calms21.md) |
 | All-gene zebrafish expression states, independent versus evolving factors | [Zebrafish workflow](docs/zebrafish_workflow.md) |
 | Denser Xenopus expression trajectories and independent clutches | [Xenopus workflow](docs/xenopus_workflow.md) |

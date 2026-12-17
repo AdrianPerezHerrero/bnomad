@@ -126,6 +126,14 @@ class SharedFactorAnalysisPolicy:
         return ConstrainedPairPosterior(joint_mean, joint_precision, self.posterior.n0,
                                         self.posterior.scale, noise='diagonal'), slots
 
+    def _regression_prior(self, count, online):
+        if online:
+            return self._with_slots(count)
+        return self._prior(count), list(range(count))
+
+    def _fit_mean(self, base, precision, information, Y, U, latent_cov, mass):
+        return torch.cholesky_solve(information.T, torch.linalg.cholesky(precision)).T
+
     def update(self, emissions, responsibilities, *, online=False, current_index=None):
         """Pooled normal/inverse-gamma update of the intercepts, loadings and noise.
 
@@ -135,10 +143,7 @@ class SharedFactorAnalysisPolicy:
         the posterior; each cluster keeps its intercept slot (see follow).
         """
         latent = self.C.shape[1]
-        if online:
-            base, slots = self._with_slots(len(emissions))
-        else:
-            base, slots = self._prior(len(emissions)), list(range(len(emissions)))
+        base, slots = self._regression_prior(len(emissions), online)
         dimension = base.m_mean.shape[1]
         intercepts = dimension - latent
         data, design = [], []
@@ -168,7 +173,7 @@ class SharedFactorAnalysisPolicy:
         precision = base.m_r_cov + U @ U.T + latent_cov
         precision = .5*(precision+precision.T)
         information = base.m_mean @ base.m_r_cov + Y @ U.T
-        mean = torch.cholesky_solve(information.T, torch.linalg.cholesky(precision)).T
+        mean = self._fit_mean(base, precision, information, Y, U, latent_cov, mass)
         error, delta = Y - mean @ U, mean-base.m_mean
         residual = (error.square().sum(1) + ((mean @ latent_cov)*mean).sum(1)
                     + ((delta @ base.m_r_cov)*delta).sum(1))
@@ -178,6 +183,11 @@ class SharedFactorAnalysisPolicy:
                                                    scale, noise='diagonal')
         self.intercepts, self.slots = intercepts, slots
         self.C, self.Sigma = mean[:, intercepts:], scale
+        self._publish(emissions, online)
+
+    def _publish(self, emissions, online):
+        mean, precision, scale = self.posterior.m_mean, self.posterior.m_r_cov, self.Sigma
+        slots, intercepts, dimension = self.slots, self.intercepts, mean.shape[1]
         inverse = torch.cholesky_inverse(torch.linalg.cholesky(precision))
         for cluster, emission in enumerate(emissions):
             joint = [slots[cluster]] + list(range(intercepts, dimension))

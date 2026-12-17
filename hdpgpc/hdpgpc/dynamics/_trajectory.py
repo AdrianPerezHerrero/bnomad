@@ -714,3 +714,32 @@ def bayesian_new_params(self, h, model_type='dynamic', full_data=False, q=None, 
             self.var.append(torch.atleast_2d(torch.sqrt(torch.diag(Gamma_))).T)
             self.y_var.append(torch.atleast_2d(torch.sqrt(torch.diag(Sigma_))).T)
             record_lds_parameter_score(self)
+
+
+def refresh_affine_trajectory(emission):
+    """Repeat only the offline E-step after changing a shared affine basis.
+
+    Replay exactly the retained measurements, including their original weights
+    and tick indices. Never reapply the observations to a parameter posterior.
+    """
+    physical = _clock.enabled(emission)
+    if physical:
+        state = _clock.trajectory(emission)
+        weights = [state.observations[t][2] for t in emission.indexes]
+        last_tick = len(state.means) - 1
+        parameter_tick = state.parameter_tick
+    else:
+        weights = emission._retained_weights
+    retained = zip(emission.indexes, emission.x_train, emission.y_train, weights, strict=True)
+    names = ('A', 'Gamma', 'var', 'y_var') + (('b',) if emission.constant_input else ())
+    for name in names:
+        setattr(emission, name, [getattr(emission, name)[-1]])
+    emission.reinit_GP()
+    for index, grid, observation, weight in retained:
+        emission.include_weighted_sample(index, grid, grid, observation, weight)
+        hold_lds_params(emission)
+    if physical:
+        state = _clock.advance(emission, last_tick)
+        state.parameter_tick = parameter_tick
+        emission._clock_target_index = last_tick
+    emission.backwards()
