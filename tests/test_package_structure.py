@@ -116,7 +116,7 @@ class PackageStructureTests(unittest.TestCase):
             state = SimpleNamespace(hmm_switch=True)
             component = HDPVariational(state)
             component.set_hyperparameters('balanced')
-            assert state.gamma == 1000.0
+            assert (state.gamma, state.transAlpha) == (1.0, 10.0)
             assert torch.get_default_dtype() == before
             for name in ('hdpgpc.GPI_HDP', 'hdpgpc.GPI_model', 'hdpgpc.GPI',
                          'hdpgpc.alignment._amtgp', 'hdpgpc.dynamics._kalman'):

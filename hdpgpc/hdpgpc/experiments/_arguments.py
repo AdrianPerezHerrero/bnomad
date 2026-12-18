@@ -88,7 +88,10 @@ def add_common_arguments(parser, *, defaults=None, ordered=False):
     parser.add_argument('--max-clusters', type=int, default=30)
     parser.add_argument('--hdp-preset', choices=(
         'less', 'less_extra_sticky', 'balanced', 'balanced_sticky', 'more', 'more_sticky',
-        'more_extra_sticky', 'max'), default='max')
+        'more_extra_sticky', 'max'), default='max',
+        help='HDP concentration preset. With HMM assignments: gamma=1 and transAlpha 30/10/3/0.01 for '
+             'less/balanced/more/max; *_sticky adds kappa=1000 and *_extra_sticky kappa=10000. Finer '
+             'states come mainly from a smaller --sigma-prior. See docs/hdp_presets.md.')
     parser.add_argument('--transition-topology', '--topology', choices=('ergodic', 'left_to_right'), default='ergodic',
                         help='Left-to-right requires HMM assignments and offline split_merge; regimes cannot recur.')
     parser.add_argument('--ordered-hdp-solver', '--ordered-hpd-solver',

@@ -37,6 +37,27 @@
 - `--screen-priors` under the d0 base estimates the bases once on the whole
   series and screens the powers of ten in [0.01, 10] without refinement.
   Recommendations name the base (`--noise-base d0 ...`).
+- **Changed the HMM values of the HDP presets.** All presets now share
+  `gamma=1` and `startAlpha=1`, and `transAlpha` is 30 / 10 / 3 / 0.01 for
+  `less` / `balanced` / `more` / `max`. `max` is unchanged. The sticky variants
+  keep their base values and add `kappa=1000` (`balanced_sticky`,
+  `more_sticky`) or `kappa=10000` (`less_extra_sticky`, `more_extra_sticky`).
+  - **Why.** The earlier `less`, `balanced` and `more` (`gamma` or `transAlpha`
+    of 100 or more) gave a single state in most recordings under the d0 base.
+  - **Evidence.** In 1,314 calibration fits, the new presets never fell out of
+    order in 52 of 54 comparisons. `more` often ties with `max`.
+  - **Granularity.** The observation multiplier `--sigma-prior` remains the
+    main control for finer states.
+  - **What changes.** Runs with any preset other than `max` under HMM
+    assignments, including the runners that default to `balanced` or `more`
+    (expression, image sequences, flutter, XJTU-SY, synthetic images, MIT-BIH,
+    Daphnet, Xenopus). Independent-label presets (UCR) are unchanged.
+  - **Reproducing older runs.** Pin the earlier values with
+    `HDPConfig(gamma=..., trans_alpha=..., kappa=...)`; see
+    `docs/hdp_presets.md`, which gives the old table.
+  - **Left-to-right fits.** With these presets (other than `max`), the default
+    `quadrature` stick solver is much slower. Use
+    `--ordered-hdp-solver row_ratio`; see `docs/transition_topology.md`.
 
 # 0.3.0 — native implementation migration
 

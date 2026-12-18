@@ -144,7 +144,9 @@ def recipe(shared=True, dynamic=True):
         emission=GPEmissionConfig(kernels=[RBF(1.)], fit_gp=False, ini_sigma=.1),
         dynamics=DynamicsConfig(ini_gamma=.1, lds_update='conjugate_batch', free_deg_MNIV=4),
         alignment=AlignmentConfig(policy='none'),
-        hdp=HDPConfig(hmm_switch=True, transition_topology='left_to_right', max_models=3),
+        # Pinned to the pre-2026-12 `balanced` values, so a preset change does not move this workload.
+        hdp=HDPConfig(hmm_switch=True, transition_topology='left_to_right', max_models=3,
+                      gamma=1000., trans_alpha=100., start_alpha=1., kappa=0.),
         inference=InferenceConfig(schedule='offline', offline_strategy='split_merge',
             it_limit=4, n_explore_steps=2, hard_assignments=False),
         numerics=NumericalConfig(seed=3, num_threads=1))

@@ -26,6 +26,14 @@ change the dynamics explain (the Kalman memory). Typical uses:
 | Fewer, broader clusters | 10 | 0.1–1 |
 | Trajectory clusters in highly dynamic data (MoCap) | 0.1 | 1 |
 
+σ is also the main control of granularity, separate from the HDP preset. The
+preset (`less` … `max`) sets how freely the transition prior keeps states at a
+given resolution, and σ sets that resolution. Under `max`, lowering σ from 10
+to 0.01 raised the number of states in all 18 recordings of the 2026-12
+calibration. The extra states mostly split known activities, which lowers ARI
+even when they are meaningful. See
+[HDP presets: two controls](hdp_presets.md#two-controls-the-preset-and-the-observation-multiplier).
+
 The defaults come from the 2026-12 D0 screens. MIT-BIH autoencoder codes reach
 ARI 0.69 at (1, 0.1) and 0.73 at (10, 0.1). Expression codes need σ = 0.01: at
 σ ≥ 1 zebrafish collapses to one cluster. CAS-Colon, CalMS21, flutter and XJTU-SY

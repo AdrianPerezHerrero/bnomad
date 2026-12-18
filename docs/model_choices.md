@@ -14,7 +14,7 @@ ECG dataset. An observation has shape `(points, outputs)` and a batch has shape
 | Latent dimension | Full observation grid | Full LDS matrices are too large, or a lower-dimensional state is scientifically appropriate |
 | Component clock | `cluster-clock` | Use `physical-clock` when components evolve at every regular global sampling tick, including without measurements |
 | Warp | `warp=False` | Timing variation is obscuring shape differences |
-| Birth prior | `balanced` HDP preset | Birth proposals are too frequent or too rare *after inspecting all score terms* |
+| Birth prior | `balanced` HDP preset (`HDPConfig` default; runners use `max`) | Use `less` … `max` for coarser or more permissive regimes; for finer subdivisions lower `--sigma-prior` (see [HDP presets](hdp_presets.md)) |
 
 The LDS is `f_t = A_k f_(t-1) + eta_t` and `y_t = C_k f_t + epsilon_t`,
 with process covariance `Gamma_k` and observation covariance `Sigma_k`.
@@ -78,11 +78,16 @@ for PCA setup and limits.
 
 ## HDP and alignment
 
-With HMM enabled, `less`, `balanced`, `more` and `max` select joint bundles of
-`gamma`, `transAlpha`, `startAlpha`, and `kappa`. With HMM disabled, only gamma
-is active, taking values 0.001, 0.1, 1 and 100 in that order. Their names do **not**
-guarantee a monotonic final cluster count. See [HDP presets and sensitivity](hdp_presets.md)
-for current values and the measured gamma/transAlpha tables.
+With HMM enabled, `less`, `balanced`, `more` and `max` share `gamma=1` and set the
+transition concentration `transAlpha` to 30, 10, 3 and 0.01 (since 2026-12; `max`
+is unchanged). The `_sticky` and `_extra_sticky` variants add `kappa=1000` and
+`10000`. In the 2026-12 calibration the four presets never fell out of order
+in 52 of 54 comparisons, and `more` often tied with `max`. The observation
+multiplier σ, not the preset, is the main control for finer states. With HMM
+disabled, only gamma is active, taking values 0.001, 0.1, 1 and 100 in that
+order. Neither guarantees a particular final cluster count. See
+[HDP presets and sensitivity](hdp_presets.md) for the values, the calibration
+and how to reproduce runs made with the earlier presets.
 
 `gp` is the existing deterministic GP aligner. `dtw_gp` is a cheaper
 deterministic warp with a smooth GP displacement prior; `gp_flow` fits a

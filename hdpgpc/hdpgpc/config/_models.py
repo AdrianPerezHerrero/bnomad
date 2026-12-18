@@ -22,14 +22,14 @@ Bounds = Union[tuple[float, float], list[tuple[float, float]], 'ndarray', None]
 class HDPConfig:
     """Concentration preset, initial truncation and dependence switch.
 
-    HMM presets retain joint concentration bundles. With hmm_switch=False,
-    gamma is 0.001/0.1/1/100 for less/balanced/more/max respectively.
-    balanced_sticky and more_sticky use their base concentrations with kappa=10
-    (inactive without HMM); their independent mixture gammas are 0.1 and 1.
-    more_extra_sticky uses more concentrations with kappa=100, also inactive
-    without HMM, where its mixture gamma remains 1.
-    less_extra_sticky uses less concentrations with kappa=100; its independent
-    mixture gamma remains 0.001.
+    With HMM assignments, every preset has gamma=1 and start_alpha=1, and
+    trans_alpha is 30/10/3/0.01 for less/balanced/more/max (since 2026-12; max
+    is unchanged). balanced_sticky and more_sticky keep their base values with
+    kappa=1000; less_extra_sticky and more_extra_sticky use kappa=10000. See
+    docs/hdp_presets.md for the calibration and the earlier values.
+    With hmm_switch=False, gamma is 0.001/0.1/1/100 for less/balanced/more/max
+    respectively, each sticky variant takes its base gamma, and kappa is
+    inactive.
     transition_topology='left_to_right' requires HMM assignments and offline
     split/merge, using a reduced-simplex hierarchical transition prior.
     """

@@ -38,8 +38,25 @@ and ordinary GP observations use their existing filtering and matrix updates.
 For CAS-Colon:
 
 ```bash
-python examples/cas_colon_pca_clustering.py --records 1 --transition-topology left_to_right --offline-strategy split_merge --hdp-preset more_extra_sticky
+python examples/cas_colon_pca_clustering.py --records 1 --transition-topology left_to_right --offline-strategy split_merge --hdp-preset more_extra_sticky --ordered-hdp-solver row_ratio
 ```
+
+**Solver choice with the 2026-12 presets.** `less`, `balanced`, `more` and
+their sticky variants now have `gamma=1` and `transAlpha` between 3 and 30
+(see [HDP presets](hdp_presets.md)). With those values, the default
+`quadrature` stick solver is much slower on left-to-right fits:
+- Each of its finite-difference L-BFGS-B steps integrates every row
+  adaptively.
+- With `max` (`transAlpha=0.01`), the ordered prior hardly depends on the
+  sticks, and the solver stops almost at once.
+- With `transAlpha` of 3–30 it has real work to do.
+
+On CAS-Colon video 1 (354 frames), the earlier `more_extra_sticky` finished 30
+iterations in about 20 minutes. The new `more` needed about 15 minutes for a
+single iteration. On a 150-frame version of the same record, the direct
+`row_ratio` solver ran four iterations of `more` in 13 seconds with no
+fallback. Pass `--ordered-hdp-solver row_ratio` for left-to-right fits with
+these presets; `max` is unaffected.
 
 For MFA with independent latent factors but ordered assignments:
 
