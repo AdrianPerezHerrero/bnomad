@@ -18,7 +18,8 @@ from ..diagnostics import (model_latent_trajectories, plot_latent_trajectories,
                            plot_image_clustering_summary)
 from ..emissions import AffineGaussianObservation, estimate_pca_observation
 from ._arguments import inference_config, numerical_config
-from ._arguments import add_common_arguments, validate_common, validate_affine, lds_update, NOISE_MODES
+from ._arguments import (add_common_arguments, validate_common, validate_affine, lds_update, with_noise_prior,
+                         NOISE_MODES)
 from ._runs import (ExperimentRun, experiment_settings, save_results, append_summary,
                     log_configuration, source_digest, write_json)
 
@@ -107,7 +108,7 @@ def make_config(args, decoder, gamma):
     if args.a_mode == 'fixed':
         dynamics = replace(dynamics, A_policy=MatrixPolicyConfig(
             mode='fixed', value=np.zeros((decoder.latent_dim, decoder.latent_dim))))
-    return replace(config, dynamics=dynamics)
+    return with_noise_prior(replace(config, dynamics=dynamics), args)
 
 
 def _validate(args):

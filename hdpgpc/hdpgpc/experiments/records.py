@@ -20,7 +20,8 @@ from ..emissions import estimate_pca_observation, estimate_autoencoder_observati
 from ..dynamics import estimate_lds_noise_priors
 from ..preprocessing import prepare_sequences, normalize_samples
 from ._arguments import inference_config, numerical_config
-from ._arguments import add_common_arguments, alignment_policy, lds_update, validate_common, validate_affine, NOISE_MODES
+from ._arguments import (add_common_arguments, alignment_policy, lds_update, validate_common, validate_affine,
+                         with_noise_prior, NOISE_MODES)
 from ._runs import ExperimentRun, source_digest, experiment_settings, save_results, append_summary, log_configuration
 
 ROOT = Path.cwd()
@@ -126,8 +127,8 @@ def make_config(grid, args, outputs=1, decoder=None, noise_scales=None):
         multi_output=MultiOutputConfig(n_outputs=outputs, share_gp=True, use_snr=False),
         numerics=numerical_config(args))
     if decoder is not None:
-        return with_fixed_observation_model(config, decoder,
-                    sigma_policy=NoisePolicyConfig(mode=args.sigma_mode or 'fixed'))
+        return with_noise_prior(with_fixed_observation_model(config, decoder,
+                    sigma_policy=NoisePolicyConfig(mode=args.sigma_mode or 'fixed')), args)
     config = with_lds_preset(config, args.lds_preset, shrink_strength=args.shrink_strength)
     dynamics, observation = config.dynamics, config.observation
     for name, mode in (('A', args.a_mode), ('C', args.c_mode)):
@@ -141,7 +142,7 @@ def make_config(grid, args, outputs=1, decoder=None, noise_scales=None):
         dynamics = replace(dynamics, Gamma_policy=NoisePolicyConfig(mode=args.gamma_mode))
     if args.sigma_mode:
         observation = replace(observation, Sigma_policy=NoisePolicyConfig(mode=args.sigma_mode))
-    return replace(config, dynamics=dynamics, observation=observation)
+    return with_noise_prior(replace(config, dynamics=dynamics, observation=observation), args)
 
 
 def run_record(values, labels, grid, args, run, metadata, row_metadata, colors=None):

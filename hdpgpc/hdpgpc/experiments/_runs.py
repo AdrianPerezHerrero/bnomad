@@ -201,6 +201,9 @@ def runtime_manifest(model, config=None):
                 for name in ('gamma', 'transAlpha', 'startAlpha', 'kappa')},
         'seed': config.numerics.seed,
         'selected_outputs': model.selected_outputs_,
+        # The resolved noise prior (base 'd0'): factors and estimator diagnostics; matrices go to noise_prior.npz.
+        'noise_prior': (None if getattr(model, '_noise_prior', None) is None else
+                        {k: v for k, v in model._noise_prior.items() if k not in ('Sigma', 'Gamma')}),
     }
 
 
@@ -368,6 +371,9 @@ def save_results(run, model, values, labels, grid, args, *, ordered,
         f'output_{output}_cluster_{cluster}_{name}': matrix
         for output, group in enumerate(matrices) for cluster, parameters in group.items()
         for name, matrix in parameters.items() if name in ('A', 'C', 'Gamma', 'Sigma', 'b')})
+    if getattr(model, '_noise_prior', None) is not None:
+        np.savez_compressed(run.path / 'noise_prior.npz', Sigma=model._noise_prior['Sigma'],
+                            Gamma=model._noise_prior['Gamma'])
     failures = {}
     def save(figure, name):
         try:

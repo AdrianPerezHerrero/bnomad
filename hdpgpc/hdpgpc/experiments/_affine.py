@@ -5,7 +5,7 @@ from ..config import (HDPGPCConfig, HDPConfig, GPEmissionConfig, DynamicsConfig,
     AlignmentConfig, MatrixPolicyConfig,
     NoisePolicyConfig, with_mfa_emission, with_fixed_observation_model)
 from ._arguments import inference_config, numerical_config
-from ._arguments import lds_update
+from ._arguments import lds_update, with_noise_prior
 
 
 def make_config(args, initialization, *, dynamic):
@@ -40,5 +40,5 @@ def make_config(args, initialization, *, dynamic):
     # The MFA convenience helper defaults static factors to IID assignments.
     # This experiment deliberately keeps the requested assignment process in
     # both arms: A=0/Gamma=I removes factor evolution, not HMM dependence.
-    return replace(config, hdp=replace(config.hdp, hmm_switch=args.hmm_switch))
+    return with_noise_prior(replace(config, hdp=replace(config.hdp, hmm_switch=args.hmm_switch)), args)
 

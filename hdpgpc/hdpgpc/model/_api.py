@@ -40,11 +40,21 @@ class HDPGPC:
         self._mode = None
         self._has_data = False
         self._failed = False
+        self._noise_prior = None
 
     @property
     def config(self) -> HDPGPCConfig:
         """An independent copy of the construction recipe."""
         return deepcopy(self._config)
+
+    @property
+    def noise_prior_(self):
+        """The noise prior resolved by the last fit: factors, Sigma, Gamma and the estimator's diagnostics.
+
+        None when ``config.noise_prior.base`` is ``'given'``: the recipe's own values were used.
+        """
+        self._require_fitted()
+        return deepcopy(self._noise_prior)
 
     def _require_fitted(self):
         if self._failed:
@@ -102,7 +112,9 @@ class HDPGPC:
         if inference.classify:
             raise ValueError('fit/update require classify=False; use OfflineInference for classification')
         self._mode = inference.schedule or 'offline'
-        backend = self._config.build_model(schedule=self._mode)
+        from ..model_selection._noise_base import resolve_noise_prior
+        config, self._noise_prior = resolve_noise_prior(self._config, values)
+        backend = config.build_model(schedule=self._mode)
         backend._birth_diagnostic_limit = int(birth_diagnostic_limit)
         backend._birth_diagnostics = []
         self._backend = backend
@@ -185,6 +197,8 @@ class HDPGPC:
             if (outputs.reduce_outputs and
                     round(outputs.n_outputs * outputs.reduce_outputs_ratio) < outputs.n_outputs):
                 raise ValueError('Online output reduction requires an initial fit batch')
+            if self._config.noise_prior.base != 'given':
+                raise ValueError("noise_prior base 'd0' is estimated from a fit batch; call fit() first")
             self._mode = inference.schedule or 'online'
             self._backend = self._config.build_model(schedule=self._mode)
         before = self._backend.M

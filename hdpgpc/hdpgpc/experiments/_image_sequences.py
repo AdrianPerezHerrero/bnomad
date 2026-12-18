@@ -14,7 +14,7 @@ from ..emissions import (AffineGaussianObservation, estimate_pca_observation,
                          estimate_autoencoder_observation, estimate_sfa_observation,
                          estimate_linear_prediction_observation, estimate_mfa_observation)
 from . import records
-from ._arguments import validate_common, validate_affine
+from ._arguments import validate_common, validate_affine, with_noise_prior
 from ._runs import (ExperimentRun, experiment_settings, save_results,
                     log_configuration, save_mfa_posteriors)
 
@@ -82,15 +82,16 @@ def build_image_parser(dataset, description, defaults, *, representation):
 def make_config(grid, args, decoder):
     """Reuse the record affine recipe, with optional independence controls."""
     base_args = argparse.Namespace(**vars(args))
+    base_args.noise_base = 'given'  # installed last, once the arm's A and Gamma policies are final
     if args.representation == 'mfa':
         base_args.c_mode = None
     config = records.make_config(grid, base_args, decoder=decoder)
     if args.representation == 'mfa':
         config = replace(config, hdp=replace(config.hdp, hmm_switch=args.hmm_switch))
         initialization = replace(decoder, Sigma=config.observation.Sigma_policy.value)
-        return with_mfa_emission(config, initialization, dynamic=args.dynamic,
+        return with_noise_prior(with_mfa_emission(config, initialization, dynamic=args.dynamic,
             mean_precision=args.mean_precision, loading_precision=args.loading_precision,
-            shared=args.c_mode == 'shared')
+            shared=args.c_mode == 'shared'), args)
     dynamics = config.dynamics
     if args.a_mode == 'fixed':
         dynamics = replace(dynamics, A_policy=MatrixPolicyConfig(
@@ -99,8 +100,8 @@ def make_config(grid, args, decoder):
         if args.a_mode != 'fixed':
             raise ValueError('Fixed Gamma with this affine decoder requires --a-mode fixed')
         dynamics = replace(dynamics, Gamma_policy=NoisePolicyConfig(mode='fixed'))
-    return replace(config, dynamics=dynamics,
-                   hdp=replace(config.hdp, hmm_switch=args.hmm_switch))
+    return with_noise_prior(replace(config, dynamics=dynamics,
+                                    hdp=replace(config.hdp, hmm_switch=args.hmm_switch)), args)
 
 
 def _validate(args):

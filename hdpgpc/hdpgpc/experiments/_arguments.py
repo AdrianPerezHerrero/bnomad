@@ -12,6 +12,28 @@ def add_dynamics_clock_argument(parser):
                         'or a shared regular sampling clock.')
 
 
+def with_noise_prior(config, args):
+    """Install --noise-base d0 with the --sigma-prior/--gamma-prior multipliers.
+
+    A static arm (A fixed at 0, or model_type static) has no one-step change to measure and keeps the
+    runner's own centres, so one invocation can fit dynamic and static arms side by side.
+    """
+    from dataclasses import replace
+    import numpy as np
+    from ..config import NoisePriorConfig
+    if getattr(args, 'noise_base', 'given') == 'given':
+        return config
+    dynamics = config.dynamics
+    types = dynamics.model_type if isinstance(dynamics.model_type, (list, np.ndarray)) else [dynamics.model_type]
+    A = dynamics.A_policy
+    if any(t == 'static' for t in types) or (
+            A is not None and A.mode == 'fixed' and A.value is not None and not np.any(A.value)):
+        return config
+    gamma = 1.0 if getattr(args, 'gamma_prior', None) is None else float(args.gamma_prior)
+    return replace(config, noise_prior=NoisePriorConfig(base=args.noise_base, sigma=float(args.sigma_prior),
+                                                        gamma=gamma))
+
+
 def add_common_arguments(parser, *, defaults=None, ordered=False):
     from ._prior_screen import add_screen_arguments
     add_screen_arguments(parser)
@@ -49,6 +71,10 @@ def add_common_arguments(parser, *, defaults=None, ordered=False):
     parser.add_argument('--lds-scoring', choices=('final', 'historical'), default='final')
     parser.add_argument('--lds-step-size', type=float, default=.2)
     add_dynamics_clock_argument(parser)
+    parser.add_argument('--noise-base', choices=('given', 'd0'), default='given',
+                        help="Centres of the LDS noise priors. 'd0' estimates them from the fitted data "
+                        '(within-regime one-step latent change); --sigma-prior and --gamma-prior then multiply '
+                        "those estimates in every domain alike. Static arms (A fixed at 0) keep 'given'.")
     parser.add_argument('--constant-input', '--latent-equilibrium', dest='constant_input',
                         action=argparse.BooleanOptionalAction, default=False,
                         help='Learn an affine latent transition A z + b; a stable A permits a learned equilibrium.')

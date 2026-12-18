@@ -19,6 +19,14 @@
   Optional `online_history_limit` bounds the number of saved prefix snapshots.
 - Shared experiment settings across four builder families, propagated UCR
   representer selection, recorded `runtime.json` and serialized CSV updates.
+- Added `NoisePriorConfig` (`noise_prior` section) and the runner flag
+  `--noise-base d0`. With `d0`, `fit` estimates the LDS noise prior centres from
+  its own data: within-regime one-step increments of the latent codes give D0,
+  Σ = σ·(C D0 Cᵀ + c P⊥) and Γ = γ·floor(D0 + 2 D1). `--sigma-prior` and
+  `--gamma-prior` then mean the same multipliers in every domain. The default
+  stays `given`; recipes without the section serialize and fit as before.
+  Static arms keep their own centres. The resolved prior is reported by
+  `noise_prior_`, `runtime.json` and `noise_prior.npz`.
 
 # 0.3.0 — native implementation migration
 

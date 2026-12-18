@@ -241,6 +241,25 @@ class MultiOutputConfig:
 
 
 @dataclass(frozen=True)
+class NoisePriorConfig:
+    """Where the centres of the LDS noise priors come from.
+
+    ``'given'`` keeps the Sigma/Gamma values the recipe supplies. ``'d0'`` estimates them from the data
+    passed to fit (``hdpgpc.model_selection._noise_base``): within-regime one-step increments of the latent
+    codes give D0, and Gamma_hat = floor(D0 + 2 D1). Then Sigma = sigma * (C D0 C^T + c P_perp) and
+    Gamma = gamma * Gamma_hat. sigma and gamma are the --sigma-prior/--gamma-prior multipliers; their ratio
+    sets how much of the observed change the dynamics must explain. 'd0' needs a dynamic LDS with explicit
+    observation policies, one output, and a fit batch (not a first online update).
+    """
+    base: Literal['given', 'd0'] = 'given'
+    sigma: float = 1.0
+    gamma: float = 1.0
+    trim: float = 16.0
+    floor: float = 1e-3
+    max_components: int = 20
+
+
+@dataclass(frozen=True)
 class NumericalConfig:
     """Legacy CUDA flag plus opt-in process-wide reproducibility controls.
 
@@ -278,7 +297,8 @@ class NumericalConfig:
 SECTIONS = {'hdp': HDPConfig, 'emission': GPEmissionConfig, 'observation': ObservationConfig,
             'dynamics': DynamicsConfig,
             'alignment': AlignmentConfig, 'inference': InferenceConfig,
-            'multi_output': MultiOutputConfig, 'numerics': NumericalConfig}
+            'multi_output': MultiOutputConfig, 'numerics': NumericalConfig,
+            'noise_prior': NoisePriorConfig}
 NON_CONSTRUCTOR = {'alignment': {'policy', 'flow_inducing', 'flow_features',
                                  'flow_samples', 'flow_steps', 'flow_train_iter',
                                  'flow_lengthscale', 'flow_amplitude', 'flow_lr',
@@ -290,7 +310,8 @@ NON_CONSTRUCTOR = {'alignment': {'policy', 'flow_inducing', 'flow_features',
                                    'family', 'factor_mean_precision', 'factor_loading_precision',
                                    'pca_grid', 'pca_mean', 'pca_variances',
                                    'fixed_grid', 'fixed_offset', 'fixed_latent_covariance'},
-                   'dynamics': {'A_policy', 'Gamma_policy'}}
+                   'dynamics': {'A_policy', 'Gamma_policy'},
+                   'noise_prior': {'base', 'sigma', 'gamma', 'trim', 'floor', 'max_components'}}
 
 
 def resolved_lds_policies(config):
@@ -325,6 +346,7 @@ class HDPGPCConfig:
     inference: InferenceConfig = field(default_factory=InferenceConfig)
     multi_output: MultiOutputConfig = field(default_factory=MultiOutputConfig)
     numerics: NumericalConfig = field(default_factory=NumericalConfig)
+    noise_prior: NoisePriorConfig = field(default_factory=NoisePriorConfig)
 
     def __post_init__(self):
         self.validate()
@@ -368,7 +390,9 @@ class HDPGPCConfig:
                            or (f.name == 'constant_input' and not self.dynamics.constant_input)
                            or (f.name == 'constant_input_strength'
                                and self.dynamics.constant_input_strength == 1.0)))}
-                   for name, typ in SECTIONS.items()}}
+                   for name, typ in SECTIONS.items()
+                   # the default noise prior is left out, so earlier recipes serialize unchanged
+                   if not (name == 'noise_prior' and self.noise_prior == NoisePriorConfig())}}
 
     @classmethod
     def from_dict(cls, data):
