@@ -134,30 +134,115 @@ class RunnerFlag(unittest.TestCase):
     decoder = AffineGaussianObservation(np.ones((4, 1)), np.eye(4) * .2, np.arange(4.)[:, None], np.zeros(4),
                                         np.array([[2.]]))
 
-    def test_default_keeps_the_given_prior(self):
-        from hdpgpc.experiments._expression import make_config
+    def expression(self, argv, representation='pca'):
         from hdpgpc.experiments.zebrafish import build_parser
-        args = build_parser(representation='pca').parse_args([])
-        self.assertEqual(args.noise_base, 'given')
+        return build_parser(representation=representation).parse_args(argv)
+
+    def test_d0_is_the_default_with_the_runner_multipliers(self):
+        from hdpgpc.experiments import records
+        from hdpgpc.experiments._expression import make_config
+        args = self.expression([])
+        self.assertEqual(args.noise_base, 'd0')
+        # The given centres keep their values: static arms and --noise-base given still read them.
+        self.assertEqual((args.sigma_prior, args.gamma_prior), (0.1, 0.1))
+        self.assertEqual(make_config(args, self.decoder, dynamic=True).noise_prior,
+                         NoisePriorConfig(base='d0', sigma=0.01, gamma=0.1))
+        args = records.build_parser('mitbih', 'pca').parse_args([])
+        config = records.make_config(np.arange(4.0)[:, None], args, decoder=self.decoder)
+        self.assertEqual(config.noise_prior, NoisePriorConfig(base='d0', sigma=1.0, gamma=0.1))
+
+    def test_given_restores_the_runner_centres(self):
+        from hdpgpc.experiments._expression import make_config
+        args = self.expression(['--noise-base', 'given'])
         self.assertEqual(make_config(args, self.decoder, dynamic=True).noise_prior.base, 'given')
+
+    def test_explicit_flags_replace_only_the_multiplier_they_name(self):
+        from hdpgpc.experiments._expression import make_config
+        args = self.expression(['--sigma-prior', '0.5'])
+        self.assertEqual(make_config(args, self.decoder, dynamic=True).noise_prior,
+                         NoisePriorConfig(base='d0', sigma=0.5, gamma=0.1))
 
     def test_d0_reaches_dynamic_arms_and_static_arms_keep_their_prior(self):
         from hdpgpc.experiments._expression import make_config
-        from hdpgpc.experiments.zebrafish import build_parser
         for representation in ('pca', 'autoencoder', 'mfa'):
             with self.subTest(representation=representation):
-                args = build_parser(representation=representation).parse_args(
-                    ['--noise-base', 'd0', '--sigma-prior', '0.01', '--gamma-prior', '10'])
+                args = self.expression(['--noise-base', 'd0', '--sigma-prior', '0.01', '--gamma-prior', '10'],
+                                       representation)
                 dynamic = make_config(args, self.decoder, dynamic=True)
                 dynamic.validate(for_build=True)
                 self.assertEqual(dynamic.noise_prior, NoisePriorConfig(base='d0', sigma=0.01, gamma=10.0))
                 self.assertEqual(make_config(args, self.decoder, dynamic=False).noise_prior.base, 'given')
 
-    def test_record_runner_passes_the_flag(self):
+    def test_waveforms_keep_given_unless_d0_is_explicit(self):
         from hdpgpc.experiments import records
+        args = records.build_parser().parse_args([])
+        self.assertEqual(records.make_config(np.arange(5.0)[:, None], args).noise_prior.base, 'given')
         args = records.build_parser().parse_args(['--noise-base', 'd0', '--sigma-prior', '2', '--gamma-prior', '0.5'])
         config = records.make_config(np.arange(5.0)[:, None], args)
         self.assertEqual(config.noise_prior, NoisePriorConfig(base='d0', sigma=2.0, gamma=0.5))
+
+    def test_run_identity_records_the_multipliers_used(self):
+        from hdpgpc.experiments._runs import experiment_settings
+        settings = lambda argv: experiment_settings(self.expression(argv))
+        default = settings([])
+        self.assertEqual((default['d0_sigma_prior'], default['d0_gamma_prior']), (0.01, 0.1))
+        self.assertNotIn('sigma_prior_explicit', settings(['--sigma-prior', '0.1']))
+        # Spelling out the d0 default changes the given centre (static arms), so the identity differs;
+        # the same multiplier reached either way is recorded the same.
+        self.assertEqual(settings(['--sigma-prior', '0.5'])['d0_sigma_prior'], 0.5)
+        self.assertEqual(settings(['--noise-base', 'given', '--sigma-prior', '0.1']),
+                         settings(['--noise-base', 'given']))
+        self.assertNotEqual(settings(['--sigma-prior', '0.1']), default)
+
+    def test_runner_families_have_their_own_d0_multipliers(self):
+        from hdpgpc.experiments import calms21, flutter
+        from hdpgpc.experiments._image_sequences import build_image_parser
+        self.assertEqual(build_image_parser('cas_colon', None, None, representation='pca').parse_args([]).d0_sigma_prior,
+                         0.01)
+        self.assertEqual(calms21.build_parser().parse_args([]).d0_sigma_prior, 1.0)
+        self.assertEqual(flutter.build_parser().parse_args([]).d0_sigma_prior, 1.0)
+
+
+class Screening(unittest.TestCase):
+    """--screen-priors under the d0 base: bases estimated once, round multipliers, no refinement."""
+
+    def factory(self):
+        base = replace(recipe(), hdp=HDPConfig(max_models=2))
+        return lambda sigma, gamma: replace(base, noise_prior=NoisePriorConfig(base='d0', sigma=sigma, gamma=gamma))
+
+    def screen(self, **options):
+        from unittest import mock
+        from hdpgpc.model_selection import NoisePriorScreenConfig, screen_noise_priors
+        from hdpgpc.model_selection import _noise_base
+        values, _ = switching_walk(n=80)
+        settings = dict(train_size=12, validation_size=4, blocks=2, max_fits=12, seconds=60., iterations=1)
+        settings.update(options)
+        with mock.patch.object(_noise_base, 'noise_bases', wraps=_noise_base.noise_bases) as estimator:
+            result = screen_noise_priors(values, self.factory(), grid=np.arange(5.), sigma_prior=1.0,
+                                         gamma_prior=0.1, options=NoisePriorScreenConfig(**settings))
+        return result, estimator.call_count, values
+
+    def test_decades_and_bases_estimated_once(self):
+        import json
+        result, calls, values = self.screen()
+        self.assertEqual(calls, 1)
+        self.assertEqual(result['grid']['sigma_values'], [0.01, 0.1, 1.0, 10.0])
+        self.assertEqual(result['grid']['gamma_values'], [0.01, 0.1, 1.0, 10.0])
+        decades = {0.01, 0.1, 1.0, 10.0}
+        for item in result['candidates']:
+            self.assertIn(item['sigma_prior'], decades)
+            self.assertIn(item['gamma_prior'], decades)
+            self.assertFalse(any(f['stage'] == 'refine' for f in item['fits']))
+        calibration = result['calibration']
+        self.assertEqual(calibration['noise_prior']['base'], 'd0')
+        self.assertEqual(calibration['noise_prior']['rows'], len(values))
+        self.assertTrue(result['recommendation']['cli'].startswith('--noise-base d0 --sigma-prior '))
+        json.dumps(result, allow_nan=False)
+
+    def test_explicit_ranges_give_their_powers_of_ten(self):
+        result, _, _ = self.screen(sigma_range=(0.001, 1.0), gamma_range=(0.05, 0.08), max_fits=4)
+        self.assertEqual(result['grid']['sigma_values'], [0.001, 0.01, 0.1, 1.0])
+        self.assertEqual(result['grid']['gamma_values'], [0.05, 0.08])
 
 
 if __name__ == '__main__':

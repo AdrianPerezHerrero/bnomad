@@ -14,7 +14,7 @@ from ..diagnostics import model_latent_trajectories, plot_latent_trajectories
 from ..emissions import (estimate_autoencoder_observation, estimate_pca_observation,
                          AffineGaussianObservation)
 from ._affine import make_config
-from ._arguments import add_common_arguments, validate_common, validate_affine, NOISE_MODES
+from ._arguments import add_common_arguments, validate_common, validate_affine, NOISE_MODES, ExplicitValue
 from ._runs import ExperimentRun, experiment_settings, save_results, append_summary, log_configuration, write_json
 
 DEFAULTS = dict(schedule='offline', offline_strategy='split_merge', iterations=20,
@@ -63,8 +63,10 @@ def build_parser(description=None, defaults=None, *, representation='autoencoder
     parser.add_argument('--learning-rate', type=float, default=.02)
     parser.add_argument('--noise-floor', type=float, default=1e-6)
     parser.add_argument('--noise-floor-fraction', type=float, default=.05)
-    parser.add_argument('--sigma-prior', type=float, default=DEFAULT_SIGMA_PRIOR)
-    parser.add_argument('--gamma-prior', type=float, default=DEFAULT_GAMMA_PRIOR)
+    parser.add_argument('--sigma-prior', type=float, default=DEFAULT_SIGMA_PRIOR, action=ExplicitValue,
+                        help='Calibrated Sigma multiplier; with --noise-base d0 (default for dynamic arms) the D0 base multiplier (unset: 1).')
+    parser.add_argument('--gamma-prior', type=float, default=DEFAULT_GAMMA_PRIOR, action=ExplicitValue,
+                        help='Process variance; with --noise-base d0 the Gamma_hat multiplier (unset: 0.1).')
     parser.add_argument('--sigma-mode', choices=NOISE_MODES, default='fixed')
     parser.add_argument('--configurations', nargs='+', choices=('independent','dynamic'), default=['dynamic'])
     parser.add_argument('--hmm-switch', action=argparse.BooleanOptionalAction, default=True)

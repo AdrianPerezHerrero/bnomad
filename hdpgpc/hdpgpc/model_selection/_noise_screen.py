@@ -27,9 +27,16 @@ class NoisePriorScreenConfig:
     """Small work budgets, not new inference defaults.
 
     Wall time is checked between fits; an in-progress native fit is allowed to
-    finish. Representation preparation is outside this budget. Both priors use
-    the bounded range [1e-3, 10.0] by default. The fit budget includes grid pairs,
-    local refinement and repeat checks across clips/seeds.
+    finish. Representation preparation is outside this budget. The fit budget
+    includes grid pairs, local refinement and repeat checks across clips/seeds.
+
+    With given prior centres (noise_prior.base 'given', or a static model) the
+    screen proposes moment-calibrated scales and searches ``grid_points``
+    log-spaced values per axis over [1e-3, 10.0] by default, then refines off
+    the grid. With the 'd0' base the values are multipliers of bases estimated
+    once on the whole series: the screen tries the powers of ten inside
+    [1e-2, 10.0] by default ({0.01, 0.1, 1, 10} per axis), ignores
+    ``grid_points`` and does not refine, so recommendations stay round values.
     """
     train_size: int = 128
     validation_size: int = 32
@@ -130,16 +137,26 @@ def _scientific_signature(config):
     return hashlib.sha256(json.dumps(data, sort_keys=True, default=encode).encode()).hexdigest()
 
 
+def _active_gamma(prototype):
+    """Whether any output has a process covariance to screen (static factors do not)."""
+    return any(bool(np.count_nonzero(array(models[0].Gamma[-1])))
+               and not getattr(models[0], '_independent_factors', lambda: False)() for models in prototype)
+
+
+def _decades(low, high):
+    """Round values 10**k inside [low, high]; the bounds themselves when no power of ten lies inside."""
+    values = [10.0**k for k in range(math.ceil(math.log10(low) - 1e-9), math.floor(math.log10(high) + 1e-9) + 1)]
+    return np.asarray(values or sorted({low, high}))
+
+
 def _calibrate(values, grid, config, clips, sigma, gamma, seed):
     """Conservative proposal centres; moment diagnostics never certify clusters."""
     prototype = config.build_model().gpmodels
     sigma_ratios, gamma_ratios, diagnostics = [], [], []
-    active_gamma = False
+    active_gamma = _active_gamma(prototype)
     for output, models in enumerate(prototype):
         gp = models[0]
         Q, R, C = array(gp.Gamma[-1]), array(gp.Sigma[-1]), array(gp.C[-1])
-        independent = getattr(gp, '_independent_factors', lambda: False)()
-        active_gamma |= bool(np.count_nonzero(Q)) and not independent
         inverse = np.linalg.pinv(C)
         measured = np.diag(inverse @ R @ inverse.T)
         fixed = getattr(gp, 'fixed_observation_model', None)
@@ -207,22 +224,46 @@ def screen_noise_priors(observations, config_factory, *, grid, sigma_prior, gamm
         raise ValueError('Prior centres must be finite and positive')
     clips = _clips(len(values), options)
     base = config_factory(float(sigma_prior), float(gamma_prior))
+    noise = None
+    if base.noise_prior.base == 'd0':
+        # Estimate the bases once on the whole series, as the final fit will; clip fits then screen
+        # only the multipliers. Re-estimating on each short clip would use noisier, different bases.
+        from ._noise_base import apply_noise_bases, noise_bases
+        bases, info = noise_bases(base, values)
+        noise = dict(info, base='d0')
+        frozen_factory = config_factory
+        config_factory = lambda s, g: apply_noise_bases(frozen_factory(s, g), bases)
+        base = config_factory(float(sigma_prior), float(gamma_prior))
     if base.alignment.policy not in ('none', None) or base.inference.warp:
         raise ValueError('Prior screening requires alignment=none; held-out warp densities are not implemented')
     if base.numerics.cuda:
         raise ValueError('Prior screening currently requires CPU inference')
     with _runtime():
         return _screen(values, coordinates, config_factory, sigma_prior, gamma_prior,
-                       base, clips, options, progress)
+                       base, clips, options, progress, noise)
 
 
-def _screen(values, grid, factory, sigma, gamma, base, clips, options, progress):
+def _screen(values, grid, factory, sigma, gamma, base, clips, options, progress, noise=None):
     started = time.perf_counter()
-    sigma0, gamma0, calibration = _calibrate(values, grid, base, clips, sigma, gamma, options.seed)
-    ranges = [options.sigma_range or (1e-3, 10.),
-              options.gamma_range or (1e-3, 10.)]
-    axes = [np.geomspace(*bounds, options.grid_points) if bounds[0] != bounds[1]
-            else np.asarray([bounds[0]]) for bounds in ranges]
+    if noise is None:
+        sigma0, gamma0, calibration = _calibrate(values, grid, base, clips, sigma, gamma, options.seed)
+        ranges = [options.sigma_range or (1e-3, 10.),
+                  options.gamma_range or (1e-3, 10.)]
+        axes = [np.geomspace(*bounds, options.grid_points) if bounds[0] != bounds[1]
+                else np.asarray([bounds[0]]) for bounds in ranges]
+    else:
+        # D0 base: the multipliers mean the same in every domain, so screen round values (decades).
+        sigma0, gamma0 = sigma, gamma
+        calibration = {'method': 'D0 bases estimated once on the whole series; round multipliers screened',
+                       'active_gamma': _active_gamma(base.build_model().gpmodels), 'noise_prior': noise,
+                       'caveat': 'The bases are second moments of all rows, validation rows included; '
+                                 'labels are never used'}
+        ranges = [options.sigma_range or (1e-2, 10.),
+                  options.gamma_range or (1e-2, 10.)]
+        axes = [_decades(*bounds) for bounds in ranges]
+    # The runners' --noise-base default is 'd0': name the base so a recommendation keeps its meaning.
+    base_flag = ('--noise-base d0 ' if noise is not None
+                 else '--noise-base given ' if calibration['active_gamma'] else '')
     if not calibration['active_gamma']:
         axes[1] = [float(np.clip(gamma, *ranges[1]))]
     candidates, calls = [], 0
@@ -231,7 +272,8 @@ def _screen(values, grid, factory, sigma, gamma, base, clips, options, progress)
     # Hold back work for robustness checks instead of spending every fit on
     # unique grid pairs. Tiny explicit budgets still test more than one pair.
     confirmation_reserve = min(3*(2*len(clips)-1), options.max_fits//3)
-    refinement_reserve = min(4, options.max_fits//6)
+    # Off-grid refinement only for the moment-calibrated scales; D0 multipliers stay round values.
+    refinement_reserve = min(4, options.max_fits//6) if noise is None else 0
     coarse_limit = options.max_fits-confirmation_reserve-refinement_reserve
 
     def exhausted():
@@ -377,7 +419,8 @@ def _screen(values, grid, factory, sigma, gamma, base, clips, options, progress)
             'confirmation_complete': all(any(f['block'] == b and f['seed'] == seed
                 for f in successes(winner)) for b in range(len(clips))
                 for seed in (options.seed, options.seed+1)),
-            'cli': f"--sigma-prior {winner['sigma_prior']!r} --gamma-prior {winner['gamma_prior']!r}"}
+            'cli': (base_flag + f"--sigma-prior {winner['sigma_prior']!r} "
+                    f"--gamma-prior {winner['gamma_prior']!r}")}
     return {'schema_version': 1, 'status': 'ok' if recommendation is not None else 'failed',
         'options': asdict(options), 'seconds': time.perf_counter()-started, 'fit_calls': calls,
         'budget_exhausted': stopped or exhausted(), 'calibration': calibration,

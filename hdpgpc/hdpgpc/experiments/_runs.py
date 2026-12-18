@@ -67,10 +67,17 @@ def code_digest():
 
 
 def experiment_settings(args):
-    return {key: value for key, value in vars(args).items()
-            if key not in ('output_dir', 'resume', 'download', 'datasets', 'records', 'clutches',
-                           'list_records', 'single_dataset', 'archive_sha256') and not key.startswith('_')
-            and (not key.startswith('screen_') or getattr(args, 'screen_priors', False))}
+    settings = {key: value for key, value in vars(args).items()
+                if key not in ('output_dir', 'resume', 'download', 'datasets', 'records', 'clutches',
+                               'list_records', 'single_dataset', 'archive_sha256',
+                               'sigma_prior_explicit', 'gamma_prior_explicit') and not key.startswith('_')
+                and (not key.startswith('screen_') or getattr(args, 'screen_priors', False))}
+    if settings.get('noise_base') == 'd0' and 'd0_sigma_prior' in settings:
+        # Record the d0 multipliers actually used, not whether a flag was spelled out: a run then has one
+        # identity per fit, and replaying these settings reproduces the multipliers.
+        from ._arguments import noise_multipliers
+        settings['d0_sigma_prior'], settings['d0_gamma_prior'] = noise_multipliers(args)
+    return settings
 
 
 class ExperimentRun:

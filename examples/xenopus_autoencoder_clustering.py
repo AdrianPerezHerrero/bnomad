@@ -7,8 +7,9 @@ python examples/xenopus_autoencoder_clustering.py --configurations independent d
 Use the existing tied linear orthonormal autoencoder, calibrated separately
 per clutch and frozen during state inference. Defaults fit both clutches with
 dynamic states and left-to-right assignments using the selected configuration
-below. Both clutches use sigma-prior=0.1 and gamma-prior=0.1 by default;
-explicit CLI arguments override these values for all selected clutches.
+below. Dynamic arms default to --noise-base d0 with multipliers 0.01 and 0.1;
+independent arms and --noise-base given use sigma-prior=0.1 and gamma-prior=0.1.
+Explicit CLI arguments override these values for all selected clutches.
 Shared arguments, full-gene preparation, sample QC, reference segmentation
 plots and output schemas match the other expression experiments.
 """

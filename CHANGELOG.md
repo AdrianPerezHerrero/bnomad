@@ -23,10 +23,20 @@
   `--noise-base d0`. With `d0`, `fit` estimates the LDS noise prior centres from
   its own data: within-regime one-step increments of the latent codes give D0,
   Σ = σ·(C D0 Cᵀ + c P⊥) and Γ = γ·floor(D0 + 2 D1). `--sigma-prior` and
-  `--gamma-prior` then mean the same multipliers in every domain. The default
-  stays `given`; recipes without the section serialize and fit as before.
-  Static arms keep their own centres. The resolved prior is reported by
-  `noise_prior_`, `runtime.json` and `noise_prior.npz`.
+  `--gamma-prior` then mean the same multipliers in every domain. Recipes
+  without the section serialize and fit as before (`given`). Static arms keep
+  their own centres. The resolved prior is reported by `noise_prior_`,
+  `runtime.json` and `noise_prior.npz`.
+- The experiment runners now default to `--noise-base d0` on dynamic arms with a
+  calibrated affine map. Unset multipliers are 1 and 0.1 (expression and image
+  sequences: 0.01 and 0.1); explicit `--sigma-prior`/`--gamma-prior` replace
+  them. GP waveform and static arms keep `given`. Pass `--noise-base given` to
+  reproduce earlier runs. `HDPGPCConfig.noise_prior` still defaults to `given`.
+  Run settings record the d0 multipliers used, so spelling out a default does
+  not change a run's identity.
+- `--screen-priors` under the d0 base estimates the bases once on the whole
+  series and screens the powers of ten in [0.01, 10] without refinement.
+  Recommendations name the base (`--noise-base d0 ...`).
 
 # 0.3.0 — native implementation migration
 

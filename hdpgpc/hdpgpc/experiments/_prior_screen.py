@@ -17,13 +17,16 @@ def add_screen_arguments(parser):
                        help='Independent clips spread across the record (default: 5).')
     group.add_argument('--screen-iterations', type=int, default=2)
     group.add_argument('--screen-grid-points', type=int, default=5,
-                       help='Logarithmic values per active prior axis (default: 5, a 25-pair grid).')
+                       help='Logarithmic values per active prior axis with --noise-base given (default: 5, '
+                            'a 25-pair grid). With --noise-base d0 the screen tries the powers of ten in the range.')
     group.add_argument('--screen-max-fits', type=int, default=60,
                        help='Total pilot-fit budget, including refinement and repeat checks (default: 60).')
     group.add_argument('--screen-sigma-range', type=float, nargs=2, metavar=('LOW', 'HIGH'),
-                       help='Override sigma screening bounds (default: 0.001 to 10.0).')
+                       help='Override sigma screening bounds (default: 0.01 to 10.0 for the d0 multipliers, '
+                            '0.001 to 10.0 with --noise-base given).')
     group.add_argument('--screen-gamma-range', type=float, nargs=2, metavar=('LOW', 'HIGH'),
-                       help='Override gamma screening bounds (default: 0.001 to 10.0).')
+                       help='Override gamma screening bounds (default: 0.01 to 10.0 for the d0 multipliers, '
+                            '0.001 to 10.0 with --noise-base given).')
 
 
 def options_from_args(args):
@@ -60,6 +63,8 @@ def screen_experiment(values, grid, args, run, config_builder):
     def factory(sigma, gamma):
         candidate = copy(args)
         candidate.sigma_prior, candidate.gamma_prior = sigma, gamma
+        # Screened values are explicit: under the d0 base they are the multipliers, not the defaults.
+        candidate.sigma_prior_explicit = candidate.gamma_prior_explicit = True
         return config_builder(candidate)
 
     def progress(item):
@@ -68,10 +73,14 @@ def screen_experiment(values, grid, args, run, config_builder):
                   f"sigma={item['sigma_prior']:.5g}, gamma={item['gamma_prior']:.5g}; "
                   f"{item['stage']} {item['status']} ({item['seconds']:.2f}s)", flush=True)
 
-    base = factory(args.sigma_prior, args.gamma_prior)
+    # Anchor at the values the normal fit would use: the d0 multipliers when that base applies.
+    plain = config_builder(copy(args))
+    anchor = ((plain.noise_prior.sigma, plain.noise_prior.gamma) if plain.noise_prior.base == 'd0'
+              else (args.sigma_prior, args.gamma_prior))
+    base = factory(*anchor)
     (run.path/'config.yaml').write_text(base.to_yaml(), encoding='utf-8')
     result = screen_noise_priors(values, factory, grid=grid,
-        sigma_prior=args.sigma_prior, gamma_prior=args.gamma_prior,
+        sigma_prior=anchor[0], gamma_prior=anchor[1],
         options=options_from_args(args), progress=progress)
     result['dataset'] = run.dataset
     result['run_id'] = run.run_id

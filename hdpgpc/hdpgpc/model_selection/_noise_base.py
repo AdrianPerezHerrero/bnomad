@@ -125,25 +125,37 @@ def noise_bases(config, values):
     return dict(Sigma=Sigma, Gamma=Gamma), info
 
 
-def resolve_noise_prior(config, values):
-    """The configuration a fit builds from, and what was resolved (None when the base is 'given')."""
+def apply_noise_bases(config, bases):
+    """Install sigma·Sigma_base and gamma·Gamma_hat (the config's multipliers) as given prior centres.
+
+    The result has the default noise_prior ('given'): it is a concrete recipe, and recipes that differ only
+    in their multipliers then differ only in their variance centres.
+    """
+    from ..config import NoisePolicyConfig, NoisePriorConfig
     prior = config.noise_prior
-    if prior.base == 'given':
-        return config, None
-    from ..config import NoisePolicyConfig
     obs, dyn = config.observation, config.dynamics
     if obs.C_policy is None and obs.Sigma_policy is None:
         raise ValueError("The 'd0' noise prior needs explicit observation policies (C_policy/Sigma_policy), "
                          'not the legacy observation.scope')
-    start = perf_counter()
-    bases, info = noise_bases(config, values)
     Sigma, Gamma = prior.sigma * bases['Sigma'], prior.gamma * bases['Gamma']
     obs = replace(obs, Sigma_policy=replace(obs.Sigma_policy or NoisePolicyConfig(), value=Sigma))
     dyn = replace(dyn, ini_gamma=float(np.trace(Gamma) / len(Gamma)),
                   Gamma_policy=replace(dyn.Gamma_policy or NoisePolicyConfig(), value=Gamma))
     emission = replace(config.emission, ini_sigma=float(np.trace(Sigma) / len(Sigma)))
-    resolved = replace(config, observation=obs, dynamics=dyn, emission=emission)
+    resolved = replace(config, observation=obs, dynamics=dyn, emission=emission, noise_prior=NoisePriorConfig())
     resolved.validate(for_build=True)
+    return resolved
+
+
+def resolve_noise_prior(config, values):
+    """The configuration a fit builds from, and what was resolved (None when the base is 'given')."""
+    prior = config.noise_prior
+    if prior.base == 'given':
+        return config, None
+    start = perf_counter()
+    bases, info = noise_bases(config, values)
+    resolved = apply_noise_bases(config, bases)
     info.update(base=prior.base, sigma=float(prior.sigma), gamma=float(prior.gamma),
-                Sigma=Sigma, Gamma=Gamma, seconds=round(perf_counter() - start, 3))
+                Sigma=prior.sigma * bases['Sigma'], Gamma=prior.gamma * bases['Gamma'],
+                seconds=round(perf_counter() - start, 3))
     return resolved, info

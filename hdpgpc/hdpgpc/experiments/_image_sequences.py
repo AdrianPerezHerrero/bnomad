@@ -6,7 +6,7 @@ from time import perf_counter
 import numpy as np
 
 from .. import HDPGPC
-from .._defaults import DEFAULT_SIGMA_PRIOR, DEFAULT_GAMMA_PRIOR
+from .._defaults import DEFAULT_SIGMA_PRIOR, DEFAULT_GAMMA_PRIOR, D0_SLOW_SIGMA_PRIOR
 from ..config import MatrixPolicyConfig, NoisePolicyConfig, with_mfa_emission
 from ..diagnostics import (model_latent_trajectories, plot_latent_trajectories,
                            plot_image_clustering_summary)
@@ -24,6 +24,7 @@ def build_image_parser(dataset, description, defaults, *, representation):
         raise ValueError('Unknown image observation representation')
     selected = dict(records=['1'], components=10, calibration_samples=400,
                     sigma_prior=DEFAULT_SIGMA_PRIOR, gamma_prior=DEFAULT_GAMMA_PRIOR, sigma_mode='fixed',
+                    d0_sigma_prior=D0_SLOW_SIGMA_PRIOR,
                     offline_strategy='split_merge', split_merge_refine_steps=1,
                     exploration_steps=5, hdp_preset='balanced',
                     fit_gp=False, alignment='none', lds_plots=False,
