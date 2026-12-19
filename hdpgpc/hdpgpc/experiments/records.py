@@ -19,8 +19,9 @@ from ..datasets import (load_mitbih_record, load_daphnet_record, window_daphnet_
 from ..emissions import estimate_pca_observation, estimate_autoencoder_observation, AffineGaussianObservation
 from ..dynamics import estimate_lds_noise_priors
 from ..preprocessing import prepare_sequences, normalize_samples
-from ._arguments import inference_config, numerical_config
-from ._arguments import add_common_arguments, alignment_policy, lds_update, validate_common, validate_affine, NOISE_MODES
+from ._arguments import inference_config, numerical_config, ExplicitValue
+from ._arguments import (add_common_arguments, alignment_policy, lds_update, validate_common, validate_affine,
+                         with_noise_prior, NOISE_MODES)
 from ._runs import ExperimentRun, source_digest, experiment_settings, save_results, append_summary, log_configuration
 
 ROOT = Path.cwd()
@@ -52,11 +53,14 @@ def build_parser(dataset='mitbih', representation='waveform', description=None, 
     parser.add_argument('--gamma-mode', choices=NOISE_MODES)
     parser.add_argument('--shrink-strength', type=float, default=10.)
     parser.add_argument('--lds-inducing-points', type=int, default=0)
-    parser.add_argument('--sigma-prior', type=float,
+    parser.add_argument('--sigma-prior', type=float, action=ExplicitValue,
                         default=DEFAULT_SIGMA_PRIOR,
-                        help='Waveform noise variance; for PCA/autoencoder, multiplier of calibrated Sigma (1 preserves calibration).')
-    parser.add_argument('--gamma-prior', type=float, default=DEFAULT_GAMMA_PRIOR,
-                        help='Process covariance prior center is this variance times identity, including PCA/autoencoder.')
+                        help='Waveform noise variance; for PCA/autoencoder with --noise-base given, multiplier of '
+                             'calibrated Sigma (1 preserves calibration). With --noise-base d0 (the default for '
+                             'PCA/autoencoder) the multiplier of the D0 base (unset: 1).')
+    parser.add_argument('--gamma-prior', type=float, default=DEFAULT_GAMMA_PRIOR, action=ExplicitValue,
+                        help='Process covariance prior center is this variance times identity, including PCA/autoencoder '
+                             'with --noise-base given. With --noise-base d0 the multiplier of Gamma_hat (unset: 0.1).')
     parser.add_argument('--lengthscale', type=float, default=.15 if dataset == 'daphnet' else 1.)
     parser.add_argument('--gp-noise', type=float, default=.01 if dataset == 'daphnet' else 1.)
     parser.add_argument('--lengthscale-bounds', nargs=2, type=float, default=(.02, 2.) if dataset == 'daphnet' else (.1, 10.))
@@ -126,8 +130,8 @@ def make_config(grid, args, outputs=1, decoder=None, noise_scales=None):
         multi_output=MultiOutputConfig(n_outputs=outputs, share_gp=True, use_snr=False),
         numerics=numerical_config(args))
     if decoder is not None:
-        return with_fixed_observation_model(config, decoder,
-                    sigma_policy=NoisePolicyConfig(mode=args.sigma_mode or 'fixed'))
+        return with_noise_prior(with_fixed_observation_model(config, decoder,
+                    sigma_policy=NoisePolicyConfig(mode=args.sigma_mode or 'fixed')), args)
     config = with_lds_preset(config, args.lds_preset, shrink_strength=args.shrink_strength)
     dynamics, observation = config.dynamics, config.observation
     for name, mode in (('A', args.a_mode), ('C', args.c_mode)):
@@ -141,7 +145,7 @@ def make_config(grid, args, outputs=1, decoder=None, noise_scales=None):
         dynamics = replace(dynamics, Gamma_policy=NoisePolicyConfig(mode=args.gamma_mode))
     if args.sigma_mode:
         observation = replace(observation, Sigma_policy=NoisePolicyConfig(mode=args.sigma_mode))
-    return replace(config, dynamics=dynamics, observation=observation)
+    return with_noise_prior(replace(config, dynamics=dynamics, observation=observation), args)
 
 
 def run_record(values, labels, grid, args, run, metadata, row_metadata, colors=None):

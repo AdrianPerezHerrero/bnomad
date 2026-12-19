@@ -8,8 +8,10 @@ python examples/mitbih_autoencoder_clustering.py --records all --resume
 Set defaults below or use --help. Shared stages: prepare, calibrate, configure,
 fit, report. Chronological records retain HMM transitions. Each run saves its
 configuration, log, assignments, metrics and selected plots in its own folder.
---sigma-prior multiplies the calibrated decoder covariance (default 0.1), while
---gamma-prior sets the process covariance prior variance times identity.
+The noise priors default to --noise-base d0: --sigma-prior and --gamma-prior
+multiply bases estimated from the codes (unset: 1 and 0.1). With --noise-base
+given, --sigma-prior multiplies the calibrated decoder covariance (default 0.1)
+and --gamma-prior sets the process covariance prior variance times identity.
 See docs/experiment_workflows.md for controls and approximation constraints.
 """
 from hdpgpc.experiments.records import build_parser, make_config, run_records

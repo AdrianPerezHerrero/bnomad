@@ -57,7 +57,7 @@ class ConfigurationTests(unittest.TestCase):
                          (2., 3., .4, .5))
         preset = ModelState(replace(config, hdp=HDPConfig(hdp_hyp='balanced')))
         self.assertEqual((preset.gamma, preset.transAlpha, preset.startAlpha, preset.kappa),
-                         (1000., 100., 1., 0.))
+                         (1., 10., 1., 0.))
         for name in ('gamma', 'trans_alpha', 'start_alpha', 'kappa'):
             for value in (-1., float('nan'), float('inf'), True):
                 with self.subTest(name=name, value=value), self.assertRaises(ValueError):

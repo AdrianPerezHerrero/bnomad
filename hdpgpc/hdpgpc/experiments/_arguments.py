@@ -5,11 +5,62 @@ import math
 NOISE_MODES = ('fixed', 'cluster', 'cluster_diagonal', 'shared', 'shared_diagonal')
 
 
+class ExplicitValue(argparse.Action):
+    """Store the value and record that it was given on the command line (``<dest>_explicit``).
+
+    --sigma-prior and --gamma-prior hold the runner's given centres by default; under the d0 base an
+    unset flag falls back to the runner's d0 multiplier instead, so the two defaults can differ.
+    """
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, f'{self.dest}_explicit', True)
+
+
+def _explicit(args, name):
+    return bool(getattr(args, f'{name}_explicit', False))
+
+
+def noise_multipliers(args):
+    """The --noise-base d0 multipliers: explicit flags, otherwise the runner's d0 defaults."""
+    from .._defaults import D0_SIGMA_PRIOR, D0_GAMMA_PRIOR
+    sigma = args.sigma_prior if _explicit(args, 'sigma_prior') else getattr(args, 'd0_sigma_prior', D0_SIGMA_PRIOR)
+    gamma = (args.gamma_prior if _explicit(args, 'gamma_prior') and args.gamma_prior is not None
+             else getattr(args, 'd0_gamma_prior', D0_GAMMA_PRIOR))
+    return float(sigma), float(gamma)
+
+
 def add_dynamics_clock_argument(parser):
     parser.add_argument('--dynamics-clock', '--dynamical-clock',
                         choices=('cluster-clock', 'cluster-clock-jump', 'physical-clock'),
                         default='cluster-clock', help='Retained observations, contiguous bouts with independent starts, '
                         'or a shared regular sampling clock.')
+
+
+def with_noise_prior(config, args):
+    """Install the d0 noise base with its multipliers (see noise_multipliers).
+
+    A static arm (A fixed at 0, or model_type static) has no one-step change to measure and keeps the
+    runner's own centres, so one invocation can fit dynamic and static arms side by side. By default
+    (--noise-base not given) d0 also skips arms without a calibrated affine map, such as GP waveforms,
+    where it has not been studied; an explicit --noise-base d0 installs it on every dynamic arm.
+    """
+    from dataclasses import replace
+    import numpy as np
+    from ..config import NoisePriorConfig
+    if getattr(args, 'noise_base', 'given') == 'given':
+        return config
+    dynamics = config.dynamics
+    types = dynamics.model_type if isinstance(dynamics.model_type, (list, np.ndarray)) else [dynamics.model_type]
+    A = dynamics.A_policy
+    if any(t == 'static' for t in types) or (
+            A is not None and A.mode == 'fixed' and A.value is not None and not np.any(A.value)):
+        return config
+    C = config.observation.C_policy
+    if not _explicit(args, 'noise_base') and (C is None or C.value is None or config.alignment.policy not in ('none', None)):
+        return config
+    sigma, gamma = noise_multipliers(args)
+    return replace(config, noise_prior=NoisePriorConfig(base=args.noise_base, sigma=sigma, gamma=gamma))
 
 
 def add_common_arguments(parser, *, defaults=None, ordered=False):
@@ -37,7 +88,10 @@ def add_common_arguments(parser, *, defaults=None, ordered=False):
     parser.add_argument('--max-clusters', type=int, default=30)
     parser.add_argument('--hdp-preset', choices=(
         'less', 'less_extra_sticky', 'balanced', 'balanced_sticky', 'more', 'more_sticky',
-        'more_extra_sticky', 'max'), default='max')
+        'more_extra_sticky', 'max'), default='max',
+        help='HDP concentration preset. With HMM assignments: gamma=1 and transAlpha 30/10/3/0.01 for '
+             'less/balanced/more/max; *_sticky adds kappa=1000 and *_extra_sticky kappa=10000. Finer '
+             'states come mainly from a smaller --sigma-prior. See docs/hdp_presets.md.')
     parser.add_argument('--transition-topology', '--topology', choices=('ergodic', 'left_to_right'), default='ergodic',
                         help='Left-to-right requires HMM assignments and offline split_merge; regimes cannot recur.')
     parser.add_argument('--ordered-hdp-solver', '--ordered-hpd-solver',
@@ -49,6 +103,15 @@ def add_common_arguments(parser, *, defaults=None, ordered=False):
     parser.add_argument('--lds-scoring', choices=('final', 'historical'), default='final')
     parser.add_argument('--lds-step-size', type=float, default=.2)
     add_dynamics_clock_argument(parser)
+    from .._defaults import D0_SIGMA_PRIOR, D0_GAMMA_PRIOR
+    parser.add_argument('--noise-base', choices=('given', 'd0'), default='d0', action=ExplicitValue,
+                        help="Centres of the LDS noise priors (default: d0). 'd0' estimates them from the fitted "
+                        'data (within-regime one-step latent change); --sigma-prior and --gamma-prior then multiply '
+                        'those estimates in every domain alike, defaulting to the runner\'s d0 multipliers '
+                        "(generally 1 and 0.1). 'given' restores the runner's own centres. Static arms (A fixed at 0) "
+                        "always keep 'given'; arms without a calibrated affine map (GP waveforms) keep it unless "
+                        "d0 is passed explicitly.")
+    parser.set_defaults(d0_sigma_prior=D0_SIGMA_PRIOR, d0_gamma_prior=D0_GAMMA_PRIOR)
     parser.add_argument('--constant-input', '--latent-equilibrium', dest='constant_input',
                         action=argparse.BooleanOptionalAction, default=False,
                         help='Learn an affine latent transition A z + b; a stable A permits a learned equilibrium.')

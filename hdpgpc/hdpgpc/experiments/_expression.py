@@ -7,12 +7,12 @@ from pathlib import Path
 import numpy as np
 
 from .. import HDPGPC
-from .._defaults import DEFAULT_SIGMA_PRIOR, DEFAULT_GAMMA_PRIOR
+from .._defaults import DEFAULT_SIGMA_PRIOR, DEFAULT_GAMMA_PRIOR, D0_SLOW_SIGMA_PRIOR
 from ..diagnostics import cluster_label_statistics, model_latent_trajectories, plot_latent_trajectories
 from ..emissions import (estimate_mfa_observation, estimate_pca_observation,
                          estimate_autoencoder_observation, AffineGaussianObservation)
 from ..preprocessing import fit_pca_projection
-from ._arguments import add_common_arguments, validate_common, validate_affine, NOISE_MODES
+from ._arguments import add_common_arguments, validate_common, validate_affine, NOISE_MODES, ExplicitValue
 from ._affine import make_config
 from ._runs import (ExperimentRun, experiment_settings, save_results, append_summary,
                     log_configuration, write_json, save_mfa_posteriors)
@@ -21,7 +21,7 @@ from ._runs import (ExperimentRun, experiment_settings, save_results, append_sum
 DEFAULTS = dict(schedule='offline', offline_strategy='split_merge',
     split_merge_refine_steps=1, exploration_steps=5, max_clusters=20,
     hdp_preset='balanced', fit_gp=False, alignment='none', hard_assignments=False,
-    lds_plots=False, lds_dynamics_plots=False)
+    lds_plots=False, lds_dynamics_plots=False, d0_sigma_prior=D0_SLOW_SIGMA_PRIOR)
 
 
 def build_parser(description=None, defaults=None, *, dataset='expression', representation='mfa'):
@@ -41,10 +41,13 @@ def build_parser(description=None, defaults=None, *, dataset='expression', repre
     parser.add_argument('--components', '--latent-dim', type=int, default=10,
                         help='Latent state dimension, smaller than the observation dimension.')
     parser.add_argument('--calibration-samples', type=int, default=400)
-    parser.add_argument('--sigma-prior', type=float,
+    parser.add_argument('--sigma-prior', type=float, action=ExplicitValue,
                         default=DEFAULT_SIGMA_PRIOR,
-                        help='Multiplier of the calibrated observation covariance.')
-    parser.add_argument('--gamma-prior', type=float, default=DEFAULT_GAMMA_PRIOR)
+                        help='Multiplier of the calibrated observation covariance (independent arms, or --noise-base '
+                             'given). Dynamic arms default to --noise-base d0, where it multiplies the D0 base '
+                             '(unset: 0.01); an explicit value applies to both arms.')
+    parser.add_argument('--gamma-prior', type=float, default=DEFAULT_GAMMA_PRIOR, action=ExplicitValue,
+                        help='Process variance with --noise-base given; the multiplier of Gamma_hat with d0 (unset: 0.1).')
     parser.add_argument('--noise-floor', type=float, default=1e-6)
     if representation == 'mfa':
         parser.add_argument('--mean-precision', type=float, default=1.)

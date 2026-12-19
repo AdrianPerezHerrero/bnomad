@@ -15,6 +15,21 @@ from ._iid import (update_iid_weights, expected_log_iid_weights,
                    iid_linear_elbo)
 from . import _topology
 
+# HMM presets (2026-12 calibration, docs/hdp_presets.md): gamma=1, startAlpha=1 and the
+# transition concentration below. Smaller transAlpha lets each row follow its own counts,
+# which keeps more states; at a fixed observation multiplier the mean state count rose
+# 3.9 / 5.0 / 6.3 / 7.1 from less to max over 18 recordings. `max` is the pre-2026-12 value.
+HDP_TRANS_ALPHA = {'less': 30.0, 'balanced': 10.0, 'more': 3.0, 'max': 0.01}
+# Sticky variants keep their base values and add self-transition mass. In an earlier pilot,
+# kappa below about 1000 changed few fits and 1000 shortened segments. The extra value is ten
+# times that and has not been calibrated.
+STICKY_KAPPA = 1e+03
+EXTRA_STICKY_KAPPA = 1e+04
+HDP_PRESETS = {'less': ('less', 0.0), 'less_extra_sticky': ('less', EXTRA_STICKY_KAPPA),
+               'balanced': ('balanced', 0.0), 'balanced_sticky': ('balanced', STICKY_KAPPA),
+               'more': ('more', 0.0), 'more_sticky': ('more', STICKY_KAPPA),
+               'more_extra_sticky': ('more', EXTRA_STICKY_KAPPA), 'max': ('max', 0.0)}
+
 
 def _stick_masses(rho, remainder=True):
     """Stick weights with the optional residual mass as the last element."""
@@ -67,38 +82,25 @@ class HDPVariational:
             raise AttributeError(name)
 
     def set_hyperparameters(self, hdp_hyp):
-        """Resolve the existing preset for Markov or independent assignments.
+        """Resolve the named preset for Markov or independent assignments.
 
-        HMM profiles retain their calibrated joint concentrations. Without an
-        HMM, gamma alone controls the mixture stick prior; its preset ordering
-        increases from less to max. Transition/start concentrations and sticky
-        mass are inactive in the independent-label objective.
+        With an HMM, the presets share gamma=1 and startAlpha=1 and differ in
+        the transition concentration transAlpha, which sets how strongly each
+        row is pooled towards the global weights (see docs/hdp_presets.md for
+        the 2026-12 calibration under the D0 noise base). A sticky variant
+        keeps its base values and adds the self-transition mass kappa. Without
+        an HMM, gamma alone controls the mixture stick prior; its preset
+        ordering increases from less to max. Transition/start concentrations
+        and sticky mass are inactive in the independent-label objective.
         """
 
-        # HDP Hyperparams
-        if hdp_hyp in ('less', 'less_extra_sticky'):
-            # Less clusters scheme
-            self.gamma = 1e+03
-            self.transAlpha = 1e+03
-            self.startAlpha = 1e+00
-            self.kappa = 100.0 if hdp_hyp == 'less_extra_sticky' else 0.0
-        elif hdp_hyp in ('balanced', 'balanced_sticky'):
-            #Balanced scheme
-            self.gamma = 1e+03
-            self.transAlpha = 1e+02
-            self.startAlpha = 1e+00
-            self.kappa = 10.0 if hdp_hyp == 'balanced_sticky' else 0.0
-        elif hdp_hyp in ('more', 'more_sticky', 'more_extra_sticky'):
-            #More clusters scheme
-            self.gamma = 1e+01
-            self.transAlpha = 1e+02
-            self.startAlpha = 1e+00
-            self.kappa = {'more': 0.0, 'more_sticky': 10.0, 'more_extra_sticky': 100.0}[hdp_hyp]
-        elif hdp_hyp == 'max':
+        # HDP Hyperparams: transAlpha of the base preset, kappa of its sticky variants.
+        base, kappa = HDP_PRESETS.get(hdp_hyp, (None, None))
+        if base is not None:
             self.gamma = 1e+00
-            self.transAlpha = 1e-02
+            self.transAlpha = HDP_TRANS_ALPHA[base]
             self.startAlpha = 1e+00
-            self.kappa = 0.0
+            self.kappa = kappa
 
         if not self._state.hmm_switch:
             self.gamma = {'less': 0.001, 'less_extra_sticky': 0.001,

@@ -18,7 +18,8 @@ from ..diagnostics import (model_latent_trajectories, plot_latent_trajectories,
                            plot_image_clustering_summary)
 from ..emissions import AffineGaussianObservation, estimate_pca_observation
 from ._arguments import inference_config, numerical_config
-from ._arguments import add_common_arguments, validate_common, validate_affine, lds_update, NOISE_MODES
+from ._arguments import (add_common_arguments, validate_common, validate_affine, lds_update, with_noise_prior, ExplicitValue,
+                         NOISE_MODES)
 from ._runs import (ExperimentRun, experiment_settings, save_results, append_summary,
                     log_configuration, source_digest, write_json)
 from . import _koopman
@@ -52,9 +53,11 @@ def build_parser(description=None):
     parser.add_argument('--calibration-samples', type=int, default=400)
     parser.add_argument('--calibration-sampling', choices=('uniform', 'prefix'), default='uniform')
     parser.add_argument('--noise-floor', type=float, default=1e-8, help='PCA residual variance floor.')
-    parser.add_argument('--sigma-prior', type=float, default=DEFAULT_SIGMA_PRIOR, help='Multiplier of known/calibrated observation covariance.')
-    parser.add_argument('--gamma-prior', type=float, default=DEFAULT_GAMMA_PRIOR,
-                        help='Initial per-coordinate process variance (default: 0.1).')
+    parser.add_argument('--sigma-prior', type=float, default=DEFAULT_SIGMA_PRIOR, action=ExplicitValue,
+                        help='Multiplier of known/calibrated observation covariance; with --noise-base d0 (default) the D0 base multiplier (unset: 1).')
+    parser.add_argument('--gamma-prior', type=float, default=DEFAULT_GAMMA_PRIOR, action=ExplicitValue,
+                        help='Initial per-coordinate process variance (default: 0.1); with --noise-base d0 the '
+                             'Gamma_hat multiplier (unset: 0.1).')
     parser.add_argument('--sigma-mode', choices=NOISE_MODES, default=None)
     parser.add_argument('--a-mode', choices=('cluster', 'fixed'), default='cluster',
                         help='Learn cluster A, or fix A=0 for an independence control.')
@@ -110,7 +113,7 @@ def make_config(args, decoder, gamma):
     if args.a_mode == 'fixed':
         dynamics = replace(dynamics, A_policy=MatrixPolicyConfig(
             mode='fixed', value=np.zeros((decoder.latent_dim, decoder.latent_dim))))
-    config = replace(config, dynamics=dynamics)
+    config = with_noise_prior(replace(config, dynamics=dynamics), args)
     return _koopman.configure(config, decoder, args) if args.representation == 'koopman' else config
 
 

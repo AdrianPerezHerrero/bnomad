@@ -89,11 +89,15 @@ class HDPComponentTests(unittest.TestCase):
         component = HDPVariational(context)
         component.set_hyperparameters('unrecognized')
         self.assertEqual(vars(context),{'hmm_switch': True})
-        for name,expected in (('less',(1000.,1000.,1.,0.)),('balanced',(1000.,100.,1.,0.)),('more',(10.,100.,1.,0.))):
+        for name,expected in (('less',(1.,30.,1.,0.)),('less_extra_sticky',(1.,30.,1.,1e4)),
+                              ('balanced',(1.,10.,1.,0.)),('balanced_sticky',(1.,10.,1.,1e3)),
+                              ('more',(1.,3.,1.,0.)),('more_sticky',(1.,3.,1.,1e3)),
+                              ('more_extra_sticky',(1.,3.,1.,1e4)),('max',(1.,.01,1.,0.))):
             component.set_hyperparameters(name)
             self.assertEqual(tuple(getattr(context,key) for key in ('gamma','transAlpha','startAlpha','kappa')),expected)
+        component.set_hyperparameters('more')
         component.set_hyperparameters('unrecognized')
-        self.assertEqual(context.gamma,10.)
+        self.assertEqual(context.transAlpha,3.)
 
     def test_all_schedules_use_dirichlet_expected_log_probabilities(self):
         assert_snapshot(self,expected_logs(HDPVariational),REFERENCE['expected_logs'])

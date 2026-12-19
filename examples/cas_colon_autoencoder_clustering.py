@@ -10,7 +10,9 @@ as cas_colon_pca_clustering.py. Train a tied linear autoencoder on up to 400
 frames per segment, then freeze its encoder/decoder. The existing HDP-GPC learns
 cluster-specific A/Gamma using the exact affine Gaussian observation model.
 Sigma defaults to fixed diagonal reconstruction noise; --sigma-mode can change
-its supported policy. --sigma-prior multiplies calibrated Sigma; --gamma-prior
+its supported policy. Dynamic arms default to --noise-base d0: --sigma-prior and
+--gamma-prior multiply the data-driven bases (unset: 0.01 and 0.1). With
+--noise-base given, --sigma-prior multiplies calibrated Sigma and --gamma-prior
 sets the process covariance center times identity. No nonlinear decoder or
 approximate LDS inference is introduced. See docs/cas_colon_autoencoder.md.
 """

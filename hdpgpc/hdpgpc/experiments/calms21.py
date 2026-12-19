@@ -16,8 +16,10 @@ REPRESENTATIONS = ('autoencoder', 'mfa', 'pca', 'koopman')
 
 
 def build_parser(description=None, *, representation='autoencoder'):
+    from .._defaults import D0_SIGMA_PRIOR
+    # Pose trajectories change fast, like MoCap: the general d0 multiplier, not the image-sequence one.
     defaults = dict(data_dir=Path.cwd() / 'agents/data/calms21', records=None,
-                    transition_topology='ergodic', dynamic=True, hmm_switch=True)
+                    transition_topology='ergodic', dynamic=True, hmm_switch=True, d0_sigma_prior=D0_SIGMA_PRIOR)
     if representation == 'autoencoder':
         defaults['components'] = 32
     parser = build_image_parser('calms21', description, defaults, representation=representation)

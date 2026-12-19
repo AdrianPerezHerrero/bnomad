@@ -6,7 +6,7 @@ from time import perf_counter
 import numpy as np
 
 from .. import HDPGPC
-from .._defaults import DEFAULT_SIGMA_PRIOR, DEFAULT_GAMMA_PRIOR
+from .._defaults import DEFAULT_SIGMA_PRIOR, DEFAULT_GAMMA_PRIOR, D0_SLOW_SIGMA_PRIOR
 from ..config import MatrixPolicyConfig, NoisePolicyConfig, with_mfa_emission
 from ..diagnostics import (model_latent_trajectories, plot_latent_trajectories,
                            plot_image_clustering_summary)
@@ -14,7 +14,7 @@ from ..emissions import (AffineGaussianObservation, estimate_pca_observation,
                          estimate_autoencoder_observation, estimate_sfa_observation,
                          estimate_linear_prediction_observation, estimate_mfa_observation)
 from . import records, _koopman
-from ._arguments import validate_common, validate_affine
+from ._arguments import validate_common, validate_affine, with_noise_prior
 from ._runs import (ExperimentRun, experiment_settings, save_results,
                     log_configuration, save_mfa_posteriors)
 
@@ -24,6 +24,7 @@ def build_image_parser(dataset, description, defaults, *, representation):
         raise ValueError('Unknown image observation representation')
     selected = dict(records=['1'], components=10, calibration_samples=400,
                     sigma_prior=DEFAULT_SIGMA_PRIOR, gamma_prior=DEFAULT_GAMMA_PRIOR, sigma_mode='fixed',
+                    d0_sigma_prior=D0_SLOW_SIGMA_PRIOR,
                     offline_strategy='split_merge', split_merge_refine_steps=1,
                     exploration_steps=5, hdp_preset='balanced',
                     fit_gp=False, alignment='none', lds_plots=False,
@@ -86,15 +87,16 @@ def build_image_parser(dataset, description, defaults, *, representation):
 def make_config(grid, args, decoder):
     """Reuse the record affine recipe, with optional independence controls."""
     base_args = argparse.Namespace(**vars(args))
+    base_args.noise_base = 'given'  # installed last, once the arm's A and Gamma policies are final
     if args.representation == 'mfa':
         base_args.c_mode = None
     config = records.make_config(grid, base_args, decoder=decoder)
     if args.representation == 'mfa':
         config = replace(config, hdp=replace(config.hdp, hmm_switch=args.hmm_switch))
         initialization = replace(decoder, Sigma=config.observation.Sigma_policy.value)
-        return with_mfa_emission(config, initialization, dynamic=args.dynamic,
+        return with_noise_prior(with_mfa_emission(config, initialization, dynamic=args.dynamic,
             mean_precision=args.mean_precision, loading_precision=args.loading_precision,
-            shared=args.c_mode == 'shared')
+            shared=args.c_mode == 'shared'), args)
     dynamics = config.dynamics
     if args.a_mode == 'fixed':
         dynamics = replace(dynamics, A_policy=MatrixPolicyConfig(
@@ -103,7 +105,8 @@ def make_config(grid, args, decoder):
         if args.a_mode != 'fixed':
             raise ValueError('Fixed Gamma with this affine decoder requires --a-mode fixed')
         dynamics = replace(dynamics, Gamma_policy=NoisePolicyConfig(mode='fixed'))
-    config = replace(config, dynamics=dynamics, hdp=replace(config.hdp, hmm_switch=args.hmm_switch))
+    config = with_noise_prior(replace(config, dynamics=dynamics,
+                                      hdp=replace(config.hdp, hmm_switch=args.hmm_switch)), args)
     return _koopman.configure(config, decoder, args) if args.representation == 'koopman' else config
 
 

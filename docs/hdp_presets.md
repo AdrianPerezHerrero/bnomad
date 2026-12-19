@@ -11,7 +11,148 @@ not enforce that ordering.
 
 ## Markov assignments (`hmm_switch=True`)
 
-These are the **current HMM implementation values**:
+These are the HMM values **since 2026-12**. Every preset shares `gamma=1` and
+`startAlpha=1` and differs only in the transition concentration `transAlpha`:
+
+| Preset | `gamma` | `transAlpha` | `startAlpha` | `kappa` |
+| --- | ---: | ---: | ---: | ---: |
+| `less` | 1 | 30 | 1 | 0 |
+| `less_extra_sticky` | 1 | 30 | 1 | 10000 |
+| `balanced` | 1 | 10 | 1 | 0 |
+| `balanced_sticky` | 1 | 10 | 1 | 1000 |
+| `more` | 1 | 3 | 1 | 0 |
+| `more_sticky` | 1 | 3 | 1 | 1000 |
+| `more_extra_sticky` | 1 | 3 | 1 | 10000 |
+| `max` | 1 | 0.01 | 1 | 0 |
+
+Select a bundle with `HDPConfig(hdp_hyp='max')`, or pass
+`--hdp-preset max` to a dataset runner. `HDPConfig` defaults to `balanced`;
+the dataset runners default to `max` unless their workflow sets another preset.
+
+### Two controls: the preset and the observation multiplier
+
+The preset and the observation multiplier σ (`--sigma-prior` under the
+[d0 noise base](noise_priors.md)) do different jobs:
+
+| Control | What it sets | Typical use |
+| --- | --- | --- |
+| `--hdp-preset less` … `max` | How strongly each transition row is pooled towards the global state weights | Coarse to permissive discovery of regimes at a given resolution |
+| `--sigma-prior` | Observation resolution: how large a difference must be before it needs its own state | Finer subdivisions of the regimes, or merging them |
+
+The transition posterior is `theta_ij = transAlpha * E[beta_j] + N_ij + kappa * 1(i = j)`.
+A row with `N_i` transitions follows its own counts with weight
+`N_i / (N_i + transAlpha)`. A large `transAlpha` pulls every row towards the
+same global weights, which leaves no room for a state with distinctive
+transitions. A small `transAlpha` lets each state keep its own transitions.
+For the same reason, `transAlpha` cannot create states that the observation
+model does not support. Below about 1 the state count stops rising: 1 and 0.01
+gave nearly the same counts, and earlier sweeps down to 1e-4 added none.
+
+Under the `max` preset, lowering σ adds states. In the calibration below, the
+median number of states rose from 4 at σ = 10 to 9.5 at σ = 0.01, and it rose
+in all 18 recordings. Most extra states split a reference activity rather than
+mixing two of them. Homogeneity rose from 0.78 to 0.86 while completeness fell
+from 0.83 to 0.62, and ARI fell from 0.73 to 0.60.
+
+**ARI alone would therefore penalise the finer solutions, which can be the
+interesting ones.** In CMU MoCap, for example, they can separate movements of
+the left and right arms within one activity. The evidence for physically
+meaningful sub-states is modest, though, and should be checked case by case:
+- **Homogeneity:** splitting a state can never lower it. After a control for
+  splitting the sequence into blocks of time, it improved in only 7 of 18
+  recordings.
+- **Joint angles within each bout of an activity:** the variance explained
+  improved in 6 of 9 MoCap trials, by a small median amount.
+- **Recurrence:** states that recur across bouts of the same activity were rare.
+- **Sensitivity:** an example of repeating punch phases appeared only within a
+  narrow range of σ.
+
+When the extra states matter, also judge them by:
+- completeness;
+- state occupancy;
+- whether a state recurs in different bouts;
+- the movement or signal it corresponds to;
+- whether it survives small changes of σ.
+
+Raising σ merges states, and every recording but one collapsed to one state
+at some σ. Regimes that differ strongly can stay separate at any σ, and that
+is expected. A synthetic recording with distinct appearances kept 3–5 states
+up to σ = 1e8, and the preset made no difference to it.
+
+### The 2026-12 calibration
+
+The presets were recalibrated after the runners switched to the d0 noise
+base. Under that base, the earlier `less`, `balanced` and `more` gave a single
+state in 17, 11 and 14 of 18 recordings, at the multipliers where `max`
+recovered the reference number of states. A `gamma` or `transAlpha` of 100 or
+more flattens every transition row.
+
+**Design.** 1,314 offline split/merge fits, nonsticky, with the d0 base:
+- **Recordings:** 18 in all: nine CMU MoCap trials of subject 86, six generated
+  switching-LDS series and three bundled synthetic workloads.
+- **Settings:**
+  - `transAlpha` ∈ {100, 30, 10, 3, 1, 0.01} at `gamma=1`;
+  - the LDS KL exponents 1.5, 2 and 3 at `transAlpha=0.01`.
+- **Observation multipliers:** σ ∈ {0.01, 0.1, …, 1e4}, with larger values for
+  the two recordings that had not collapsed by 1e4.
+
+The table gives the results at σ ∈ {0.1, 1, 10}: 54 fits per preset.
+
+| Preset | Mean states | Single-state fits | Median ARI | Median homogeneity |
+| --- | ---: | ---: | ---: | ---: |
+| `less` (30) | 3.91 | 6/54 | 0.39 | 0.45 |
+| `balanced` (10) | 4.98 | 1/54 | 0.57 | 0.71 |
+| `more` (3) | 6.30 | 1/54 | 0.65 | 0.79 |
+| `max` (0.01) | 7.07 | 0/54 | 0.65 | 0.79 |
+
+- **The order is reliable.** The four presets never fell out of order in 52 of
+  the 54 comparisons, so from `less` to `max` each level keeps at least as
+  many states as the one before. `less`, `balanced` and `max` are clearly
+  separate.
+- **`more` sits close to `max`.** It is strictly above `balanced` in 56% of
+  comparisons and strictly below `max` in 41%.
+- **`max` keeps its earlier values,** so results produced with it are unchanged.
+- **Nothing tested gave reliably more states than `max` at a fixed σ.**
+  `transAlpha=1` matched it. A larger LDS KL exponent added few states and made
+  the effect of σ less regular.
+- **`transAlpha=100` was rejected** as a `less` level: it gave a single state
+  in 24 of 54 fits.
+- **Scope.** The calibration covers the nonsticky offline split/merge HMM under
+  the d0 base. The sticky values below come from an earlier, smaller pilot.
+  The independent-label presets were not recalibrated.
+- **Left-to-right fits.** With `transAlpha` between 3 and 30, the default
+  `quadrature` solver of the
+  [left-to-right topology](transition_topology.md) is much slower. Pass
+  `--ordered-hdp-solver row_ratio` for those fits; `max` is unaffected.
+
+### Sticky variants
+
+A sticky variant keeps the values of its base preset and adds the
+self-transition pseudocount `kappa`:
+- `balanced_sticky` and `more_sticky` use `kappa=1000`;
+- `less_extra_sticky` and `more_extra_sticky` use `kappa=10000`.
+
+In the pilot, `kappa` below about 1000 changed few fits. At 1000 it shortened
+the generated recordings' segmentation from 18 to 11 segments, and ARI fell
+from 0.75 to 0.40. The value 10000 is ten times that and has not been
+calibrated.
+
+Because `transAlpha` is now at most 30, `kappa` outweighs the prior pull
+towards the global weights. Its effect depends on how it compares with the
+counts `N_ii` of each state.
+
+Stickiness encourages persistence without imposing a minimum dwell time. The
+nonzero-kappa top-level surrogate score uses the same stick coefficients as
+the optimizer (`K+1-eta1` and `K*kvec(K)+1+gamma-eta0`), correcting the
+previous sign and constant discrepancies.
+
+```powershell
+python examples/cas_colon_sfa_clustering.py --records 1 --hdp-preset balanced_sticky
+```
+
+### Earlier values and reproducing older runs
+
+Until 2026-12 the HMM presets were:
 
 | Preset | `gamma` | `transAlpha` | `startAlpha` | `kappa` |
 | --- | ---: | ---: | ---: | ---: |
@@ -24,32 +165,28 @@ These are the **current HMM implementation values**:
 | `more_extra_sticky` | 10 | 100 | 1 | 100 |
 | `max` | 1 | 0.01 | 1 | 0 |
 
-Select a bundle with `HDPConfig(hdp_hyp='max')`, or pass
-`--hdp-preset max` to a dataset runner. The name is a preset label, not a
-guarantee that every dataset will produce more clusters.
+**Runs that change.** A run with any preset other than `max` and HMM
+assignments changes, including under the `given` noise base. That covers the
+runners that default to:
+- `balanced`: expression, image sequences, flutter, XJTU-SY and synthetic image
+  clustering;
+- `more`: the record runners (MIT-BIH waveform, PCA and autoencoder, and
+  Daphnet) and the Xenopus example.
 
-`balanced_sticky` keeps the balanced concentrations and adds a self-transition
-pseudocount of 10 to each active state. Select it with
-`HDPConfig(hdp_hyp='balanced_sticky')` or `--hdp-preset balanced_sticky`:
+**Runs that don't change.** Runs with `max`, the UCR runners (independent
+labels) and recipes that pin explicit concentrations.
 
-```powershell
-python examples/cas_colon_sfa_clustering.py --records 1 --hdp-preset balanced_sticky
+**Reproducing an older run.** Pin the earlier values in the configuration.
+The dataset runners have no flag for explicit concentrations:
+
+```python
+HDPConfig(hdp_hyp='balanced', gamma=1000., trans_alpha=100., start_alpha=1., kappa=0.)
 ```
 
-`more_sticky` similarly uses the `more` concentrations with kappa=10. Select
-`HDPConfig(hdp_hyp='more_sticky')` or `--hdp-preset more_sticky`.
-`more_extra_sticky` keeps those concentrations and raises kappa to 100. Select
-`HDPConfig(hdp_hyp='more_extra_sticky')` or `--hdp-preset more_extra_sticky`.
+A saved recipe stores the preset name, so rebuilding it resolves the new
+values. A fitted-state snapshot keeps the hyperparameters stored in it.
 
-`less_extra_sticky` uses the `less` concentrations with kappa=100. Select it
-with `HDPConfig(hdp_hyp='less_extra_sticky')` or
-`--hdp-preset less_extra_sticky`.
-
-It encourages persistence, without imposing a minimum dwell time. Its strength
-is relative to `transAlpha` and the transition counts. The nonzero-kappa
-top-level surrogate score uses the same stick coefficients as the optimizer
-(`K+1-eta1` and `K*kvec(K)+1+gamma-eta0`), correcting the previous sign and
-constant discrepancies. The original presets retain kappa=0 and their values.
+### What each concentration does
 
 `gamma` controls the global stick concentration, `transAlpha` controls
 transition-row concentration around those weights, `startAlpha` affects the

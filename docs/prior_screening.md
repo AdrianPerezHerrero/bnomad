@@ -12,13 +12,34 @@ python examples/mitbih_autoencoder_clustering.py --records 203 \
 ```
 
 The command prints a recommended pair as ordinary arguments, for example
-`--sigma-prior ... --gamma-prior ...`. To run the complete experiment, remove
-`--screen-priors` and add the printed pair. Keep the representation, calibration,
+`--noise-base d0 --sigma-prior ... --gamma-prior ...`. To run the complete
+experiment, remove `--screen-priors` and add the printed arguments. Keep the representation, calibration,
 dimension, clock, topology, prior strengths and other scientific settings fixed.
 The same option is available for the MIT-BIH/Daphnet, UCR, expression, flutter,
 XJTU-SY, CAS-Colon and synthetic-image shared runners. Each selected record and
 configuration is screened independently. The usual output directories, content
 identities, `--resume`, and master `--no-plots` switch apply.
+
+## Under the d0 base (the runners' default)
+
+With `--noise-base d0` (see [noise priors](noise_priors.md)) the values screened
+are multipliers of Σ_base and Γ̂, which mean the same in every domain. The screen
+estimates the bases **once, on the whole series**, as the full fit will, so every
+clip fit differs only in σ and γ. Estimating on each short clip would give noisier,
+different bases. The bases are second moments of all rows, validation rows
+included; labels are never used.
+
+Each axis holds the **powers of ten** inside its range, by default **0.01 to 10**:
+{0.01, 0.1, 1, 10}, a 16-pair grid. `--screen-grid-points` is ignored, and there
+is no off-grid refinement, so a recommendation is always a round value. The
+anchor is the runner's d0 default, for example (1, 0.1), or the explicit flags.
+Corners come next, then the remaining pairs by distance from the anchor. The
+confirmation reserve, the validation density and the selection rule are those
+described below. `prior_screen.json` reports the estimator summary under
+`calibration.noise_prior`.
+
+Everything from here on describes the given centres: `--noise-base given`, static
+arms and GP waveform arms.
 
 ## Budgets and artifacts
 

@@ -94,6 +94,7 @@ def validate(c, *, for_build=False):
     validate_numerics(c.numerics)
     _dynamics(c)
     _per_cluster_settings(c, M)
+    _noise_prior(c, M)
     _kernels_and_grids(c, M)
     if for_build:
         _buildable(c, policies, pca_observation, direct_observation_dimension, custom_policies, M)
@@ -393,6 +394,30 @@ def _dynamics(c):
         integer(v, 'reest_conditions entry', 1)
     if d.reest_conditions[0] > d.reest_conditions[1]:
         raise ValueError('Minimum re-estimation samples exceeds maximum')
+
+
+def _noise_prior(c, M):
+    p = c.noise_prior
+    if p.base not in ('given', 'd0'):
+        raise ValueError("noise_prior.base must be 'given' or 'd0'")
+    for name, low in (('sigma', 0.0), ('gamma', 0.0), ('trim', 1.0)):
+        value = getattr(p, name)
+        if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value) or value <= low:
+            raise ValueError(f'noise_prior.{name} must be a finite number above {low:g}')
+    if isinstance(p.floor, bool) or not isinstance(p.floor, Real) or not 0 < p.floor < 1:
+        raise ValueError('noise_prior.floor must be in (0, 1)')
+    integer(p.max_components, 'noise_prior.max_components', 1)
+    if p.base != 'd0':
+        return
+    import numpy as np
+    A = c.dynamics.A_policy
+    static = any(value == 'static' for value in _per_cluster(c.dynamics.model_type, 'model_type', M))
+    if static or (A is not None and A.mode == 'fixed' and A.value is not None and not np.any(A.value)):
+        raise ValueError("noise_prior base 'd0' needs a dynamic LDS: a static model has no one-step change")
+    if c.multi_output.n_outputs != 1:
+        raise ValueError("noise_prior base 'd0' supports one output")
+    if c.observation.C_policy is None and c.observation.Sigma_policy is None:
+        raise ValueError("noise_prior base 'd0' needs explicit observation policies (C_policy/Sigma_policy)")
 
 
 def _per_cluster_settings(c, M):
