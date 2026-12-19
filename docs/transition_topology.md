@@ -124,11 +124,28 @@ python examples/cas_colon_mfa_clustering.py --records 14 --dynamic --hmm-switch 
 updates, fallback reasons and solver stops without convergence across all fit
 branches. The experiment records the solver setting in `settings.json`.
 
-**Known limitation.** The row posterior and the HDP term of the split/merge
-score still use the one-dimensional `quadrature` expectations described below,
-whichever solver is selected. In the 2026-12 check they were accurate in the
-states the `row_ratio` fits visited, except one: a 13-stage state with very
-concentrated sticks, where the HDP term was off by 81.
+**One integrator per fit.** The solver also integrates the row posterior and
+the HDP term of the split/merge score, so the stick update, the posterior and
+the score share one objective.
+- **With `row_ratio`.** Each row's E[r_i], E[1 - r_i] and expected log
+  normalizer come from the same inversion. Two grids must agree within 1e-7,
+  or the row uses the quadrature. The 2026-12 study captured 972 states (1,296
+  rows) from real fits:
+  - no row fell back;
+  - the HDP term matched the stick objective within 3e-12;
+  - the rows took a twelfth of the quadrature's time. Rows are cached and are
+    a small part of a fit, so whole fits take about as long as before.
+- **Before this change.** The posterior and score used the quadrature with
+  either solver. The study's worst case was a 13-stage state with very
+  concentrated sticks, visited by a MoCap fit. There the quadrature HDP term
+  was off by 9 at order 128 and by 81 at order 256. The row-ratio term is
+  within 2e-6 of the independent integration.
+- **Whole fits.** Ten study fits were re-run with and without this change.
+  - Nine gave identical labels and scores.
+  - The MoCap fit that visited the 13-stage state still ended with 12 stages
+    (ARI 0.993 between versions). Its quadrature fallbacks fell from 53 to 28.
+- **With `quadrature`.** Nothing changes, including that solver's own audit,
+  which is also the `row_ratio` fallback.
 
 ## Proper prior on the allowed transitions
 
@@ -203,12 +220,13 @@ normalized row base makes the global Beta factors nonconjugate. Their coordinate
 step numerically maximizes this ordered model's own ELBO contribution using
 L-BFGS-B, not the unrestricted HDP optimizer or its surrogate top-level term.
 
-The row posterior and proposal scoring use deterministic Gauss-Jacobi
-quadrature with a one-dimensional ratio density and special handling of
-logarithmic endpoints. The `quadrature` stick solver uses these same
+With the `quadrature` solver, the row posterior and proposal scoring use
+deterministic Gauss-Jacobi quadrature with a one-dimensional ratio density and
+special handling of logarithmic endpoints. The stick update uses these same
 expectations and checks each proposed update with a 128-versus-256-order audit.
-If that audit fails, it retains the previous global parameters. The `row_ratio`
-stick solver uses the refined Fourier grids described above.
+If that audit fails, it retains the previous global parameters. With
+`row_ratio`, all three use the Fourier grids described
+[above](#global-stick-solver).
 
 ### Truncation and the end of the record
 

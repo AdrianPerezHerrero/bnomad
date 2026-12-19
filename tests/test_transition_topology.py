@@ -82,7 +82,8 @@ class OrderedRowMomentsTests(unittest.TestCase):
                                 device='cpu')
         candidate = SimpleNamespace(x=np.log([2., 1.]), fun=-10.,
                                     success=True, nit=1)
-        def terms(state, counts, rho, omega, theta, *, order=128):
+        def terms(state, counts, rho, omega, theta, *, order=128, method=None):
+            self.assertEqual(method, 'quadrature')
             if order == 256:
                 raise FloatingPointError('Failed fine audit')
             return 10. if rho[0] > .5 else 1.
@@ -169,6 +170,52 @@ class RowRatioSolverTests(unittest.TestCase):
         np.testing.assert_array_equal(omega, expected_omega)
         self.assertEqual(info['solver'], 'quadrature')
         self.assertEqual(info['fallback_reason'], 'failed test audit')
+
+    def test_row_ratio_fits_score_and_update_rows_with_one_integrator(self):
+        state, theta = self.problem()
+        start, args = _row_ratio._context(state, theta)
+        objective, _ = _row_ratio._value_gradient(start, *args, resolution=3, tail=58.)
+        counts = np.zeros((2, 2))
+        state.ordered_hdp_solver = 'row_ratio'
+        # The split/merge HDP term equals the stick update's objective.
+        np.testing.assert_allclose(_topology.linear_terms(state, counts, theta=theta), objective,
+                                   atol=1e-9, rtol=0)
+        # A regular row agrees with the 1-D quadrature's regression values.
+        _row_ratio.row_moments.cache_clear()
+        np.testing.assert_allclose(_row_ratio.row_moments(2., 8., 4., 3., 100., 10.),
+                                   (0.3061224489795924, 67.31761576678784, 0.6938775510204078),
+                                   rtol=1e-9, atol=1e-9)
+        a, b = _topology.shapes(state.rho, state.omega)
+        rows = [_row_ratio.row_moments(a[0], b[0], a[1], b[1], 100., 10.),
+                _row_ratio.row_moments(a[1], b[1], 1., 6., 100., 10.)]
+        posterior, _ = _topology.posterior_matrices(state, [[8., 1.], [0., 5.]])
+        np.testing.assert_allclose(posterior.numpy()[[0, 0, 1, 1], [0, 1, 1, 2]],
+            [100*rows[0][0]+10+8, 100*rows[0][2]+1, 100*rows[1][0]+10+5, 100*rows[1][2]], rtol=1e-12)
+
+    def test_quadrature_solver_and_its_fallback_keep_quadrature_rows(self):
+        state, theta = self.problem()
+        expected = optimize_sticks(state, theta)
+        state.ordered_hdp_solver = 'row_ratio'
+        with patch.object(_row_ratio, 'row_moments', side_effect=AssertionError('row-ratio rows used')):
+            rho, omega, _ = optimize_sticks(state, theta)
+            del state.ordered_hdp_solver
+            _topology.linear_terms(state, np.zeros((2, 2)), theta=theta)
+        np.testing.assert_array_equal(rho, expected[0])
+        np.testing.assert_array_equal(omega, expected[1])
+
+    def test_row_ratio_moments_use_quadrature_when_grids_fail_or_disagree(self):
+        row = (2., 8., 4., 3., 100., 10.)
+        original = _row_ratio._row_moments_on_grid
+
+        def shifted(*args):
+            value = original(*args)
+            return (value[0], value[1]+1e-6*(args[-2] == 2), value[2])
+
+        for name, effect in (('failed', FloatingPointError('test')), ('disagreeing', shifted)):
+            with self.subTest(name), patch.object(_row_ratio, '_row_moments_on_grid', side_effect=effect):
+                _row_ratio.row_moments.cache_clear()
+                self.assertEqual(_row_ratio.row_moments(*row), row_moments(*row))
+        _row_ratio.row_moments.cache_clear()
 
     def test_solver_choice_roundtrips_and_requires_ordered_inference(self):
         inference = InferenceConfig(schedule='offline', offline_strategy='split_merge',

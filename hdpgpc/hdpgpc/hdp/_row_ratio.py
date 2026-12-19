@@ -3,6 +3,8 @@
 If X = logit(V) - log(W), the exact characteristic function of X is a
 product of two beta-function ratios. Invert it and its shape derivatives
 with a real FFT. All objectives use the same independent Beta stick family.
+A fit that selects this solver also integrates its row posterior and the
+split/merge HDP term here (row_moments, through _topology.prior_rows).
 """
 from collections import Counter
 from dataclasses import dataclass, field
@@ -53,12 +55,12 @@ def _centered_log_gamma(shape, shift):
             + correction(z)-correction(shape))
 
 
-@lru_cache(maxsize=2048)
-def _row_value_gradient(a, b, c, d, alpha, kappa, log_stay, log_advance, *, resolution=1, tail=42.):
-    """Integrate a row's stick-dependent ELBO and log-shape gradient together.
+def _row_grid(a, b, c, d, resolution, tail):
+    """Return the grid of X and its inverted bin weights.
 
-    Tail and grid controls are runtime safeguards for the experimental
-    inversion. Agreement across grids is checked outside the optimizer.
+    Row 0 holds the bin masses of X, which sum to one. Rows 1-4 hold their
+    derivatives with respect to log a, log b, log c and log d, which sum to zero.
+    The grid is refined until the spectrum has decayed.
     """
     lo, hi, sd, mean = _support(a, b, c, d, tail)
     width = hi-lo
@@ -90,22 +92,74 @@ def _row_value_gradient(a, b, c, d, alpha, kappa, log_stay, log_advance, *, reso
     if np.max(np.abs(spectrum[:, -1])) > 1e-10 or weights[0].min() < -1e-10:
         if resolution >= 16:
             raise FloatingPointError('Row-ratio spectrum did not converge on the refinement grids')
-        return _row_value_gradient(a, b, c, d, alpha, kappa, log_stay, log_advance,
-                                   resolution=2*resolution, tail=tail)
-    x = lo+step*np.arange(size)
+        return _row_grid(a, b, c, d, 2*resolution, tail)
+    return lo+step*np.arange(size), weights
+
+
+def _shapes_on_grid(x, alpha, kappa):
+    """Row shapes and the log normalizer of their Dirichlet on the grid of X."""
     stay, advance = expit(x), expit(-x)
     shape_stay, shape_advance = alpha*stay+kappa, alpha*advance
     log_shape_stay = np.log(shape_stay) if kappa else np.log(alpha)-np.logaddexp(0., -x)
     log_shape_advance = np.log(alpha)-np.logaddexp(0., x)
-    integrand = (gammaln(alpha+kappa) - gammaln(1+shape_stay) - gammaln(1+shape_advance)
-                 + log_shape_stay + log_shape_advance + (shape_stay-1)*log_stay
-                 + (shape_advance-1)*log_advance)
-    center = integrand[np.argmax(weights[0])]
-    result = weights @ (integrand-center)
+    # log Γ(α+κ) − log Γ(s) − log Γ(t) through Γ(1+s) = s Γ(s), stable as s→0.
+    constant = (gammaln(alpha+kappa) - gammaln(1+shape_stay) - gammaln(1+shape_advance)
+                + log_shape_stay + log_shape_advance)
+    return stay, advance, shape_stay, shape_advance, constant
+
+
+def _expect(weights, values):
+    """Weights @ values, offset by the value at the modal bin to keep digits."""
+    center = values[np.argmax(weights[0])]
+    result = weights @ (values-center)
     result[0] += center
+    return result
+
+
+@lru_cache(maxsize=2048)
+def _row_value_gradient(a, b, c, d, alpha, kappa, log_stay, log_advance, *, resolution=1, tail=42.):
+    """Integrate a row's stick-dependent ELBO and log-shape gradient together.
+
+    Tail and grid controls are runtime safeguards for the experimental
+    inversion. Agreement across grids is checked outside the optimizer.
+    """
+    x, weights = _row_grid(a, b, c, d, resolution, tail)
+    _, _, shape_stay, shape_advance, constant = _shapes_on_grid(x, alpha, kappa)
+    integrand = constant + (shape_stay-1)*log_stay + (shape_advance-1)*log_advance
+    result = _expect(weights, integrand)
     if not np.isfinite(result).all():
         raise FloatingPointError('Nonfinite row-ratio integral')
     return result
+
+
+@lru_cache(maxsize=8192)
+def _row_moments_on_grid(a, b, c, d, alpha, kappa, resolution, tail):
+    x, weights = _row_grid(a, b, c, d, resolution, tail)
+    stay, advance, _, _, constant = _shapes_on_grid(x, alpha, kappa)
+    mass = weights[:1]
+    moments = np.array([mass @ stay, _expect(mass, constant), mass @ advance]).ravel()
+    if not np.isfinite(moments).all():
+        raise FloatingPointError('Nonfinite row-ratio moments')
+    return tuple(float(value) for value in moments)
+
+
+@lru_cache(maxsize=8192)
+def row_moments(a, b, c, d, alpha, kappa):
+    """Row-ratio counterpart of _topology.row_moments: E[r], E[log normalizer], E[1-r].
+
+    The same inversion as the stick objective, so the row posterior and the
+    split/merge HDP term agree with the stick update. Two grids must agree to the
+    optimizer audit's value tolerance; otherwise the row uses the 1-D quadrature.
+    """
+    try:
+        with np.errstate(over='raise', invalid='raise', divide='raise', under='ignore'):
+            coarse = np.array(_row_moments_on_grid(a, b, c, d, alpha, kappa, 1, 42.))
+            fine = np.array(_row_moments_on_grid(a, b, c, d, alpha, kappa, 2, 52.))
+        if np.all(np.abs(fine-coarse) <= 1e-7+1e-10*np.abs(fine)):
+            return tuple(float(value) for value in fine)
+    except FloatingPointError:
+        pass
+    return _topology.row_moments(a, b, c, d, alpha, kappa)
 
 
 def _value_gradient(parameters, gamma, alpha, kappa, log_pi, entropy, *, resolution=1, tail=42.):

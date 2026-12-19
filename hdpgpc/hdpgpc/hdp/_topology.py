@@ -4,8 +4,10 @@ v_i ~ Beta(1,gamma), beta_i=v_i prod_{l<i}(1-v_l).
 r_i=beta_i/(beta_i+beta_{i+1})=v_i/(v_i+(1-v_i)v_{i+1}).
 (stay_i,advance_i)|v ~ Dirichlet(alpha*r_i+kappa,alpha*(1-r_i)).
 The initial state is zero. An unoccupied successor is retained at truncation.
-Expected prior normalizers require deterministic Beta quadrature; the original
-unrestricted HDP surrogate/optimizer is not valid for these normalized rows.
+Expected prior normalizers need deterministic integration: Beta quadrature
+here, or the row-ratio inversion in _row_ratio when a fit selects that solver.
+The original unrestricted HDP surrogate/optimizer is not valid for these
+normalized rows.
 """
 from functools import lru_cache
 
@@ -162,16 +164,30 @@ def shapes(rho, omega):
     return rho*omega, (1-rho)*omega
 
 
-def prior_rows(state, rho=None, omega=None, *, order=128):
+def prior_rows(state, rho=None, omega=None, *, order=128, method=None):
+    """Expected prior rows and log normalizers under q(v).
+
+    `method` defaults to the fit's stick solver, so the stick update, the row
+    posterior and the split/merge score share one objective: 'row_ratio'
+    integrates with the row-ratio inversion, 'quadrature' with row_moments at `order`.
+    """
     rho = state.rho if rho is None else rho
     omega = state.omega if omega is None else omega
+    if method is None:
+        method = getattr(state, 'ordered_hdp_solver', 'quadrature')
+    if method == 'row_ratio':
+        from ._row_ratio import row_moments as moments
+    elif method == 'quadrature':
+        moments = lambda *row: row_moments(*row, order)
+    else:
+        raise ValueError(f'Unknown ordered row integrator {method!r}')
     a, b = shapes(_array(rho), _array(omega))
     rows, constants = [], []
     for i in range(len(a)):
         # The next stick beyond represented support keeps its prior q=p.
         c, d = (a[i+1], b[i+1]) if i+1 < len(a) else (1., float(state.gamma))
-        ratio, constant, advance = row_moments(float(a[i]), float(b[i]), float(c), float(d),
-                                     float(state.transAlpha), float(state.kappa), order)
+        ratio, constant, advance = moments(float(a[i]), float(b[i]), float(c), float(d),
+                                           float(state.transAlpha), float(state.kappa))
         rows.append((state.transAlpha*ratio+state.kappa, state.transAlpha*advance))
         constants.append(constant)
     return np.asarray(rows), np.asarray(constants)
@@ -244,11 +260,11 @@ def _row_posterior_terms(posterior):
     return log_pi, entropy
 
 
-def linear_terms(state, counts, rho=None, omega=None, theta=None, *, order=128, _fixed_rows=None):
+def linear_terms(state, counts, rho=None, omega=None, theta=None, *, order=128, method=None, _fixed_rows=None):
     """E log p(v,pi,s)-E log q(v,pi), excluding chain entropy."""
     rho = state.rho if rho is None else rho
     omega = state.omega if omega is None else omega
-    rows, constants = prior_rows(state, rho, omega, order=order)
+    rows, constants = prior_rows(state, rho, omega, order=order, method=method)
     if _fixed_rows is not None:
         observed, log_pi, entropy = _fixed_rows
     else:
@@ -266,7 +282,10 @@ def linear_terms(state, counts, rho=None, omega=None, theta=None, *, order=128, 
 
 
 def optimize_sticks(state, theta):
-    """Numerical q(v) coordinate step for the ordered prior's own objective."""
+    """Numerical q(v) coordinate step for the ordered prior's own objective.
+
+    Always integrates with quadrature, also as the row-ratio solver's fallback.
+    """
     a, b = shapes(_array(state.rho), _array(state.omega))
     initial = np.log(np.concatenate((a, b)))
     counts = np.zeros((len(a), len(a)))
@@ -284,7 +303,7 @@ def optimize_sticks(state, theta):
             with np.errstate(over='raise', invalid='raise', divide='raise'):
                 left, right = np.exp(parameters).reshape(2, -1)
                 omega = left+right
-                value = -linear_terms(state, counts, left/omega, omega, theta, **fixed)
+                value = -linear_terms(state, counts, left/omega, omega, theta, method='quadrature', **fixed)
             return value if np.isfinite(value) else rejected
         except FloatingPointError:
             return rejected
@@ -297,7 +316,8 @@ def optimize_sticks(state, theta):
     left, right = np.exp(chosen).reshape(2, -1)
     try:
         with np.errstate(over='raise', invalid='raise', divide='raise'):
-            fine = linear_terms(state, counts, left/(left+right), left+right, theta, order=256, **fixed)
+            fine = linear_terms(state, counts, left/(left+right), left+right, theta, order=256,
+                                method='quadrature', **fixed)
     except FloatingPointError:
         fine = np.nan
     coarse = -objective(chosen)

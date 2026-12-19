@@ -69,9 +69,18 @@
   - **What doesn't.** `InferenceConfig.ordered_hdp_solver` still defaults to
     `quadrature`, so saved recipes replay unchanged. With ergodic topology the
     solver is inactive.
-  - **Known limitation.** The row posterior and the split/merge HDP term still
-    use the one-dimensional quadrature expectations; see
-    `docs/transition_topology.md`.
+- **`row_ratio` fits now also integrate the row posterior and the split/merge
+  HDP term with the row-ratio inversion.** Before, these used the 1-D
+  quadrature with either solver, so a fit's score and stick update could
+  disagree. Two grids must agree within 1e-7, or a row uses the quadrature.
+  - **Accuracy.** In 972 states captured from real fits, the HDP term matched
+    the stick objective within 3e-12 and no row fell back. The quadrature
+    term was off by up to 81 in one 13-stage state.
+  - **What changes.** `row_ratio` fits can change. Of ten study fits re-run,
+    nine were identical; the 13-stage MoCap fit changed slightly (ARI 0.993).
+    Fit times are unchanged.
+  - **What doesn't.** `quadrature` fits are unchanged, including the solver
+    that serves as `row_ratio`'s fallback.
 
 # 0.3.0 — native implementation migration
 
