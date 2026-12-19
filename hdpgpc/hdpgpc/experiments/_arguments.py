@@ -21,6 +21,13 @@ def _explicit(args, name):
     return bool(getattr(args, f'{name}_explicit', False))
 
 
+def ordered_solver(args):
+    """The stick solver actually used: the flag's value for left_to_right, inactive quadrature otherwise."""
+    if getattr(args, 'transition_topology', 'ergodic') != 'left_to_right':
+        return 'quadrature'
+    return getattr(args, 'ordered_hdp_solver', 'row_ratio')
+
+
 def noise_multipliers(args):
     """The --noise-base d0 multipliers: explicit flags, otherwise the runner's d0 defaults."""
     from .._defaults import D0_SIGMA_PRIOR, D0_GAMMA_PRIOR
@@ -95,8 +102,11 @@ def add_common_arguments(parser, *, defaults=None, ordered=False):
     parser.add_argument('--transition-topology', '--topology', choices=('ergodic', 'left_to_right'), default='ergodic',
                         help='Left-to-right requires HMM assignments and offline split_merge; regimes cannot recur.')
     parser.add_argument('--ordered-hdp-solver', '--ordered-hpd-solver',
-                        choices=('quadrature', 'row_ratio'), default='quadrature',
-                        help='Global stick update for left_to_right: finite differences or a direct row-ratio gradient.')
+                        choices=('quadrature', 'row_ratio'), default='row_ratio', action=ExplicitValue,
+                        help='Global stick update for left_to_right: row_ratio (default since 2026-12; direct '
+                             'gradient, audited, with quadrature as its fallback) or quadrature (finite differences; '
+                             'much slower on left-to-right fits). Inactive with ergodic topology. '
+                             'See docs/transition_topology.md.')
     parser.add_argument('--lds-degrees', '--lds-degrees-of-freedom', type=int, default=10)
     parser.add_argument('--lds-update', choices=('conjugate_batch', 'conjugate_sequential',
                                                'natural_gradient', 'legacy'), default=None)
@@ -157,7 +167,7 @@ def inference_config(args, *, schedule, warp, refine_default=3, patience_default
         schedule=schedule, warp=warp, hard_assignments=args.hard_assignments,
         online_history_limit=getattr(args, 'online_history_limit', None),
         offline_strategy=getattr(args, 'offline_strategy', 'legacy'),
-        ordered_hdp_solver=getattr(args, 'ordered_hdp_solver', 'quadrature'),
+        ordered_hdp_solver=ordered_solver(args),
         offline_candidate_search=getattr(args, 'offline_candidate_search', 'combined'),
         proposal_family_weights=tuple(getattr(args, 'proposal_family_weights', (1., 1., 1.))),
         offline_representer_selection=getattr(args, 'offline_representer_selection', 'sorted'),
@@ -202,7 +212,8 @@ def validate_common(args):
     if not math.isfinite(strength) or strength <= 0:
         raise ValueError('constant-input-strength must be finite and positive')
     topology = getattr(args, 'transition_topology', 'ergodic')
-    if getattr(args, 'ordered_hdp_solver', 'quadrature') == 'row_ratio' and topology != 'left_to_right':
+    if (_explicit(args, 'ordered_hdp_solver') and getattr(args, 'ordered_hdp_solver', None) == 'row_ratio'
+            and topology != 'left_to_right'):
         raise ValueError('--ordered-hdp-solver row_ratio requires --transition-topology left_to_right')
     if topology == 'left_to_right' and (
             args.schedule != 'offline' or args.offline_strategy != 'split_merge'):

@@ -91,10 +91,8 @@ class XenopusExperimentTests(unittest.TestCase):
                     flags = ['--data-dir', str(root), '--output-dir', str(root/'runs'),
                         '--components', '1', '--projection-components', '4', '--epochs', '3',
                         '--iterations', '2', '--exploration-steps', '1', '--max-clusters', '2',
-                        '--no-plots', '--verbose', 'silent', '--resume', '--noise-base', 'given',
-                        '--ordered-hdp-solver', 'row_ratio']
+                        '--no-plots', '--verbose', 'silent', '--resume', '--noise-base', 'given']
                     # The given centres: under the default d0 base the dynamic arm uses its d0 multiplier.
-                    # row_ratio: the quadrature stick solver is slow for left-to-right fits with `more`.
                     if override is not None:
                         flags += ['--sigma-prior', str(override)]
                     parser = build_parser(defaults=script['DEFAULTS'],

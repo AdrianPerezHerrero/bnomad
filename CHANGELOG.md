@@ -55,9 +55,23 @@
   - **Reproducing older runs.** Pin the earlier values with
     `HDPConfig(gamma=..., trans_alpha=..., kappa=...)`; see
     `docs/hdp_presets.md`, which gives the old table.
-  - **Left-to-right fits.** With these presets (other than `max`), the default
-    `quadrature` stick solver is much slower. Use
-    `--ordered-hdp-solver row_ratio`; see `docs/transition_topology.md`.
+  - **Left-to-right fits.** See the solver change below.
+- **The runners' `--ordered-hdp-solver` now defaults to `row_ratio`** for
+  left-to-right fits.
+  - **Evidence.** In 204 stick updates captured from real fits, it reached at
+    least the `quadrature` optimum in every case, a median 32× faster. An
+    independent integration confirmed its objective where the `quadrature`
+    evaluator was off by up to 81.
+  - **Speed of the old solver.** `quadrature` fits often did not finish within
+    45 minutes, even at `max`.
+  - **What changes.** Left-to-right runs change. Pass
+    `--ordered-hdp-solver quadrature` to reproduce earlier ones.
+  - **What doesn't.** `InferenceConfig.ordered_hdp_solver` still defaults to
+    `quadrature`, so saved recipes replay unchanged. With ergodic topology the
+    solver is inactive.
+  - **Known limitation.** The row posterior and the split/merge HDP term still
+    use the one-dimensional quadrature expectations; see
+    `docs/transition_topology.md`.
 
 # 0.3.0 — native implementation migration
 

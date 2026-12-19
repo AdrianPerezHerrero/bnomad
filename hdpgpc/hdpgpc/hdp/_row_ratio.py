@@ -1,4 +1,4 @@
-"""Experimental scalar row-ratio integration for the existing ordered HDP ELBO.
+"""Scalar row-ratio integration for the ordered HDP ELBO (the runners' default stick solver since 2026-12).
 
 If X = logit(V) - log(W), the exact characteristic function of X is a
 product of two beta-function ratios. Invert it and its shape derivatives

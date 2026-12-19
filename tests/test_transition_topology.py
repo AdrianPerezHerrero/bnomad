@@ -181,6 +181,31 @@ class RowRatioSolverTests(unittest.TestCase):
         self.assertNotIn('ordered_hdp_solver', default.to_dict()['inference'])
         self.assertEqual(HDPGPCConfig.from_dict(default.to_dict()).inference.ordered_hdp_solver, 'quadrature')
 
+    def test_runners_default_to_row_ratio_for_left_to_right_only(self):
+        import argparse
+        from hdpgpc.experiments._arguments import add_common_arguments, inference_config, validate_common
+        from hdpgpc.experiments._runs import experiment_settings
+
+        def parse(*flags):
+            parser = argparse.ArgumentParser()
+            add_common_arguments(parser, defaults={'schedule': 'offline', 'offline_strategy': 'split_merge'},
+                                 ordered=True)
+            args = parser.parse_args(list(flags))
+            validate_common(args)
+            return args, inference_config(args, schedule='offline', warp=False).ordered_hdp_solver
+
+        args, solver = parse('--transition-topology', 'left_to_right')
+        self.assertEqual(solver, 'row_ratio')
+        self.assertEqual(experiment_settings(args)['ordered_hdp_solver'], 'row_ratio')
+        self.assertNotIn('ordered_hdp_solver_explicit', experiment_settings(args))
+        args, solver = parse()  # ergodic: the solver is inactive, and the default raises nothing
+        self.assertEqual(solver, 'quadrature')
+        self.assertEqual(experiment_settings(args)['ordered_hdp_solver'], 'quadrature')
+        self.assertEqual(parse('--transition-topology', 'left_to_right', '--ordered-hdp-solver', 'quadrature')[1],
+                         'quadrature')
+        with self.assertRaisesRegex(ValueError, 'requires --transition-topology left_to_right'):
+            parse('--ordered-hdp-solver', 'row_ratio')
+
 
 if __name__ == '__main__':
     unittest.main()

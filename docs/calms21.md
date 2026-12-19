@@ -57,7 +57,7 @@ python examples/calms21_clustering.py --records 43 \
 
 `--topology` and `--candidate-search` are aliases for `--transition-topology`
 and `--offline-candidate-search`. `--ordered-hpd-solver` also accepts the same
-values as `--ordered-hdp-solver`. The `row_ratio` solver requires
+values as `--ordered-hdp-solver`. `row_ratio` is the default stick solver for
 `left_to_right`, which uses `--hmm-switch` and `--offline-strategy split_merge`.
 `--epochs` sets the autoencoder calibration budget. Autoencoder and PCA require
 `--a-mode fixed` when selecting `--gamma-mode fixed`. MFA uses cluster Gamma

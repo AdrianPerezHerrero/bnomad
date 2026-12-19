@@ -70,13 +70,18 @@ def experiment_settings(args):
     settings = {key: value for key, value in vars(args).items()
                 if key not in ('output_dir', 'resume', 'download', 'datasets', 'records', 'clutches',
                                'list_records', 'single_dataset', 'archive_sha256',
-                               'sigma_prior_explicit', 'gamma_prior_explicit') and not key.startswith('_')
+                               'sigma_prior_explicit', 'gamma_prior_explicit', 'ordered_hdp_solver_explicit')
+                and not key.startswith('_')
                 and (not key.startswith('screen_') or getattr(args, 'screen_priors', False))}
     if settings.get('noise_base') == 'd0' and 'd0_sigma_prior' in settings:
         # Record the d0 multipliers actually used, not whether a flag was spelled out: a run then has one
         # identity per fit, and replaying these settings reproduces the multipliers.
         from ._arguments import noise_multipliers
         settings['d0_sigma_prior'], settings['d0_gamma_prior'] = noise_multipliers(args)
+    if 'ordered_hdp_solver' in settings:
+        # The solver actually used: it is inactive (quadrature) unless the topology is left_to_right.
+        from ._arguments import ordered_solver
+        settings['ordered_hdp_solver'] = ordered_solver(args)
     return settings
 
 
