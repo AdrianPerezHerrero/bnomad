@@ -56,19 +56,23 @@
     `HDPConfig(gamma=..., trans_alpha=..., kappa=...)`; see
     `docs/hdp_presets.md`, which gives the old table.
   - **Left-to-right fits.** See the solver change below.
-- **The runners' `--ordered-hdp-solver` now defaults to `row_ratio`** for
-  left-to-right fits.
+- **`row_ratio` is now the default ordered HDP stick solver** for
+  left-to-right fits, in the runners' `--ordered-hdp-solver` and in
+  `InferenceConfig.ordered_hdp_solver`.
   - **Evidence.** In 204 stick updates captured from real fits, it reached at
     least the `quadrature` optimum in every case, a median 32× faster. An
     independent integration confirmed its objective where the `quadrature`
     evaluator was off by up to 81.
   - **Speed of the old solver.** `quadrature` fits often did not finish within
     45 minutes, even at `max`.
-  - **What changes.** Left-to-right runs change. Pass
-    `--ordered-hdp-solver quadrature` to reproduce earlier ones.
-  - **What doesn't.** `InferenceConfig.ordered_hdp_solver` still defaults to
-    `quadrature`, so saved recipes replay unchanged. With ergodic topology the
-    solver is inactive.
+  - **What changes.** Left-to-right runs and new Python configs change. To
+    reproduce earlier ones, pass `--ordered-hdp-solver quadrature` or
+    `InferenceConfig(ordered_hdp_solver='quadrature')`. With ergodic topology
+    the solver is inactive, and `row_ratio` is no longer an error there in
+    Python.
+  - **What doesn't.** Saved recipes replay unchanged. A recipe without the
+    field still means `quadrature`, the solver of every recipe saved before
+    this change; new recipes record `row_ratio`.
 - **`row_ratio` fits now also integrate the row posterior and the split/merge
   HDP term with the row-ratio inversion.** Before, these used the 1-D
   quadrature with either solver, so a fit's score and stick update could

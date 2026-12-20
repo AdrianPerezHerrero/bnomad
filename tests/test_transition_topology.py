@@ -217,16 +217,24 @@ class RowRatioSolverTests(unittest.TestCase):
                 self.assertEqual(_row_ratio.row_moments(*row), row_moments(*row))
         _row_ratio.row_moments.cache_clear()
 
-    def test_solver_choice_roundtrips_and_requires_ordered_inference(self):
-        inference = InferenceConfig(schedule='offline', offline_strategy='split_merge',
-                                    ordered_hdp_solver='row_ratio')
+    def test_solver_defaults_to_row_ratio_and_older_recipes_replay_quadrature(self):
+        inference = InferenceConfig(schedule='offline', offline_strategy='split_merge')
+        self.assertEqual(inference.ordered_hdp_solver, 'row_ratio')
         config = HDPGPCConfig(hdp=HDPConfig(transition_topology='left_to_right'), inference=inference)
+        self.assertEqual(config.to_dict()['inference']['ordered_hdp_solver'], 'row_ratio')
         self.assertEqual(HDPGPCConfig.from_yaml(config.to_yaml()), config)
-        with self.assertRaisesRegex(ValueError, 'requires transition_topology=left_to_right'):
-            replace(config, hdp=HDPConfig())
-        default = replace(config, inference=replace(inference, ordered_hdp_solver='quadrature'))
-        self.assertNotIn('ordered_hdp_solver', default.to_dict()['inference'])
-        self.assertEqual(HDPGPCConfig.from_dict(default.to_dict()).inference.ordered_hdp_solver, 'quadrature')
+        # Recipes saved before the default changed omit their quadrature solver.
+        older = replace(config, inference=replace(inference, ordered_hdp_solver='quadrature'))
+        recipe = older.to_dict()
+        self.assertNotIn('ordered_hdp_solver', recipe['inference'])
+        self.assertEqual(HDPGPCConfig.from_dict(recipe), older)
+        self.assertEqual(HDPGPCConfig.from_dict({'schema_version': 1}).inference.ordered_hdp_solver,
+                         'quadrature')
+        # The solver is inactive with ergodic topology, so either value is valid there.
+        for solver in ('row_ratio', 'quadrature'):
+            ergodic = replace(config, hdp=HDPConfig(),
+                              inference=replace(inference, ordered_hdp_solver=solver)).validate()
+            self.assertEqual(HDPGPCConfig.from_dict(ergodic.to_dict()), ergodic)
 
     def test_runners_default_to_row_ratio_for_left_to_right_only(self):
         import argparse

@@ -208,7 +208,10 @@ class InferenceConfig:
     split_merge_refine_steps: int = 3
     split_merge_stability_patience: int = 3
     split_merge_score_rtol: float = 1e-3
-    ordered_hdp_solver: Literal['quadrature', 'row_ratio'] = 'quadrature'
+    # Global stick solver of the left_to_right topology; inactive with ergodic.
+    # The default since 2026-12. A recipe without the field means 'quadrature',
+    # the solver of every recipe saved before then, so those replay unchanged.
+    ordered_hdp_solver: Literal['quadrature', 'row_ratio'] = 'row_ratio'
     # Number of complete online prefix snapshots retained for diagnostics.
     online_history_limit: int | None = None
 
@@ -382,6 +385,7 @@ class HDPGPCConfig:
                        if not (name == 'inference' and (
                            (f.name == 'online_history_limit' and self.inference.online_history_limit is None)
                            or (f.name == 'offline_candidate_search' and self.inference.offline_candidate_search == 'combined')
+                           # omitted 'quadrature' is how recipes saved before 2026-12 spell it
                            or (f.name == 'ordered_hdp_solver' and self.inference.ordered_hdp_solver == 'quadrature')
                            or (f.name == 'proposal_family_weights' and tuple(self.inference.proposal_family_weights) == (1.,1.,1.))
                            or (f.name == 'birth_lds_kl_exponent' and self.inference.birth_lds_kl_exponent == 1.0)))
@@ -415,6 +419,9 @@ class HDPGPCConfig:
                     if new_key in section and section[new_key] != old_value:
                         raise ValueError('Conflicting LDS dimension normalization settings')
                     section.setdefault(new_key, old_value)
+                if 'ordered_hdp_solver' not in section:
+                    # Recipes saved before row_ratio became the default omit their quadrature solver.
+                    section = {**section, 'ordered_hdp_solver': 'quadrature'}
             if not isinstance(section, dict) or set(section) - {f.name for f in fields(typ)}:
                 raise ValueError('Unknown or malformed configuration section: ' + name)
             options[name] = typ(**{f.name: decode(section[f.name], memo) for f in fields(typ) if f.name in section})

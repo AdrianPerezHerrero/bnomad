@@ -284,8 +284,6 @@ def _hdp(c):
             raise ValueError('hdp.' + name + ' must be finite and ' + ('nonnegative' if name == 'kappa' else 'positive'))
     if h.transition_topology not in ('ergodic', 'left_to_right'):
         raise ValueError('transition_topology must be ergodic or left_to_right')
-    if i.ordered_hdp_solver == 'row_ratio' and h.transition_topology != 'left_to_right':
-        raise ValueError('ordered_hdp_solver=row_ratio requires transition_topology=left_to_right')
     if h.transition_topology == 'left_to_right':
         if not h.hmm_switch:
             raise ValueError('left_to_right requires hmm_switch=True')

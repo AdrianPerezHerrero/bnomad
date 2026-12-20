@@ -41,7 +41,7 @@ For CAS-Colon:
 python examples/cas_colon_pca_clustering.py --records 1 --transition-topology left_to_right --offline-strategy split_merge --hdp-preset more_extra_sticky
 ```
 
-The runners solve the global stick update with `row_ratio` by default; see
+The global stick update uses `row_ratio` by default; see
 [the global stick solver](#global-stick-solver) below.
 
 For MFA with independent latent factors but ordered assignments:
@@ -59,10 +59,10 @@ The global Beta sticks have no conjugate update under the ordered prior, so
 each update maximizes this model's ELBO contribution numerically with
 L-BFGS-B. Two solvers do this:
 
-| Solver | How it evaluates the objective and gradient | Default in |
+| Solver | How it evaluates the objective and gradient | Used by |
 | --- | --- | --- |
-| `row_ratio` | Exactly, by Fourier inversion of the characteristic function of each row's stay log-odds, with analytic derivatives | Dataset runners (`--ordered-hdp-solver`), since 2026-12 |
-| `quadrature` | Gauss-Jacobi/adaptive integration of each row, with finite-difference gradients | `InferenceConfig(ordered_hdp_solver=...)` and saved recipes |
+| `row_ratio` | Exactly, by Fourier inversion of the characteristic function of each row's stay log-odds, with analytic derivatives | Default since 2026-12, in the runners and in `InferenceConfig` |
+| `quadrature` | Gauss-Jacobi/adaptive integration of each row, with finite-difference gradients | Recipes saved before 2026-12; the `row_ratio` fallback |
 
 **How `row_ratio` works.** Row i stays with prior weight `r_i`, and
 `logit(r_i) = logit(V_i) - log(V_(i+1))` for the sticks `V_i` and `V_(i+1)`.
@@ -108,12 +108,17 @@ synthetic workloads), the Xenopus example and three CAS-Colon records:
 - **Robustness.** 0.16% of `row_ratio` updates fell back to `quadrature`, and
   13% stopped at the iteration limit after an audited improvement.
 
-Use `--ordered-hdp-solver quadrature` to reproduce runs from before 2026-12.
-In Python, set `InferenceConfig(..., ordered_hdp_solver='row_ratio')` to use
-the direct solver. The Python default stays `quadrature`, so saved recipes
-replay unchanged. With ergodic topology the solver is inactive. The runners
-then record `quadrature`, and passing `--ordered-hdp-solver row_ratio`
-explicitly is an error.
+`row_ratio` is the default of the runners' `--ordered-hdp-solver` and of
+`InferenceConfig.ordered_hdp_solver`. To reproduce runs from before 2026-12:
+- **Runners:** pass `--ordered-hdp-solver quadrature`.
+- **Python:** set `InferenceConfig(..., ordered_hdp_solver='quadrature')`.
+- **Saved recipes** replay unchanged. A recipe without the field means
+  `quadrature`, the solver of every recipe saved before 2026-12. A recipe saved
+  now records `row_ratio`; one that uses `quadrature` still omits the field.
+
+With ergodic topology the solver is inactive, and either value is valid in
+Python. The runners then record `quadrature`, and passing
+`--ordered-hdp-solver row_ratio` explicitly is an error.
 
 ```bash
 python examples/cas_colon_mfa_clustering.py --records 14 --dynamic --hmm-switch \

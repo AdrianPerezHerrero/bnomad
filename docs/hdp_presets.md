@@ -120,9 +120,9 @@ The table gives the results at σ ∈ {0.1, 1, 10}: 54 fits per preset.
 - **Scope.** The calibration covers the nonsticky offline split/merge HMM under
   the d0 base. The sticky values below come from an earlier, smaller pilot.
   The independent-label presets were not recalibrated.
-- **Left-to-right fits.** The runners solve the
+- **Left-to-right fits.** The
   [left-to-right topology](transition_topology.md#global-stick-solver)'s stick
-  update with `row_ratio` by default since 2026-12. The `quadrature` solver is
+  update uses `row_ratio` by default since 2026-12. The `quadrature` solver is
   much slower at every preset.
 
 ### Sticky variants
