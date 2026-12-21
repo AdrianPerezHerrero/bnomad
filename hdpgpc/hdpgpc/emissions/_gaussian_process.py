@@ -418,71 +418,113 @@ class GaussianProcessEmission:
                       + logdet + q * self._log2pi(diff))
         return err
 
+    def _chol_spd_batch(self, M, jitter_scale=1e-8, *, context='covariance'):
+        """`_chol_spd` for a stack of matrices; rows that fail take its jitter escalation."""
+        M = 0.5 * (M + M.mT)
+        eye = self._eye_cached(M.shape[-1], M.device, M.dtype)
+        diag_mean = M.diagonal(dim1=-2, dim2=-1).abs().mean(-1).clamp_min(torch.finfo(M.dtype).eps)
+        factor, info = torch.linalg.cholesky_ex(M + jitter_scale * diag_mean[:, None, None] * eye)
+        failed = torch.nonzero(info).flatten().tolist()
+        if failed:
+            factor = factor.clone()
+            for row in failed:
+                factor[row] = self._chol_spd(M[row], jitter_scale, context=context)
+        return factor
+
+    def _noise_terms(self, residual, residual_cov, noise_cov, batched):
+        """Expected log N(residual; 0, noise) over residual_cov, for one noise or one per row."""
+        if batched:
+            L_noise = self._chol_spd_batch(noise_cov)
+        else:
+            L_noise = self._chol_spd(noise_cov).expand(len(residual), -1, -1)
+        logdet_noise = 2.0 * torch.log(L_noise.diagonal(dim1=-2, dim2=-1)).sum(-1)
+        quadratic = (residual * torch.cholesky_solve(residual, L_noise)).sum((-2, -1))
+        trace = torch.cholesky_solve(residual_cov, L_noise).diagonal(dim1=-2, dim2=-1).sum(-1)
+        dimension = residual.shape[-2]
+        return -0.5 * (quadratic + trace + logdet_noise + dimension * self._log2pi(residual))
+
+    def _latent_scores(self, positions, h_ini):
+        """Expected Gaussian state log density plus chain entropy at retained positions.
+
+        Each position i is scored on its own, exactly as a sequential pass would:
+        the positions are only stacked so their small matrix algebra runs at once.
+        """
+        positions = list(positions)
+        reference = self.cov_f_sm[0]
+        scores = reference.new_empty(len(positions))
+        if not positions:
+            return scores
+        bouts = _bouts.enabled(self)
+        starts, steps = [], []
+        for row, i in enumerate(positions):
+            initial = i == 0 or (bouts and _bouts.starts_bout(self.indexes, i))
+            (starts if initial else steps).append((row, i))
+        log2pi = self._log2pi(reference)
+        stack = lambda values: torch.stack(list(values))
+
+        if starts:
+            # Initial states use the cluster's start prior without an A/Gamma step.
+            rows, ids = zip(*starts)
+            mean_cur = stack(self.f_star_sm[i + 1].reshape(-1, 1) for i in ids)
+            cov_cur = stack(self.cov_f_sm[i + 1] for i in ids)
+            residual = mean_cur - self.f_star_sm[0].reshape(-1, 1)
+            L_cur = self._chol_spd_batch(cov_cur)
+            logdet_conditional = 2.0 * torch.log(L_cur.diagonal(dim1=-2, dim2=-1)).sum(-1)
+            expected = self._noise_terms(residual, cov_cur, self.cov_f_sm[0] * h_ini, batched=False)
+            dimension = residual.shape[-2]
+            entropy = 0.5 * (dimension * (1.0 + log2pi) + logdet_conditional)
+            scores[list(rows)] = expected + entropy
+
+        if steps:
+            rows, ids = zip(*steps)
+            final = self.lds_scoring == 'final'
+            mean_cur = stack(self.f_star_sm[i + 1].reshape(-1, 1) for i in ids)
+            cov_cur = stack(self.cov_f_sm[i + 1] for i in ids)
+            mean_prev = stack(self.f_star_sm[i].reshape(-1, 1) for i in ids)
+            filtered_prev = stack(self.cov_f[i] for i in ids)
+            # The pair covariance and entropy describe the saved q trajectory
+            # under its historical transition in either scoring mode.
+            A_q = stack(self.A[i] if i < len(self.A) else self.A[-1] for i in ids)
+            Gamma_q = stack(self.Gamma[i] if i < len(self.Gamma) else self.Gamma[-1] for i in ids)
+            if final:
+                noise_cov, A = self.Gamma[-1], self.A[-1]
+            else:
+                noise_cov, A = Gamma_q, A_q
+            predicted_cov = A_q @ filtered_prev @ A_q.mT + Gamma_q
+            gain = torch.cholesky_solve(A_q @ filtered_prev,
+                                        self._chol_spd_batch(predicted_cov)).mT
+            # Build the RTS pair posterior from positive covariance sums.
+            # This avoids a near-singular forward Schur complement subtraction.
+            eye = self._eye_cached(reference.shape[0], reference.device, reference.dtype)
+            projection = eye - gain @ A_q
+            reverse_conditional = (projection @ filtered_prev @ projection.mT
+                                   + gain @ Gamma_q @ gain.mT)
+            cov_prev_pair = reverse_conditional + gain @ cov_cur @ gain.mT
+            residual = mean_cur - A @ mean_prev
+            if self.constant_input:
+                residual = residual - (self.b[-1] if final else
+                                       stack(self.b[min(i, len(self.b) - 1)] for i in ids))
+            residual_projection = eye - A @ gain
+            residual_cov = (residual_projection @ cov_cur @ residual_projection.mT
+                            + A @ reverse_conditional @ A.mT)
+            logdiag = lambda L: torch.log(L.diagonal(dim1=-2, dim2=-1)).sum(-1)
+            logdet_conditional = 2.0 * (
+                logdiag(self._chol_spd_batch(cov_cur))
+                + logdiag(self._chol_spd_batch(reverse_conditional,
+                                               context='latent reverse conditional'))
+                - logdiag(self._chol_spd_batch(cov_prev_pair)))
+            expected = self._noise_terms(residual, residual_cov, noise_cov, batched=not final)
+            dimension = residual.shape[-2]
+            # H[q(f_t | f_{t-1})] completes the Gaussian latent term.
+            entropy = 0.5 * (dimension * (1.0 + log2pi) + logdet_conditional)
+            scores[list(rows)] = expected + entropy
+        return scores
+
     def log_lat_error(self, i, h_ini):
         """Expected Gaussian state log density plus its chain entropy."""
         if _clock.enabled(self):
             return _clock.latent_scores(self)[self.indexes[i]]
-
-        mean_cur = self.f_star_sm[i + 1].reshape(-1, 1)
-        cov_cur = self.cov_f_sm[i + 1]
-        if i == 0 or (_bouts.enabled(self) and _bouts.starts_bout(self.indexes, i)):
-            # Initial states use the cluster's start prior without an A/Gamma step.
-            prior_mean = self.f_star_sm[0].reshape(-1, 1)
-            prior_cov = self.cov_f_sm[0] * h_ini
-            residual = mean_cur - prior_mean
-            residual_cov = cov_cur
-            L_cur = self._chol_spd(cov_cur)
-            logdet_conditional = 2.0 * torch.log(torch.diag(L_cur)).sum()
-            noise_cov = prior_cov
-        else:
-            mean_prev = self.f_star_sm[i].reshape(-1, 1)
-            filtered_prev = self.cov_f[i]
-            # The pair covariance and entropy describe the saved q trajectory
-            # under its historical transition in either scoring mode.
-            A_q = self.A[i] if i < len(self.A) else self.A[-1]
-            Gamma_q = self.Gamma[i] if i < len(self.Gamma) else self.Gamma[-1]
-            if self.lds_scoring == 'final':
-                noise_cov, A = self.Gamma[-1], self.A[-1]
-            else:
-                noise_cov, A = Gamma_q, A_q
-            predicted_cov = A_q @ filtered_prev @ A_q.T + Gamma_q
-            gain = torch.cholesky_solve(A_q @ filtered_prev,
-                                        self._chol_spd(predicted_cov)).T
-            # Build the RTS pair posterior from positive covariance sums.
-            # This avoids a near-singular forward Schur complement subtraction.
-            eye = self._eye_cached(filtered_prev.shape[0], filtered_prev.device,
-                                   filtered_prev.dtype)
-            projection = eye - gain @ A_q
-            reverse_conditional = (projection @ filtered_prev @ projection.T
-                                   + gain @ Gamma_q @ gain.T)
-            cov_prev_pair = reverse_conditional + gain @ cov_cur @ gain.T
-            residual = mean_cur - A @ mean_prev
-            if self.constant_input:
-                b_index = -1 if self.lds_scoring == 'final' else min(i, len(self.b)-1)
-                residual = residual - self.b[b_index]
-            residual_projection = eye - A @ gain
-            residual_cov = (residual_projection @ cov_cur @ residual_projection.T
-                            + A @ reverse_conditional @ A.T)
-            L_cur = self._chol_spd(cov_cur)
-            L_reverse = self._chol_spd(reverse_conditional,
-                                       context='latent reverse conditional')
-            L_prev = self._chol_spd(cov_prev_pair)
-            logdet_conditional = 2.0 * (
-                torch.log(torch.diag(L_cur)).sum()
-                + torch.log(torch.diag(L_reverse)).sum()
-                - torch.log(torch.diag(L_prev)).sum())
-
-        L_noise = self._chol_spd(noise_cov)
-        logdet_noise = 2.0 * torch.log(torch.diag(L_noise)).sum()
-        quadratic = torch.sum(residual * torch.cholesky_solve(residual, L_noise))
-        trace = torch.trace(torch.cholesky_solve(residual_cov, L_noise))
-        dimension = residual.shape[0]
-        expected_log_transition = -0.5 * (quadratic + trace + logdet_noise
-                                          + dimension * self._log2pi(residual))
-        # H[q(f_1)] or H[q(f_t | f_{t-1})] completes the Gaussian latent term.
-        entropy = 0.5 * (dimension * (1.0 + self._log2pi(residual))
-                         + logdet_conditional)
-        return expected_log_transition + entropy
+        return self._latent_scores([i], h_ini)[0]
 
     def condition_observation(self, index, x_train, y, x_warped=None, h=1.0, posterior=True, embedding=True, include_index=False):
         """ Method to include sample in the model, compute the posterior and add the data.
@@ -886,8 +928,12 @@ class GaussianProcessEmission:
         if shared_grid:
             x0 = x_trains[0]
             from ._fixed_observation import AffineGaussianObservation
+            from ._factor_analysis import FactorAnalysisEmission
             fixed_model = getattr(self, 'fixed_observation_model', None)
-            if type(fixed_model) is AffineGaussianObservation and self.lds_scoring == 'final':
+            # Both batch scorers take one latent state per observation, so every
+            # sample is scored in one call instead of one call per state.
+            if (type(fixed_model) in (AffineGaussianObservation, FactorAnalysisEmission)
+                    and self.lds_scoring == 'final'):
                 if not torch.equal(x0.reshape(-1, 1), self.direct_observation_grid):
                     raise ValueError('Fixed observation requires its configured waveform grid')
                 # The lookup above includes exact members, preceding members
@@ -986,8 +1032,13 @@ class GaussianProcessEmission:
         from ..dynamics import _independent
         if _independent.compatible(self):
             return _independent.latent_scores(self, len(x_trains), h_ini)
-        for j, index in enumerate(self.indexes):
-            sq_err[index] = self.log_lat_error(j, h_ini)
+        scores = self._latent_scores(range(len(self.indexes)), h_ini)
+        if len(set(self.indexes)) == len(self.indexes):
+            sq_err[torch.as_tensor(self.indexes, device=sq_err.device)] = scores.to(sq_err.dtype)
+        else:
+            # A repeated index keeps its last score, as the sequential assignment did.
+            for j, index in enumerate(self.indexes):
+                sq_err[index] = scores[j]
         return sq_err
 
     def posterior_weighted(self, x_train, y, h, t=None, index=None):

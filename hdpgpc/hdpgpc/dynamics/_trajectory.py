@@ -735,9 +735,12 @@ def refresh_affine_trajectory(emission):
     for name in names:
         setattr(emission, name, [getattr(emission, name)[-1]])
     emission.reinit_GP()
-    for index, grid, observation, weight in retained:
-        emission.include_weighted_sample(index, grid, grid, observation, weight)
-        hold_lds_params(emission)
+    from ..emissions._fixed_observation import _affine_conditioning_pass
+    # The replay holds Sigma fixed, as the offline E-step it repeats does.
+    with _affine_conditioning_pass(emission):
+        for index, grid, observation, weight in retained:
+            emission.include_weighted_sample(index, grid, grid, observation, weight)
+            hold_lds_params(emission)
     if physical:
         state = _clock.advance(emission, last_tick)
         state.parameter_tick = parameter_tick
