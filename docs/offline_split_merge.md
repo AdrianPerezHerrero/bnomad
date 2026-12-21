@@ -287,6 +287,10 @@ iterations (default 3) satisfying all of the following:
 - The absolute change in the selected score is at most
   `1e-6 + split_merge_score_rtol * max(1, abs(previous_score), abs(score))`.
   The default relative tolerance is `1e-3` (0.1%).
+- With a learned shared encoder (the [Koopman emission](koopman_autoencoder.md)),
+  its last update gained at most that same tolerance. The gain is in bound units
+  at the fixed state moments, so a settled clustering keeps running while the
+  decoder still moves.
 
 Any failed condition resets the stable-iteration count. Thus small continuing
 parameter improvements with stationary assignments do not keep a settled
@@ -302,17 +306,28 @@ nonnegative. A smaller tolerance or larger patience allows more fitting.
 The selected score is used, including configured experimental LDS normalization;
 the raw unscaled objective is still reported separately.
 
+The search also stops when it has stalled: the refinement was rejected and no
+move was accepted, so the iteration kept its state unchanged. Refinement and
+proposal ranking are deterministic, and only the family quota rotation depends
+on the iteration number. Once a full rotation has passed without a change, every
+later iteration would repeat earlier work, so the fit stops after that many
+consecutive stalled iterations: `lcm(3, n)` with `n > 1` enabled families of the
+quota search, and one otherwise. This is the only way to stop while the encoder
+condition is unmet.
+
 The configured outer iteration limit remains authoritative. Reaching the
 cluster cap disables further splits, **not merges or refinement**. An accepted
 split or merge resets the plateau count; inference cannot stop for convergence
 on that iteration. The legacy optimizer's stopping rule is unchanged.
 
 Progress logs print the final reason and score change; debug verbosity also
-shows the assignment-stability check, threshold and patience counter on every
-iteration. `model.split_merge_convergence_` exposes these final diagnostics,
-the stopping iteration and reason (`stable_assignments_and_small_score_change`
-or `iteration_limit`). Dataset reports save them as `split_merge_convergence`
-in `results.json`. Legacy fits return an empty dictionary.
+shows the assignment-stability check, threshold, encoder gain, patience counter
+and stall counter on every iteration. `model.split_merge_convergence_` exposes
+these final diagnostics, the stopping iteration and reason
+(`stable_assignments_and_small_score_change`, `stalled` or `iteration_limit`),
+the last encoder gain (`None` without a learned encoder) and the
+stalled-iteration count with its limit. Dataset reports save them as
+`split_merge_convergence` in `results.json`. Legacy fits return an empty dictionary.
 
 Structural moves also have a partition-cycle safeguard. The optimizer remembers
 the initial partition, refined baselines and accepted partitions during this fit.

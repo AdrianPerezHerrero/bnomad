@@ -36,8 +36,19 @@ def _partition_key(resp, pair=None, *, path_cache=None):
     return blake2b(canonical.tobytes(), digest_size=16).digest()
 
 
+def _encoder_gain(state):
+    """ELBO gain of the shared emission update that produced this state, if any."""
+    gains = [float(policy.last_gain) for policy in getattr(state, 'observation_policies', ())
+             if hasattr(policy, 'last_gain')]
+    return max(gains) if gains else None
+
+
 def _convergence(previous, current, accepted, streak):
-    """Plateau only on stable full assignments, small gains and no structure move."""
+    """Plateau only on stable full assignments, small gains and no structure move.
+
+    A learned shared encoder must also have settled: its last update may gain no
+    more than the score tolerance.
+    """
     before, after = float(previous._split_merge_score), float(current._split_merge_score)
     tolerance = 1e-6 + getattr(current, 'split_merge_score_rtol', 1e-3) * max(1., abs(before), abs(after))
     finite = math.isfinite(before) and math.isfinite(after)
@@ -47,11 +58,35 @@ def _convergence(previous, current, accepted, streak):
         and bool(torch.allclose(previous.resp_last, current.resp_last, atol=1e-6, rtol=0))
         and bool(torch.allclose(previous.respPair_last, current.respPair_last, atol=1e-6, rtol=0)))
     small_change = finite and abs(after - before) <= tolerance
-    streak = streak + 1 if assignments_stable and small_change else 0
+    encoder_gain = _encoder_gain(current)
+    encoder_settled = encoder_gain is None or encoder_gain <= tolerance
+    streak = streak + 1 if assignments_stable and small_change and encoder_settled else 0
     return streak, {'assignments_stable': assignments_stable,
                     'score_change': after - before, 'score_tolerance': tolerance,
+                    'encoder_gain': encoder_gain,
                     'stable_iterations': streak,
                     'patience': getattr(current, 'split_merge_stability_patience', 3)}
+
+
+def _stopping_fields(convergence, *extra):
+    """Score change, tolerance and, with a learned shared encoder, its last gain."""
+    fields = [f'delta_score={convergence["score_change"]:+.6g}',
+              f'tolerance={convergence["score_tolerance"]:.6g}']
+    if convergence['encoder_gain'] is not None:
+        fields.append(f'encoder_gain={convergence["encoder_gain"]:.6g}')
+    return '; '.join(fields + list(extra))
+
+
+def _selection_period(state):
+    """Iterations after which proposals drawn from an unchanged state repeat.
+
+    Only quota-selected family search depends on the iteration counter.
+    """
+    from ._proposal_quotas import canonical_name, period
+    if canonical_name(getattr(state, 'offline_candidate_search', 'combined')) not in ('combined', 'dynamics'):
+        return 1
+    from ._proposal_families import weights
+    return period(weights(state))
 
 
 def _proposal_features(state):
@@ -463,7 +498,9 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False):
     features = (features - features.mean(0)) / features.std(0, unbiased=False).clamp_min(1e-8)
     state._offline_merge_features = features
     split_features = _proposal_features(state)
-    history, iteration, stable_iterations = [], 0, 0
+    history, iteration, stable_iterations, stalled_iterations = [], 0, 0, 0
+    # A state that no longer changes repeats its whole pass once the selection does.
+    stall_limit = _selection_period(state)
     visited = {_partition_key(state.resp_last, state.respPair_last if ordered else None, path_cache=path_cache): 0}
     while True:
         state._proposal_iteration = iteration
@@ -548,6 +585,10 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False):
         best.resp_assigned = state.resp_assigned + [labels]
         best.q = state.q + [best.q_last]
         stable_iterations, convergence = _convergence(state, best, chosen is not None, stable_iterations)
+        # Rejected refinement and no accepted move keep this very state. The
+        # pass is deterministic, so it repeats after a full proposal rotation.
+        stalled_iterations = stalled_iterations + 1 if best is state else 0
+        convergence.update(stalled_iterations=stalled_iterations, stall_limit=stall_limit)
         if self.progress:
             message = ''
             if chosen:
@@ -560,18 +601,19 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False):
             print(f'Iteration {iteration}: score={float(best._split_merge_score):.6g}; '
                   f'raw ELBO={float(best.elbo_last):.6g}; parts={best._split_merge_parts}', flush=True)
             print(f'Stopping check: assignments_stable={convergence["assignments_stable"]}; '
-                  f'delta_score={convergence["score_change"]:+.6g}; '
-                  f'tolerance={convergence["score_tolerance"]:.6g}; '
-                  f'stable iterations={stable_iterations}/{convergence["patience"]}', flush=True)
+                  + _stopping_fields(convergence,
+                  f'stable iterations={stable_iterations}/{convergence["patience"]}',
+                  f'stalled iterations={stalled_iterations}/{stall_limit}'), flush=True)
         stable = stable_iterations >= convergence['patience']
+        stalled = stalled_iterations >= stall_limit
         state = best
-        if stable or (it_limit is not None and iteration >= it_limit):
-            reason = 'stable_assignments_and_small_score_change' if stable else 'iteration_limit'
+        if stable or stalled or (it_limit is not None and iteration >= it_limit):
+            reason = ('stable_assignments_and_small_score_change' if stable
+                      else 'stalled' if stalled else 'iteration_limit')
             state._split_merge_convergence = dict(convergence, reason=reason, iteration=iteration)
             if self.progress:
                 print(f'Stopping split/merge: {reason} at iteration {iteration}; '
-                      f'delta_score={convergence["score_change"]:+.6g}; '
-                      f'tolerance={convergence["score_tolerance"]:.6g}', flush=True)
+                      + _stopping_fields(convergence), flush=True)
             break
     state._split_merge_history = history
     state._birth_diagnostics = records

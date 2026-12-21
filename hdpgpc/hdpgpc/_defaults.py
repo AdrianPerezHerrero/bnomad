@@ -15,3 +15,7 @@ DEFAULT_GAMMA_PRIOR = 0.1
 D0_SIGMA_PRIOR = 1.0
 D0_GAMMA_PRIOR = 0.1
 D0_SLOW_SIGMA_PRIOR = 0.01
+
+# Trust-region steps allowed per Koopman emission update. Each update stops earlier once its
+# rotation is stationary; on the 2026-12 motion fits no update needed more than ~120 steps.
+KOOPMAN_STEPS = 200

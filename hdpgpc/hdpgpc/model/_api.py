@@ -273,7 +273,10 @@ class HDPGPC:
                     'C': _snapshot(owner.C), 'Sigma': _snapshot(owner.Sigma),
                     'offset': _snapshot(snapshot.offset), 'posterior': snapshot.state_dict(),
                     'encoder': _snapshot(owner.encoder), 'rotation': _snapshot(owner.rotation),
-                    'updates': owner.updates, 'last_gain': owner.last_gain}
+                    'updates': owner.updates, 'last_gain': owner.last_gain,
+                    # Absent from policies pickled before the stationary update.
+                    'last_iterations': getattr(owner, 'last_iterations', None),
+                    'last_gradient': getattr(owner, 'last_gradient', None)}
         if getattr(backend, 'factor_analysis', False):
             return {'scope': 'shared', 'family': 'factor_analysis',
                     'C': _snapshot(owner.C), 'Sigma': _snapshot(owner.Sigma),

@@ -3,6 +3,8 @@
 import math
 from numbers import Integral, Real
 
+from .._defaults import KOOPMAN_STEPS
+
 
 def integer(value, name, minimum=0, optional=False):
     if optional and value is None:
@@ -133,7 +135,7 @@ def _affine_observation(c, policies):
         raise ValueError('Unknown observation family')
     koopman = obs.family == 'koopman'
     factor_analysis = obs.family == 'factor_analysis' or koopman
-    if not koopman and (obs.koopman_basis is not None or obs.koopman_steps != 5):
+    if not koopman and (obs.koopman_basis is not None or obs.koopman_steps != KOOPMAN_STEPS):
         raise ValueError('Koopman settings require the koopman observation family')
     for name in ('factor_mean_precision', 'factor_loading_precision'):
         value = getattr(obs, name)
