@@ -39,7 +39,7 @@ from hdpgpc.examples import configuration
 
 x = np.random.default_rng(42).normal(size=(30, 6))
 initial = estimate_koopman_observation(x, np.arange(6), components=2)
-config = with_koopman_emission(configuration("offline"), initial, steps=5)
+config = with_koopman_emission(configuration("offline"), initial)
 model = HDPGPC(config).fit(x)
 params = model.observation_parameters_
 codes = (x - params["offset"]) @ params["encoder"]
@@ -111,11 +111,20 @@ a\sum_j \log(s_j+v_j H v_j^T),
 \qquad a=1+(n_0+\sum r)/2.
 $$
 
-The optimizer differentiates this small objective, projects the gradient
-onto the tangent space, and restores orthonormal columns by polar
-decomposition. Backtracking accepts only a sufficient decrease. The
-`--koopman-steps` setting bounds these gradient steps per emission update
-(default 5). No training graph spans the smoother or the proposal search.
+Each update solves this small problem over orthonormal $Q$ to a stationary
+point with Riemannian trust-region Newton steps. Around the current $Q$, every
+move $[Q, Q_\perp]\exp\begin{pmatrix}A & -B^T\\ B & 0\end{pmatrix}$ stays
+feasible. The exact gradient and Hessian in $(A, B)$, in closed form, give a
+quadratic model, minimized within a trust radius, and a step is kept only if it
+lowers the objective. The update ends once the Riemannian gradient norm is at most
+`1e-6`, or when the model predicts no decrease that double precision can
+resolve. `--koopman-steps` caps the trial steps per update (default 200). On the
+motion recordings, updates took a median of 2 steps at whitening rank 6 and 22
+at rank 48, and never more than about 120. Only this objective is
+differentiated. No training graph spans the smoother or the proposal search.
+The [split/merge stopping rule](offline_split_merge.md#stopping-and-diagnostics)
+waits until the last update's gain, $a$ times the objective decrease, is within
+its score tolerance.
 
 The shared posterior KL enters the LDS parameter term once. Temporal
 information reaches the decoder through the state moments. There is no
@@ -134,6 +143,8 @@ update and proposal lifecycle can be reused.
 `koopman.npz` saves the final decoder, offset, noise, dual encoder, rotation,
 codes, reconstruction and posterior uncertainty. The `updates` count belongs
 to the retained branch. `last_gain` measures only the last rotation improvement
-with the same state statistics. The in-sample reconstruction R² compares
-decoded deterministic codes with the original input to the fit. Use
+with the same state statistics, in bound units. `last_iterations` and
+`last_gradient` give that update's trial steps and the gradient norm it left.
+The in-sample reconstruction R² compares decoded deterministic codes with the
+original input to the fit. Use
 `latent_trajectories.npz` for posterior trajectories in the image examples.

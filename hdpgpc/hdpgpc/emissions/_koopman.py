@@ -11,6 +11,11 @@ from ._pca import _calibration_svd
 from ._shared_factor_analysis import SharedFactorAnalysisPolicy
 
 
+# Riemannian gradient norm at which a rotation update counts as stationary.
+ROTATION_TOLERANCE = 1e-6
+_MAX_RADIUS = np.pi
+
+
 @dataclass(frozen=True)
 class KoopmanInitialization(AffineGaussianObservation):
     basis: np.ndarray
@@ -49,40 +54,153 @@ def estimate_koopman_observation(observations, grid, *, components, max_samples=
         mean, np.eye(components), basis, tuple(map(int, indices)))
 
 
-def _minimize_rotation(objective, initial, steps):
-    """Finite descent on Q.T Q = I. Differentiate only the emission objective.
+class _ProfiledObjective:
+    """The variable part sum_j log(u_j), u_j = s_j + v_j H v_j.T with V = D Q - C, of the bound."""
 
-    Polar retraction preserves orientation locally. Backtracking always includes
-    the current feasible point so a failed step cannot spoil this coordinate.
+    def __init__(self, basis, target, scatter, schur):
+        self.basis, self.target, self.scatter, self.schur = basis, target, scatter, schur
+
+    def __call__(self, q):
+        residual = self.basis @ q - self.target
+        return (self.scatter + ((residual @ self.schur) * residual).sum(1)).log().sum()
+
+    def derivatives(self, q, moves):
+        """Euclidean gradient at q, and second derivatives d2f[E_e, E_f] along the moves E."""
+        residual = self.basis @ q - self.target
+        weighted = residual @ self.schur
+        u = self.scatter + (weighted * residual).sum(1)
+        gradient = 2 * self.basis.T @ (weighted / u[:, None])
+        # d2 log u = d2u / u - (du / u)^2 with du_j = 2 D_j E H v_j.T and d2u_j = 2 D_j E H E.T D_j.T.
+        flat = moves.reshape(len(moves), -1)
+        metric = self.basis.T @ (self.basis / u[:, None])
+        curvature = 2 * (metric @ moves @ self.schur).reshape(len(moves), -1) @ flat.T
+        slopes = flat @ (self.basis[:, :, None] * weighted[:, None, :]).reshape(len(u), -1).T
+        return gradient, curvature - 4 * (slopes / u**2) @ slopes.T
+
+
+def _pullback(objective, q, perp):
+    """Gradient and Hessian at 0 of x -> f(q + qA + perp B + (q(A^2 - B.T B) + perp B A) / 2).
+
+    That map agrees to second order with [q, perp] exp([[A, -B.T], [B, 0]])[:, :k].
+    x holds the upper entries of A times sqrt(2), then B row by row, so its
+    Euclidean norm is the Frobenius norm of the tangent move qA + perp B.
+    """
+    rows, k = q.shape
+    upper = torch.triu_indices(k, k, 1, device=q.device)
+    split, eye = upper.shape[1], torch.eye(k, dtype=q.dtype, device=q.device)
+    skew = q.new_zeros((split, k, k))
+    skew[torch.arange(split), upper[0], upper[1]] = np.sqrt(.5)
+    skew = skew - skew.transpose(1, 2)
+    moves = torch.cat((q @ skew, (perp.T[:, None, :, None] * eye[None, :, None, :]).reshape(-1, rows, k)))
+    gradient, hessian = objective.derivatives(q, moves)
+    # The second-order part of the map meets the gradient: with M = q.T G and
+    # N = perp.T G it contributes <M, A^2> - <M, B.T B> + <N, B A>.
+    inner, outer = q.T @ gradient, perp.T @ gradient
+    pairs = torch.einsum('il,eim,fml->ef', inner, skew, skew)
+    hessian[:split, :split] += .5 * (pairs + pairs.T)
+    hessian[split:, split:] -= torch.kron(torch.eye(rows - k, dtype=q.dtype, device=q.device), .5 * (inner + inner.T))
+    mixed = .5 * torch.einsum('cl,fil->cif', outer, skew).reshape((rows - k) * k, split)
+    hessian[split:, :split] += mixed
+    hessian[:split, split:] += mixed.T
+    return moves.reshape(len(moves), -1) @ gradient.reshape(-1), .5 * (hessian + hessian.T)
+
+
+def _trust_region_step(values, gradient, radius):
+    """Minimize g.p + p.diag(values).p/2 subject to |p| <= radius, in eigencoordinates.
+
+    Returns the step and the decrease the quadratic model predicts for it.
+    """
+    floor = max(0., -values[0])
+    if values[0] > 0:
+        step = -gradient / values
+        if np.linalg.norm(step) <= radius:
+            return step, -(gradient @ step + .5 * (values * step) @ step)
+
+    def length(shift):
+        return np.linalg.norm(gradient / (values + shift))
+
+    norm = np.linalg.norm(gradient)
+    low, high = floor, floor + norm / radius
+    if values[0] <= 0 and length(floor + 1e-12 * max(1., abs(values).max())) < radius:
+        # Hard case: the model's lowest curvature reaches the boundary on its own.
+        keep = values + floor > 1e-12 * max(1., abs(values).max())
+        step = np.zeros_like(gradient)
+        step[keep] = -gradient[keep] / (values[keep] + floor)
+        step[0] += np.sqrt(max(radius**2 - step @ step, 0.))
+    else:
+        for _ in range(100):
+            middle = .5 * (low + high)
+            low, high = (middle, high) if length(middle) > radius else (low, middle)
+            if high - low <= 1e-13 * high:
+                break
+        step = -gradient / (values + high)
+    return step, -(gradient @ step + .5 * (values * step) @ step)
+
+
+def _minimize_rotation(objective, initial, steps, tolerance=ROTATION_TOLERANCE):
+    """Minimize the emission objective on Q.T Q = I to a stationary point.
+
+    Riemannian trust-region Newton: around the current Q the moves
+    Q(A, B) = [Q, Q_perp] exp([[A, -B.T], [B, 0]])[:, :k] are feasible, and the
+    exact gradient and Hessian in (A, B), in closed form (_pullback), give a
+    quadratic model that is minimized within a trust radius. The coordinates
+    are orthonormal in the Frobenius metric, so the coordinate gradient is the
+    Riemannian gradient. The search stops once that gradient is below
+    `tolerance`, when the model can no longer predict a decrease resolvable in
+    double precision, or after `steps` trial steps. `objective` is a
+    _ProfiledObjective. Returns the rotation, the objective decrease, the trial
+    steps used and the gradient left at the returned rotation.
     """
     q = initial.detach()
     start = value = float(objective(q))
     if not np.isfinite(start):
         raise FloatingPointError('Nonfinite Koopman observation objective')
-    for _ in range(steps):
-        with torch.enable_grad():
-            point = q.detach().requires_grad_()
-            gradient, = torch.autograd.grad(objective(point), point)
-        inner = q.T @ gradient
-        direction = gradient - q @ ((inner + inner.T) * .5)
-        norm = float(torch.linalg.vector_norm(direction))
-        if not np.isfinite(norm):
-            raise FloatingPointError('Nonfinite Koopman observation gradient')
-        if norm <= 1e-12:
-            break
-        direction /= norm
-        step = 1.
-        for _ in range(30):
-            left, _, right = torch.linalg.svd(q - step * direction, full_matrices=False)
-            trial = left @ right
-            loss = float(objective(trial))
-            if loss <= value - 1e-4 * step * norm:
-                q, value = trial, loss
+    rows, k = q.shape
+    upper = torch.triu_indices(k, k, 1, device=q.device)
+    split = upper.shape[1]
+
+    def blocks(x):
+        a = x.new_zeros((k, k)).index_put((upper[0], upper[1]), x[:split] * np.sqrt(.5))
+        return a - a.T, x[split:].reshape(rows - k, k)
+
+    radius, trials, fresh, gradient = 1., 0, True, 0.
+    while split + (rows - k) * k:
+        if fresh:
+            full, _ = torch.linalg.qr(q, mode='complete')
+            frame, perp = torch.cat((q, full[:, k:]), 1), full[:, k:]
+            g, hessian = _pullback(objective, q, perp)
+            gradient = float(torch.linalg.vector_norm(g))
+            if not (np.isfinite(gradient) and bool(torch.isfinite(hessian).all())):
+                raise FloatingPointError('Nonfinite Koopman observation derivatives')
+            if gradient <= tolerance:
                 break
-            step *= .5
-        else:
+        if trials >= steps:
             break
-    return q, start - value
+        if fresh:
+            values, vectors = (part.cpu().numpy() for part in torch.linalg.eigh(hessian))
+            projected, fresh = vectors.T @ g.cpu().numpy(), False
+        step, predicted = _trust_region_step(values, projected, radius)
+        if not predicted > 1e-15 * max(1., abs(value)):
+            break
+        a, b = blocks(q.new_tensor(vectors @ step))
+        generator = q.new_zeros((rows, rows))
+        generator[:k, :k], generator[k:, :k], generator[:k, k:] = a, b, -b.T
+        left, _, right = torch.linalg.svd(frame @ torch.linalg.matrix_exp(generator)[:, :k],
+                                          full_matrices=False)
+        trial = left @ right
+        candidate = float(objective(trial))
+        trials += 1
+        ratio = (value - candidate) / predicted if np.isfinite(candidate) else -np.inf
+        length = np.linalg.norm(step)
+        if ratio < .25:
+            radius = .25 * length
+        elif ratio > .75 and length > .99 * radius:
+            radius = min(2 * radius, _MAX_RADIUS)
+        if ratio > 1e-4 and candidate < value:
+            q, value, fresh = trial, candidate, True
+        elif radius <= 1e-12:
+            break
+    return q, start - value, dict(iterations=trials, gradient=gradient)
 
 
 class KoopmanPolicy(SharedFactorAnalysisPolicy):
@@ -103,6 +221,7 @@ class KoopmanPolicy(SharedFactorAnalysisPolicy):
         self.steps = steps
         self.updates = 0
         self.last_gain = 0.
+        self.last_iterations, self.last_gradient = 0, None
 
     @property
     def encoder(self):
@@ -127,12 +246,12 @@ class KoopmanPolicy(SharedFactorAnalysisPolicy):
         slope = precision[1:, :1] / precision[0, 0]
         schur = precision[1:, 1:] - slope @ precision[:1, 1:]
 
-        def objective(q):
-            diff = self.basis @ q - optimum[:, 1:]
-            return (scatter + ((diff @ schur) * diff).sum(1)).log().sum()
-
-        self.rotation, gain = _minimize_rotation(objective, self.rotation, self.steps)
+        objective = _ProfiledObjective(self.basis, optimum[:, 1:], scatter, schur)
+        self.rotation, gain, solve = _minimize_rotation(objective, self.rotation, self.steps)
+        # In ELBO units at the fixed state moments: the split/merge stopping rule
+        # compares it with its score tolerance.
         self.last_gain = ((base.n0 + mass) / 2 + 1) * gain
+        self.last_iterations, self.last_gradient = solve['iterations'], solve['gradient']
         self.updates += 1
         C = self.basis @ self.rotation
         offset = optimum[:, :1] - (C - optimum[:, 1:]) @ slope

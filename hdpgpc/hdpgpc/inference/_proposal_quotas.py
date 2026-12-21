@@ -30,6 +30,12 @@ def quotas(budget, weights, offset=0):
     return result
 
 
+def period(weights):
+    """Offsets after which select() repeats: quota rotation and family order."""
+    active = sum(weight > 0 for weight in weights)
+    return 1 if active <= 1 else math.lcm(len(FAMILIES), active)
+
+
 def select(pools, budget, weights, offset, key):
     """Honor per-family quotas, deduplicate, and redistribute unused slots.
 

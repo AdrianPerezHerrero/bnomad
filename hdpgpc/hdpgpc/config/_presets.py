@@ -6,6 +6,7 @@ from numbers import Real
 
 import numpy as np
 
+from .._defaults import KOOPMAN_STEPS
 from ._models import (HDPGPCConfig, MatrixPolicyConfig, NoisePolicyConfig,
                       resolved_lds_policies)
 
@@ -144,7 +145,7 @@ def with_fixed_observation_model(config: HDPGPCConfig, model, *,
              else np.asarray(sigma_policy.value, dtype=np.float64).copy())
     observation = replace(
         config.observation, scope='cluster', family='linear', C=None, Sigma=None,
-        koopman_basis=None, koopman_steps=5,
+        koopman_basis=None, koopman_steps=KOOPMAN_STEPS,
         C_policy=MatrixPolicyConfig(mode='fixed', value=model.C.copy()),
         Sigma_policy=replace(sigma_policy, value=sigma),
         pca_grid=None, pca_mean=None, pca_variances=None,
@@ -211,7 +212,7 @@ def with_mfa_emission(config: HDPGPCConfig, initialization, *, dynamic=False,
              else replace(base.hdp, hmm_switch=False)))
 
 
-def with_koopman_emission(config: HDPGPCConfig, initialization, *, steps=5,
+def with_koopman_emission(config: HDPGPCConfig, initialization, *, steps=KOOPMAN_STEPS,
                           mean_precision=1., loading_precision=1.) -> HDPGPCConfig:
     """Learn a shared affine Koopman autoencoder inside native LDS inference.
 

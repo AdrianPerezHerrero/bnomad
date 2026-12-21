@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, fields
 import json
 from typing import Literal, TYPE_CHECKING, Union
 
-from .._defaults import DEFAULT_SIGMA_PRIOR, DEFAULT_GAMMA_PRIOR
+from .._defaults import DEFAULT_SIGMA_PRIOR, DEFAULT_GAMMA_PRIOR, KOOPMAN_STEPS
 
 if TYPE_CHECKING:
     from numpy import ndarray
@@ -115,7 +115,7 @@ class ObservationConfig:
     factor_loading_precision: float = 1.0
     # Fixed unwhitening basis. The learned rotation belongs to the fitted policy.
     koopman_basis: ndarray | None = None
-    koopman_steps: int = 5
+    koopman_steps: int = KOOPMAN_STEPS
 
 
 @dataclass(frozen=True)
