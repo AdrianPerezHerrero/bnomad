@@ -92,11 +92,17 @@
   - **What it learns.** The decoder's posterior mean is a learned orthonormal
     rotation of a whitened calibration basis. It has one shared offset and
     shared diagonal noise.
-  - **How it updates.** Each emission update takes at most `koopman_steps`
-    constrained gradient steps (default 5) at fixed state moments. Offline
-    fits then filter the retained observations again before rescoring.
-    Split/merge branches own separate copies, so a rejected proposal cannot
-    change the decoder.
+  - **How it updates.** Each emission update solves for the rotation at fixed
+    state moments with Riemannian trust-region Newton steps, using the exact
+    gradient and Hessian.
+    - It stops once the gradient norm is at most 1e-6, or after
+      `koopman_steps` trial steps (default 200).
+    - On the motion recordings, updates took a median of 2 steps at whitening
+      rank 6 and 22 at rank 48.
+    - Offline fits then filter the retained observations again before
+      rescoring.
+    - Split/merge branches own separate copies, so a rejected proposal cannot
+      change the decoder.
   - **Python.** `estimate_koopman_observation` calibrates the initial decoder
     and `with_koopman_emission` configures a recipe.
     `model.observation_parameters_` returns the fitted encoder, decoder,
@@ -114,6 +120,17 @@
   the Koopman emission. Tests check that the batched results match the
   per-state computations within 1e-12. The characterization tests pass against
   unchanged baselines.
+- **Two new split/merge stopping conditions.** See
+  `docs/offline_split_merge.md`.
+  - **Learned encoder.** With the Koopman emission, a fit counts as settled
+    only once the encoder's last update gained at most the score tolerance.
+  - **Stalled search.** A fit also stops when an iteration rejected its
+    refinement and accepted no move, for a full proposal rotation: `lcm(3, n)`
+    iterations with `n > 1` enabled families, otherwise one. Proposals are
+    deterministic, so later iterations would only repeat that work.
+  - **What changes.** Fits that stall end on the same state, sooner. Their
+    reason can now be `stalled`. `split_merge_convergence_` and the progress
+    logs also report the encoder gain and the stalled-iteration count.
 
 # 0.3.0 — native implementation migration
 
