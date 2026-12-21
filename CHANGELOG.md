@@ -85,6 +85,35 @@
     Fit times are unchanged.
   - **What doesn't.** `quadrature` fits are unchanged, including the solver
     that serves as `row_ratio`'s fallback.
+- **Added an experimental affine Koopman emission**
+  (`ObservationConfig(family='koopman')`). It learns one shared affine
+  autoencoder during inference, while each regime keeps its own linear
+  dynamics. See `docs/koopman_autoencoder.md`.
+  - **What it learns.** The decoder's posterior mean is a learned orthonormal
+    rotation of a whitened calibration basis. It has one shared offset and
+    shared diagonal noise.
+  - **How it updates.** Each emission update takes at most `koopman_steps`
+    constrained gradient steps (default 5) at fixed state moments. Offline
+    fits then filter the retained observations again before rescoring.
+    Split/merge branches own separate copies, so a rejected proposal cannot
+    change the decoder.
+  - **Python.** `estimate_koopman_observation` calibrates the initial decoder
+    and `with_koopman_emission` configures a recipe.
+    `model.observation_parameters_` returns the fitted encoder, decoder,
+    offset and noise.
+  - **Runners.** The image-sequence runners accept `--representation koopman`
+    with `--koopman-steps` and `--koopman-rank`: CAS-Colon
+    (`examples/cas_colon_koopman_clustering.py`), CalMS21 and the synthetic
+    LDS images. They save `koopman.npz`.
+  - **Requirements.** A single observation vector and CPU inference without
+    warping. Shared C and `shared_diagonal` Σ. `conjugate_batch` offline,
+    sequential updates online.
+- **Batched filtering and assignment scoring.** Filter steps, observation
+  scores and latent-transition scores are computed for all retained states at
+  once instead of one state at a time. This speeds up inference, notably with
+  the Koopman emission. Tests check that the batched results match the
+  per-state computations within 1e-12. The characterization tests pass against
+  unchanged baselines.
 
 # 0.3.0 — native implementation migration
 
