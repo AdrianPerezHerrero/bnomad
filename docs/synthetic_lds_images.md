@@ -298,3 +298,10 @@ Prefer `per_regime` for the first model-compatible experiment. Conventional
 cluster-state convention; record that mismatch when interpreting their results.
 This script does not guarantee three recovered clusters. Regime discovery from
 dynamics alone can still be difficult for the current proposal initialization.
+
+## Learning the affine representation during inference
+
+Use the [Koopman emission](koopman_autoencoder.md) to update a common affine
+encoder and decoder from smoothed state moments during inference. The synthetic
+image runner accepts `--representation koopman` with `--components`,
+`--koopman-rank` and `--koopman-steps`.

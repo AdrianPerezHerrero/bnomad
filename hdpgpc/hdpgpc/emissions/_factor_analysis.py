@@ -160,6 +160,20 @@ class FactorAnalysisEmission(AffineGaussianObservation):
         information = C.T @ (tau[:, None] * (y-offset)) - self.observation_dim * V[1:, :1]
         return .5*(precision+precision.T), information
 
+    def _pass_factors(self, reference, noise):
+        """encode_likelihood split as in AffineGaussianObservation._pass_factors.
+
+        Factor scores use E[noise^-1], not the pass noise; it is only checked here,
+        as condition() checks it at every step.
+        """
+        self._tensors(reference, noise)
+        C, _, offset = self._tensors(reference, None)
+        V, tau, _ = self._factor_tensors(reference)
+        precision = C.T @ (tau[:, None] * C) + self.observation_dim * V[1:, 1:]
+        shift = self.observation_dim * V[1:, :1]
+        information = lambda y: C.T @ (tau[:, None] * (y-offset)) - shift
+        return .5*(precision+precision.T), information
+
     def condition_batch(self, prior_mean, prior_covariance, observations, *, responsibilities, noise=None):
         mean = torch.as_tensor(prior_mean).reshape(-1, 1)
         values = torch.as_tensor(observations, dtype=mean.dtype, device=mean.device).reshape(-1, self.observation_dim)

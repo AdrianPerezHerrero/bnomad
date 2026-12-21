@@ -13,14 +13,14 @@ from ..diagnostics import (model_latent_trajectories, plot_latent_trajectories,
 from ..emissions import (AffineGaussianObservation, estimate_pca_observation,
                          estimate_autoencoder_observation, estimate_sfa_observation,
                          estimate_linear_prediction_observation, estimate_mfa_observation)
-from . import records
+from . import records, _koopman
 from ._arguments import validate_common, validate_affine, with_noise_prior
 from ._runs import (ExperimentRun, experiment_settings, save_results,
                     log_configuration, save_mfa_posteriors)
 
 
 def build_image_parser(dataset, description, defaults, *, representation):
-    if representation not in ('pca', 'autoencoder', 'sfa', 'linear_prediction', 'mfa'):
+    if representation not in ('pca', 'autoencoder', 'sfa', 'linear_prediction', 'mfa', 'koopman'):
         raise ValueError('Unknown image observation representation')
     selected = dict(records=['1'], components=10, calibration_samples=400,
                     sigma_prior=DEFAULT_SIGMA_PRIOR, gamma_prior=DEFAULT_GAMMA_PRIOR, sigma_mode='fixed',
@@ -33,6 +33,8 @@ def build_image_parser(dataset, description, defaults, *, representation):
         selected['epochs'] = 250
     if representation == 'mfa':
         selected.update(sigma_mode='cluster_diagonal', hard_assignments=False)
+    if representation == 'koopman':
+        selected.update(sigma_mode='shared_diagonal', c_mode='shared')
     selected.update(defaults or {})
     parser = records.build_parser(dataset, representation, description, selected)
     parser.add_argument('--image-size', nargs=2, type=int, default=(32, 32), metavar=('HEIGHT', 'WIDTH'))
@@ -48,6 +50,8 @@ def build_image_parser(dataset, description, defaults, *, representation):
                             help='Pool learned C and diagonal Sigma across clusters; retain cluster means (offline batch only).')
         parser.add_argument('--mean-precision', type=float, default=1.)
         parser.add_argument('--loading-precision', type=float, default=1.)
+    if representation == 'koopman':
+        _koopman.add_arguments(parser)
     if representation == 'sfa':
         parser.add_argument('--sfa-lag', type=int, default=1,
                             help='Temporal lag in selected frame steps; pairs never cross segment boundaries.')
@@ -101,18 +105,21 @@ def make_config(grid, args, decoder):
         if args.a_mode != 'fixed':
             raise ValueError('Fixed Gamma with this affine decoder requires --a-mode fixed')
         dynamics = replace(dynamics, Gamma_policy=NoisePolicyConfig(mode='fixed'))
-    return with_noise_prior(replace(config, dynamics=dynamics,
-                                    hdp=replace(config.hdp, hmm_switch=args.hmm_switch)), args)
+    config = with_noise_prior(replace(config, dynamics=dynamics,
+                                      hdp=replace(config.hdp, hmm_switch=args.hmm_switch)), args)
+    return _koopman.configure(config, decoder, args) if args.representation == 'koopman' else config
 
 
 def _validate(args):
+    if args.representation == 'koopman':
+        _koopman.validate(args)
     validate_common(args)
     validate_affine(args)
     if args.schedule != 'offline':
         raise ValueError('Image trajectory reports currently require offline inference')
     if args.transition_topology == 'left_to_right' and not args.hmm_switch:
         raise ValueError('left_to_right requires --hmm-switch')
-    if args.representation not in ('pca', 'autoencoder', 'sfa', 'linear_prediction', 'mfa'):
+    if args.representation not in ('pca', 'autoencoder', 'sfa', 'linear_prediction', 'mfa', 'koopman'):
         raise ValueError('Unknown image observation representation')
     if args.representation == 'mfa':
         if args.shared_emission:
@@ -154,7 +161,7 @@ def _validate(args):
         raise ValueError('Image, calibration and prior controls must be finite and positive')
     if (args.normalize_samples or args.scaling != 'none' or args.unit_grid or args.max_points is not None
             or args.lds_inducing_points or args.calibrate_lds_noise_priors
-            or (args.c_mode not in (None, 'cluster', 'shared') if args.representation == 'mfa'
+            or (args.c_mode not in (None, 'cluster', 'shared') if args.representation in ('mfa', 'koopman')
                 else args.c_mode not in (None, 'fixed')) or args.channels != [0] or args.channel is not None):
         raise ValueError('Use grayscale [0,1] frames, --image-size/--crop, fixed affine C and no extra inducing grid; '
                          'waveform/grid scaling, channels, --max-points and waveform noise calibration do not apply')
@@ -175,7 +182,13 @@ def run_image_sequence(sequence, args, run, *, title, segment, sequence_metadata
     sampling = args.calibration_sampling or 'uniform'
     calibration_start = perf_counter()
     calibration_encoder = None
-    if args.representation == 'mfa':
+    if args.representation == 'koopman':
+        decoder = _koopman.initialize(values, grid, args, dimension)
+        indices = decoder.indices
+        representation_name = 'Affine Koopman'
+        calibration_metadata = dict(initialization='whitened PCA')
+        calibration_description = 'shared decoder updated inside inference'
+    elif args.representation == 'mfa':
         decoder = estimate_mfa_observation(values, grid, components=dimension,
             max_samples=args.calibration_samples, sampling=sampling,
             random_state=args.seed, noise_floor=args.noise_floor)
@@ -292,6 +305,8 @@ def run_image_sequence(sequence, args, run, *, title, segment, sequence_metadata
               f'loading precision={args.loading_precision:g}; emission scope={config.observation.C_policy.mode}; '
               f'factors={"native LDS" if args.dynamic else "independent N(0,I)"}')
     model = HDPGPC(config).fit(values, grid=grid)
+    if args.representation == 'koopman':
+        decoder, calibration_encoder, codes = _koopman.save_fit(model, values, run.path, calibration_metadata)
     if args.representation == 'mfa':
         save_mfa_posteriors(model, run.path)
     trajectories = model_latent_trajectories(model)

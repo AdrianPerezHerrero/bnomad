@@ -144,6 +144,7 @@ def with_fixed_observation_model(config: HDPGPCConfig, model, *,
              else np.asarray(sigma_policy.value, dtype=np.float64).copy())
     observation = replace(
         config.observation, scope='cluster', family='linear', C=None, Sigma=None,
+        koopman_basis=None, koopman_steps=5,
         C_policy=MatrixPolicyConfig(mode='fixed', value=model.C.copy()),
         Sigma_policy=replace(sigma_policy, value=sigma),
         pca_grid=None, pca_mean=None, pca_variances=None,
@@ -208,3 +209,20 @@ def with_mfa_emission(config: HDPGPCConfig, initialization, *, dynamic=False,
             annealing=False, lds_scoring='final'),
         hdp=(base.hdp if dynamic or base.hdp.transition_topology == 'left_to_right'
              else replace(base.hdp, hmm_switch=False)))
+
+
+def with_koopman_emission(config: HDPGPCConfig, initialization, *, steps=5,
+                          mean_precision=1., loading_precision=1.) -> HDPGPCConfig:
+    """Learn a shared affine Koopman autoencoder inside native LDS inference.
+
+    Pass the result of estimate_koopman_observation. The shared posterior has
+    one intercept, constrained loading mean and diagonal observation noise.
+    The local linear operators use the same dynamics policies as dynamic MFA.
+    """
+    from ..emissions._koopman import KoopmanInitialization
+    if not isinstance(initialization, KoopmanInitialization):
+        raise TypeError('Initialize with estimate_koopman_observation')
+    base = with_mfa_emission(config, initialization, dynamic=True, shared=True,
+                             mean_precision=mean_precision, loading_precision=loading_precision)
+    return replace(base, observation=replace(base.observation, family='koopman',
+                    koopman_basis=initialization.basis.copy(), koopman_steps=steps))

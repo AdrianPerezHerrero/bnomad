@@ -91,7 +91,7 @@ class ModelState:
         self.constant_input = config.dynamics.constant_input
         self.constant_input_strength = config.dynamics.constant_input_strength
         self.observation_scope = options['scope']
-        self.factor_analysis = config.observation.family == 'factor_analysis'
+        self.factor_analysis = config.observation.family in ('factor_analysis', 'koopman')
         self.factor_mean_precision = config.observation.factor_mean_precision
         self.factor_loading_precision = config.observation.factor_loading_precision
         self.observation_C_initial = options['C']
@@ -303,7 +303,13 @@ class ModelState:
                              else template.C[0])
                 initial_Sigma = (self.observation_Sigma_initial if self.observation_Sigma_initial is not None
                                  else template.Sigma[0])
-                if self.factor_analysis:
+                if config.observation.family == 'koopman':
+                    from ..emissions._koopman import KoopmanPolicy
+                    policy = KoopmanPolicy(initial_C, initial_Sigma,
+                        self.free_deg_MNIV * self.lds_policies['Sigma'].strength,
+                        self.factor_mean_precision, self.factor_loading_precision,
+                        basis=config.observation.koopman_basis, steps=config.observation.koopman_steps)
+                elif self.factor_analysis:
                     from ..emissions._shared_factor_analysis import SharedFactorAnalysisPolicy
                     policy = SharedFactorAnalysisPolicy(initial_C, initial_Sigma,
                         self.free_deg_MNIV * self.lds_policies['Sigma'].strength,

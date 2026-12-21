@@ -22,9 +22,20 @@ def _floating(value):
     return tensor if tensor.is_floating_point() else tensor.to(dtype=torch.float64)
 
 
+_EYES = {}
+
+
+def _eye(size, dtype, device):
+    """A shared identity; callers only read it."""
+    key = (size, dtype, str(device))
+    if key not in _EYES:
+        _EYES[key] = torch.eye(size, dtype=dtype, device=device)
+    return _EYES[key]
+
+
 def _chol_cov(value):
     matrix = 0.5 * (value + value.mT)
-    eye = torch.eye(matrix.shape[-1], dtype=matrix.dtype, device=matrix.device)
+    eye = _eye(matrix.shape[-1], matrix.dtype, matrix.device)
     scale = matrix.diagonal(dim1=-2, dim2=-1).abs().mean(-1).clamp_min(torch.finfo(matrix.dtype).eps)
     for relative in (1e-8, 1e-7, 1e-6, 1e-5, 1e-4):
         factor, info = torch.linalg.cholesky_ex(matrix + relative * scale[..., None, None] * eye)
@@ -213,6 +224,24 @@ class AffineGaussianObservation(FixedObservationModel):
         information = C.T @ weighted_y
         return 0.5 * (precision + precision.T), information
 
+    def _pass_factors(self, reference, noise):
+        """`encode_likelihood` split into its parts that a fixed-noise filtering pass reuses.
+
+        Returns the encoded precision and a function from an observation to its
+        encoded information, each computed with the operations of encode_likelihood.
+        """
+        C, sigma, offset = self._tensors(reference, noise)
+        if torch.equal(sigma, torch.diag(torch.diag(sigma))):
+            inverse_variance = 1.0 / torch.diag(sigma)
+            weighted_C = inverse_variance[:, None] * C
+            information = lambda y: C.T @ (inverse_variance[:, None] * (y - offset))
+        else:
+            noise_chol = _chol_cov(sigma)
+            weighted_C = torch.cholesky_solve(C, noise_chol)
+            information = lambda y: C.T @ torch.cholesky_solve(y - offset, noise_chol)
+        precision = C.T @ weighted_C
+        return 0.5 * (precision + precision.T), information
+
     def encode_measurement(self, observation, *, noise=None):
         """Return the latent measurement (mean, covariance) when C has full rank.
 
@@ -378,22 +407,20 @@ class _AffineConditioner:
     The changing prior covariance is still factored for every state. Full noise
     uses the same jitter and solves as `AffineGaussianObservation.condition`.
     Nothing is attached to the immutable/shared calibration model.
+
+    The covariance half of a step depends only on the prior covariance and the
+    weight, never on the observation. A pass replays the same covariances at
+    every bout start and once the filter settles, so that half is reused for a
+    prior covariance with the same bytes: the result is the one it would compute.
     """
+    _MAX_COVARIANCE_STEPS = 256
 
     def __init__(self, model, reference, noise):
         self.model, self.noise = model, noise
-        self.C, sigma, self.offset = model._tensors(reference, noise)
-        self.dtype, self.device = self.C.dtype, self.C.device
-        self.inverse_variance = None
-        self.noise_chol = None
-        if torch.equal(sigma, torch.diag(torch.diag(sigma))):
-            self.inverse_variance = 1.0 / torch.diag(sigma)
-            weighted_C = self.inverse_variance[:, None] * self.C
-        else:
-            self.noise_chol = _chol_cov(sigma)
-            weighted_C = torch.cholesky_solve(self.C, self.noise_chol)
-        precision = self.C.T @ weighted_C
-        self.precision = 0.5 * (precision + precision.T)
+        reference = _floating(reference)
+        self.dtype, self.device = reference.dtype, reference.device
+        self.precision, self.information = model._pass_factors(reference, noise)
+        self._covariance_steps = {}
 
     def matches(self, model, reference, noise):
         # The enclosing pass holds Sigma fixed, and ends before its M-step.
@@ -411,24 +438,35 @@ class _AffineConditioner:
             raise ValueError('responsibility must be finite and nonnegative')
         if weight == 0:
             return mean, covariance
-        prior_precision = torch.cholesky_inverse(_chol_cov(covariance))
-        if self.inverse_variance is not None:
-            weighted_y = self.inverse_variance[:, None] * (y - self.offset)
-        else:
-            weighted_y = torch.cholesky_solve(y - self.offset, self.noise_chol)
-        information = self.C.T @ weighted_y
-        precision = prior_precision + weight * self.precision
-        posterior_cov = torch.cholesky_inverse(_chol_cov(precision))
+        key = None
+        if covariance.device.type == 'cpu' and not covariance.requires_grad:
+            key = (covariance.numpy().tobytes(), weight)
+        step = self._covariance_steps.get(key) if key is not None else None
+        if step is None:
+            prior_precision = torch.cholesky_inverse(_chol_cov(covariance))
+            precision = prior_precision + weight * self.precision
+            posterior_cov = torch.cholesky_inverse(_chol_cov(precision))
+            step = prior_precision, posterior_cov, 0.5 * (posterior_cov + posterior_cov.T)
+            # Bout starts and the settled filter recur from the first steps on;
+            # a pass whose covariances never repeat stops storing them.
+            if key is not None and len(self._covariance_steps) < self._MAX_COVARIANCE_STEPS:
+                self._covariance_steps[key] = step
+        prior_precision, posterior_cov, symmetric = step
+        information = self.information(y)
         posterior_mean = posterior_cov @ (prior_precision @ mean + weight * information)
-        return posterior_mean, 0.5 * (posterior_cov + posterior_cov.T)
+        # Every state keeps its own covariance tensor, as without the reuse.
+        return posterior_mean, symmetric.clone()
 
 
 @contextmanager
 def _affine_conditioning_pass(emission):
     """Temporarily cache observation factors where an E-step holds Sigma fixed."""
+    from ._factor_analysis import FactorAnalysisEmission
     model = getattr(emission, 'fixed_observation_model', None)
+    # Exact types: a subclass that overrides encode_likelihood must also supply
+    # its own _pass_factors before its filtering steps may use the cache.
     if (emission.lds_update != 'conjugate_batch' or emission.fit_gp
-            or type(model) is not AffineGaussianObservation
+            or type(model) not in (AffineGaussianObservation, FactorAnalysisEmission)
             or emission.Sigma[-1].requires_grad):
         yield
         return

@@ -267,6 +267,13 @@ class HDPGPC:
                 tuple({'C': _snapshot(gp.C[-1]), 'Sigma': _snapshot(gp.Sigma[-1])}
                       for gp in output) for output in backend.gpmodels)}
         owner = backend.observation_policies[0]
+        if getattr(owner, 'family', None) == 'koopman':
+            snapshot = backend.gpmodels[0][0].fixed_observation_model
+            return {'scope': 'shared', 'family': 'koopman',
+                    'C': _snapshot(owner.C), 'Sigma': _snapshot(owner.Sigma),
+                    'offset': _snapshot(snapshot.offset), 'posterior': snapshot.state_dict(),
+                    'encoder': _snapshot(owner.encoder), 'rotation': _snapshot(owner.rotation),
+                    'updates': owner.updates, 'last_gain': owner.last_gain}
         if getattr(backend, 'factor_analysis', False):
             return {'scope': 'shared', 'family': 'factor_analysis',
                     'C': _snapshot(owner.C), 'Sigma': _snapshot(owner.Sigma),

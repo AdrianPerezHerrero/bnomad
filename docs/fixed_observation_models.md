@@ -131,3 +131,10 @@ adapter must include decoder predictive uncertainty as well as observation
 noise. The current conjugate LDS fitter accepts only the exact affine class;
 it rejects other models instead of scoring an encoder reconstruction as if it
 were a likelihood.
+
+## Learning the affine representation during inference
+
+Use the [Koopman emission](koopman_autoencoder.md) to update a common affine
+encoder and decoder from smoothed state moments during inference. The synthetic
+image runner accepts `--representation koopman` with `--components`,
+`--koopman-rank` and `--koopman-steps`.

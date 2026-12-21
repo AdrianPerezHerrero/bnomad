@@ -129,9 +129,12 @@ def _affine_observation(c, policies):
     """Fixed affine or factor-analysis observations; returns (affine, observation dimension)."""
     import numpy as np
     obs, d, e, i, o, n = c.observation, c.dynamics, c.emission, c.inference, c.multi_output, c.numerics
-    if obs.family not in ('linear', 'factor_analysis'):
+    if obs.family not in ('linear', 'factor_analysis', 'koopman'):
         raise ValueError('Unknown observation family')
-    factor_analysis = obs.family == 'factor_analysis'
+    koopman = obs.family == 'koopman'
+    factor_analysis = obs.family == 'factor_analysis' or koopman
+    if not koopman and (obs.koopman_basis is not None or obs.koopman_steps != 5):
+        raise ValueError('Koopman settings require the koopman observation family')
     for name in ('factor_mean_precision', 'factor_loading_precision'):
         value = getattr(obs, name)
         if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value) or value <= 0:
@@ -169,6 +172,17 @@ def _affine_observation(c, policies):
                 or not all(np.isfinite(value).all() for value in
                            (grid, mean, variances, decoder, noise))):
             raise ValueError('Fixed observation dimensions/values must match the waveform and latent grids')
+        if koopman:
+            integer(obs.koopman_steps, 'koopman_steps', minimum=1)
+            basis = np.asarray(obs.koopman_basis)
+            if (basis.ndim != 2 or basis.shape[0] != len(grid)
+                    or not decoder.shape[1] <= basis.shape[1] <= len(grid)
+                    or not np.isfinite(basis).all()
+                    or not np.array_equal(decoder, basis[:, :decoder.shape[1]])
+                    or np.linalg.matrix_rank(basis) != basis.shape[1]):
+                raise ValueError('Koopman requires a full-column-rank basis starting with the initial decoder')
+            if policies['C'].mode != 'shared' or policies['Sigma'].mode != 'shared_diagonal':
+                raise ValueError('Koopman requires shared C and shared_diagonal Sigma')
         if factor_analysis:
             family = (policies['C'].mode, policies['Sigma'].mode)
             if (family not in (('cluster', 'cluster_diagonal'), ('shared', 'shared_diagonal'))

@@ -12,7 +12,7 @@ from ._image_sequences import _validate, build_image_parser, run_image_sequence
 from ._runs import ExperimentRun, append_summary, experiment_settings
 
 
-REPRESENTATIONS = ('autoencoder', 'mfa', 'pca')
+REPRESENTATIONS = ('autoencoder', 'mfa', 'pca', 'koopman')
 
 
 def build_parser(description=None, *, representation='autoencoder'):
