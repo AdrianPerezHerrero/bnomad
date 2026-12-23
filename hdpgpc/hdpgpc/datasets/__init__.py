@@ -1,6 +1,6 @@
 """Dataset utilities. Path-dependent research readers remain private."""
 
-__all__ = ('MITBIHRecord', 'align_legacy_annotations',
+__all__ = ('download_celegans', 'prepare_celegans', 'MITBIHRecord', 'align_legacy_annotations',
            'extract_annotated_beats', 'extract_wfdb_record',
            'load_mitbih_record', 'DAPHNET_CHANNELS', 'DaphnetRecord', 'DaphnetWindows',
            'daphnet_records', 'download_daphnet', 'load_daphnet_record',
@@ -18,6 +18,9 @@ __all__ = ('MITBIHRecord', 'align_legacy_annotations',
 def __getattr__(name):
     if name not in __all__:
         raise AttributeError(name)
+    if name in ('download_celegans', 'prepare_celegans'):
+        from . import celegans
+        return getattr(celegans, name)
     if name in ('XJTUBearingWindows', 'XJTU_RECORDS', 'download_xjtu_sy', 'load_xjtu_sy_windows'):
         from . import xjtu_sy
         return getattr(xjtu_sy, name)
