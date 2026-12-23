@@ -54,6 +54,14 @@ and fast online update sequentially using only the new measurement. For a
 causal study, calibrate on independent training data or an earlier prefix.
 Uniform calibration on the entire record is retrospective.
 
+For a paired ablation, pass the same initialization and
+`freeze_rotation=True` to `with_koopman_emission`. This holds the rotation
+at its initial value, fixing the encoder matrix and decoder loading mean.
+The intercept, noise, posterior uncertainty and local dynamics still update.
+The saved `koopman_freeze_rotation` flag distinguishes this control.
+The [C. elegans benchmark](../benchmarks/celegans/README.md) compares both
+variants with a separately trained tied linear autoencoder.
+
 ## What changes during inference
 
 For a centered calibration matrix, let $D$ contain signed principal directions

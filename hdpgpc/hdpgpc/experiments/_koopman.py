@@ -51,7 +51,8 @@ def save_fit(model, values, directory, metadata):
     residual = np.sum((values[:, :, 0] - reconstruction)**2)
     total = np.sum((values[:, :, 0] - values[:, :, 0].mean(0))**2)
     r2 = float(1 - residual / total) if total > 0 else None
-    metadata.update(koopman_updates=fitted['updates'], koopman_last_gain=fitted['last_gain'],
+    metadata.update(koopman_freeze_rotation=model.config.observation.koopman_freeze_rotation,
+                    koopman_updates=fitted['updates'], koopman_last_gain=fitted['last_gain'],
                     koopman_last_iterations=fitted['last_iterations'],
                     koopman_last_gradient=fitted['last_gradient'],
                     whitening_dimension=len(fitted['rotation']), decoder_is_fixed=False,

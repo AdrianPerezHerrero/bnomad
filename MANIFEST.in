@@ -14,6 +14,7 @@ prune docs/migration_0_3/baseline-notebooks
 prune docs/migration_0_3/final-notebooks
 include benchmarks/performance_workloads.py
 include benchmarks/profile_performance.py
+recursive-include benchmarks/celegans *.py *.md
 global-exclude __pycache__ *.py[cod]
 prune hdpgpc/data
 prune hdpgpc/results

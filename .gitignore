@@ -19,4 +19,5 @@ docs/migration_0_3/baseline-notebooks/
 docs/migration_0_3/final-notebooks/
 
 # Local implementation reviews and experiment comparisons
+/benchmarks/
 /reports/

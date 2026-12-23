@@ -140,6 +140,24 @@ class KoopmanTests(unittest.TestCase):
                          for rows in (data, shuffled)]
         self.assertGreater(np.linalg.norm(first - second), 1e-6)
 
+    def test_freeze_rotation_retains_initial_loadings_through_shared_updates(self):
+        data = switching()
+        initial = estimate_koopman_observation(data, np.arange(6), components=2)
+        cfg = with_koopman_emission(recipe('split_merge', data, True), initial, freeze_rotation=True)
+        cfg = HDPGPCConfig.from_yaml(cfg.to_yaml())
+        self.assertTrue(cfg.observation.koopman_freeze_rotation)
+        params = HDPGPC(cfg).fit(data).observation_parameters_
+        self.assertGreater(params['updates'], 0)
+        self.assertEqual(params['last_gain'], 0.)
+        self.assertEqual(params['last_iterations'], 0)
+        np.testing.assert_array_equal(params['C'], initial.C)
+        np.testing.assert_array_equal(params['rotation'], np.eye(len(params['rotation']), 2))
+        self.assertFalse(np.allclose(params['Sigma'], initial.Sigma))
+        with self.assertRaisesRegex(ValueError, 'koopman_freeze_rotation'):
+            section(cfg, observation=dict(koopman_freeze_rotation=1))
+        with self.assertRaisesRegex(ValueError, 'Koopman settings'):
+            section(HDPGPCConfig(), observation=dict(koopman_freeze_rotation=True))
+
     def test_image_recipes_use_shared_update_and_scale_noise_once(self):
         from hdpgpc.experiments import _image_sequences, calms21, cas_colon
         from hdpgpc.experiments import synthetic_image_clustering as synthetic

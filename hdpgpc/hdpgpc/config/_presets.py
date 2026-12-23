@@ -145,7 +145,7 @@ def with_fixed_observation_model(config: HDPGPCConfig, model, *,
              else np.asarray(sigma_policy.value, dtype=np.float64).copy())
     observation = replace(
         config.observation, scope='cluster', family='linear', C=None, Sigma=None,
-        koopman_basis=None, koopman_steps=KOOPMAN_STEPS,
+        koopman_basis=None, koopman_steps=KOOPMAN_STEPS, koopman_freeze_rotation=False,
         C_policy=MatrixPolicyConfig(mode='fixed', value=model.C.copy()),
         Sigma_policy=replace(sigma_policy, value=sigma),
         pca_grid=None, pca_mean=None, pca_variances=None,
@@ -213,12 +213,14 @@ def with_mfa_emission(config: HDPGPCConfig, initialization, *, dynamic=False,
 
 
 def with_koopman_emission(config: HDPGPCConfig, initialization, *, steps=KOOPMAN_STEPS,
-                          mean_precision=1., loading_precision=1.) -> HDPGPCConfig:
+                          mean_precision=1., loading_precision=1., freeze_rotation=False) -> HDPGPCConfig:
     """Learn a shared affine Koopman autoencoder inside native LDS inference.
 
     Pass the result of estimate_koopman_observation. The shared posterior has
     one intercept, constrained loading mean and diagonal observation noise.
     The local linear operators use the same dynamics policies as dynamic MFA.
+    Set freeze_rotation=True to keep the calibrated subspace and loading
+    mean fixed while updating the intercept, noise and posterior uncertainty.
     """
     from ..emissions._koopman import KoopmanInitialization
     if not isinstance(initialization, KoopmanInitialization):
@@ -226,4 +228,5 @@ def with_koopman_emission(config: HDPGPCConfig, initialization, *, steps=KOOPMAN
     base = with_mfa_emission(config, initialization, dynamic=True, shared=True,
                              mean_precision=mean_precision, loading_precision=loading_precision)
     return replace(base, observation=replace(base.observation, family='koopman',
-                    koopman_basis=initialization.basis.copy(), koopman_steps=steps))
+                    koopman_basis=initialization.basis.copy(), koopman_steps=steps,
+                    koopman_freeze_rotation=freeze_rotation))
