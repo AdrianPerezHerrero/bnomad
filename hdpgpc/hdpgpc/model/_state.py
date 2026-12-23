@@ -308,7 +308,8 @@ class ModelState:
                     policy = KoopmanPolicy(initial_C, initial_Sigma,
                         self.free_deg_MNIV * self.lds_policies['Sigma'].strength,
                         self.factor_mean_precision, self.factor_loading_precision,
-                        basis=config.observation.koopman_basis, steps=config.observation.koopman_steps)
+                        basis=config.observation.koopman_basis,
+                        steps=0 if config.observation.koopman_freeze_rotation else config.observation.koopman_steps)
                 elif self.factor_analysis:
                     from ..emissions._shared_factor_analysis import SharedFactorAnalysisPolicy
                     policy = SharedFactorAnalysisPolicy(initial_C, initial_Sigma,

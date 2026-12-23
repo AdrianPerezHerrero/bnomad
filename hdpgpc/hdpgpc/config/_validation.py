@@ -135,7 +135,9 @@ def _affine_observation(c, policies):
         raise ValueError('Unknown observation family')
     koopman = obs.family == 'koopman'
     factor_analysis = obs.family == 'factor_analysis' or koopman
-    if not koopman and (obs.koopman_basis is not None or obs.koopman_steps != KOOPMAN_STEPS):
+    boolean(obs.koopman_freeze_rotation, 'koopman_freeze_rotation')
+    if not koopman and (obs.koopman_basis is not None or obs.koopman_steps != KOOPMAN_STEPS
+                        or obs.koopman_freeze_rotation):
         raise ValueError('Koopman settings require the koopman observation family')
     for name in ('factor_mean_precision', 'factor_loading_precision'):
         value = getattr(obs, name)

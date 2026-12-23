@@ -116,6 +116,7 @@ class ObservationConfig:
     # Fixed unwhitening basis. The learned rotation belongs to the fitted policy.
     koopman_basis: ndarray | None = None
     koopman_steps: int = KOOPMAN_STEPS
+    koopman_freeze_rotation: bool = False
 
 
 @dataclass(frozen=True)
@@ -316,7 +317,7 @@ NON_CONSTRUCTOR = {'alignment': {'policy', 'flow_inducing', 'flow_features',
                    'numerics': {'seed', 'num_threads', 'dtype', 'deterministic'},
                    'observation': {'C_policy', 'Sigma_policy',
                                    'family', 'factor_mean_precision', 'factor_loading_precision',
-                                   'koopman_basis', 'koopman_steps',
+                                   'koopman_basis', 'koopman_steps', 'koopman_freeze_rotation',
                                    'pca_grid', 'pca_mean', 'pca_variances',
                                    'fixed_grid', 'fixed_offset', 'fixed_latent_covariance'},
                    'dynamics': {'A_policy', 'Gamma_policy'},
@@ -397,6 +398,8 @@ class HDPGPCConfig:
                            or (f.name == 'birth_lds_kl_exponent' and self.inference.birth_lds_kl_exponent == 1.0)))
                        and not (name == 'observation' and self.observation.family != 'koopman'
                                 and f.name in ('koopman_basis', 'koopman_steps'))
+                       and not (name == 'observation' and f.name == 'koopman_freeze_rotation'
+                                and not self.observation.koopman_freeze_rotation)
                        and not (name == 'dynamics' and (
                            (f.name == 'clock' and self.dynamics.clock == 'cluster-clock')
                            or (f.name == 'constant_input' and not self.dynamics.constant_input)
