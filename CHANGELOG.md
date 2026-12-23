@@ -111,6 +111,11 @@
     with `--koopman-steps` and `--koopman-rank`: CAS-Colon
     (`examples/cas_colon_koopman_clustering.py`), CalMS21 and the synthetic
     LDS images. They save `koopman.npz`.
+  - **Frozen control.** `with_koopman_emission(..., freeze_rotation=True)`
+    (`ObservationConfig.koopman_freeze_rotation`) keeps the calibrated encoder
+    matrix and decoder loading mean fixed, so a paired fit isolates the effect
+    of learning them. The offset, noise, posterior uncertainty and dynamics
+    still update. It is off by default, and recipes record it only when on.
   - **Requirements.** A single observation vector and CPU inference without
     warping. Shared C and `shared_diagonal` Σ. `conjugate_batch` offline,
     sequential updates online.
@@ -131,6 +136,22 @@
   - **What changes.** Fits that stall end on the same state, sooner. Their
     reason can now be `stalled`. `split_merge_convergence_` and the progress
     logs also report the encoder gain and the stalled-iteration count.
+- **Added a C. elegans whole-brain imaging benchmark** on the five WT_NoStim
+  recordings of Kato et al. (2015). See `docs/celegans.md`.
+  - **Data.** `python -m hdpgpc.datasets.celegans` downloads the 54 MiB source
+    file from OSF, checks its SHA-256 and writes one file per worm under
+    `.bnomad/celegans/data`. `--source` reads a local copy instead. In Python,
+    use `download_celegans` and `prepare_celegans`. Install with
+    `hdpgpc[celegans]`.
+  - **Emission comparison.** `python -m hdpgpc.experiments.celegans.run` fits
+    the learned Koopman emission, its frozen control and a separately trained
+    tied linear autoencoder. It selects one setting on worms 1 and 2 and
+    applies it to worms 3 to 5.
+  - **Prior grid.** `python -m hdpgpc.experiments.celegans.prior_grid` selects
+    among 72 HDP preset and D0 multiplier settings for the Koopman emission in
+    the same way.
+  - **Labels.** Fits never see the annotations. Selecting a setting does, by
+    mean ARI on the tuning worms.
 
 # 0.3.0 — native implementation migration
 
