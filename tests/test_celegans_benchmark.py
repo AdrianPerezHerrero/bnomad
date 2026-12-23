@@ -1,6 +1,6 @@
-"""Small protocol checks without animal data or an ssm installation."""
+"""Offline protocol checks plus a smoke test for locally prepared recordings."""
 from contextlib import redirect_stderr
-from io import StringIO
+from io import BytesIO, StringIO
 from itertools import product
 import json
 from pathlib import Path
@@ -11,14 +11,35 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
-from benchmarks.celegans import prior_grid
-from benchmarks.celegans.fit import ARMS, Setting, recipe
-from benchmarks.celegans.metrics import scores
-from benchmarks.celegans.prior_grid import GRID, HDP_PRESETS, rank
-from benchmarks.celegans.run import MEASURES, plan, select, summarize
+from hdpgpc.datasets import celegans
+from hdpgpc.experiments.celegans import prior_grid
+from hdpgpc.experiments.celegans.fit import ARMS, Setting, recipe
+from hdpgpc.experiments.celegans.metrics import scores
+from hdpgpc.experiments.celegans.prior_grid import GRID, HDP_PRESETS, rank
+from hdpgpc.experiments.celegans.run import MEASURES, plan, select, summarize
 
 
 class BenchmarkTests(unittest.TestCase):
+    def test_bad_download_never_enters_cache(self):
+        with TemporaryDirectory() as tmp, patch.object(celegans, 'urlopen', return_value=BytesIO(b'incomplete')):
+            with self.assertRaisesRegex(ValueError, 'SHA-256'):
+                celegans.download_celegans(tmp)
+            self.assertFalse(list(Path(tmp).iterdir()))
+
+    @unittest.skipUnless((celegans.DATA / 'worm1.npz').exists(), 'Run python -m hdpgpc.datasets.celegans')
+    def test_prepared_recordings(self):
+        for w, (frames, cells) in enumerate([(3137, 38), (3134, 44), (3059, 32), (3311, 47), (3021, 31)], 1):
+            with self.subTest(worm=w), np.load(celegans.DATA / f'worm{w}.npz') as record:
+                traces = record['x'][:, record['identified']]
+                self.assertEqual(traces.shape, (frames, cells))
+                np.testing.assert_allclose(traces.mean(0), 0, atol=1e-10)
+                np.testing.assert_allclose(traces.std(0), 1)
+                self.assertGreater(record['fps'].item(), 0)
+                codes = np.unique(record['labels'], return_inverse=True)[1]
+                self.assertEqual(scores(record['labels'], codes, record['seconds'])['ari'], 1.)
+                if w == 1:
+                    recipe(traces[:100, :, None], np.arange(cells)[:, None], 'joint', Setting(), 42)
+
     def test_prior_grid_is_factorial_and_contains_the_reference(self):
         self.assertEqual(GRID[0], Setting())
         expected = {Setting(10, s, g, p) for s, g, p in

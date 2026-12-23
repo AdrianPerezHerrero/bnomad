@@ -59,7 +59,7 @@ For a paired ablation, pass the same initialization and
 at its initial value, fixing the encoder matrix and decoder loading mean.
 The intercept, noise, posterior uncertainty and local dynamics still update.
 The saved `koopman_freeze_rotation` flag distinguishes this control.
-The [C. elegans benchmark](../benchmarks/celegans/README.md) compares both
+The [C. elegans benchmark](celegans.md) compares both
 variants with a separately trained tied linear autoencoder.
 
 ## What changes during inference
