@@ -85,7 +85,7 @@ class FactorAnalysisPosterior(ConstrainedPairPosterior):
                               step_size*cov, step_size*cov_, step_size*cov_cross,
                               sse_matrix, annealing)
 
-    def observation(self, grid, baseline, latent_covariance, coupling=None):
+    def observation(self, grid, baseline, latent_covariance):
         inverse = torch.cholesky_inverse(torch.linalg.cholesky(self.m_r_cov))
         a = self.n0 / 2 + 1
         b = self.n0 * torch.diag(self.scale) / 2
@@ -97,8 +97,7 @@ class FactorAnalysisPosterior(ConstrainedPairPosterior):
             latent_covariance=array(latent_covariance),
             column_covariance=array(inverse),
             expected_precision=array(a / b),
-            expected_log_precision=array(torch.digamma(b.new_tensor(a)) - b.log()),
-            coupling=coupling)
+            expected_log_precision=array(torch.digamma(b.new_tensor(a)) - b.log()))
 
 
 @dataclass(frozen=True)
@@ -141,7 +140,10 @@ class FactorAnalysisEmission(AffineGaussianObservation):
                 raise ValueError('Invalid factor-analysis ' + name)
             if name == 'expected_precision' and (value <= 0).any():
                 raise ValueError('Expected precision must be positive')
+            # Exactly zero represents the known code-to-state identity in Deep Koopman.
             if name == 'column_covariance':
+                if not value.any() and np.array_equal(C, np.eye(self.latent_dim)) and not self.offset.any():
+                    continue
                 if not np.allclose(value, value.T) or np.linalg.eigvalsh(value).min() <= 0:
                     raise ValueError('Column covariance must be positive definite')
             value.setflags(write=False)
@@ -158,7 +160,7 @@ class FactorAnalysisEmission(AffineGaussianObservation):
         C, _, offset = self._tensors(y, None)
         V, tau, _ = self._factor_tensors(y)
         precision = C.T @ (tau[:, None] * C) + self.observation_dim * V[1:, 1:]
-        information = C.T @ (tau[:, None] * (self._affine_column(y)-offset)) - self.observation_dim * V[1:, :1]
+        information = C.T @ (tau[:, None] * (y-offset)) - self.observation_dim * V[1:, :1]
         return .5*(precision+precision.T), information
 
     def _pass_factors(self, reference, noise):
@@ -172,7 +174,7 @@ class FactorAnalysisEmission(AffineGaussianObservation):
         V, tau, _ = self._factor_tensors(reference)
         precision = C.T @ (tau[:, None] * C) + self.observation_dim * V[1:, 1:]
         shift = self.observation_dim * V[1:, :1]
-        information = lambda y: C.T @ (tau[:, None] * (self._affine_column(y)-offset)) - shift
+        information = lambda y: C.T @ (tau[:, None] * (y-offset)) - shift
         return .5*(precision+precision.T), information
 
     def condition_batch(self, prior_mean, prior_covariance, observations, *, responsibilities, noise=None):
@@ -184,7 +186,7 @@ class FactorAnalysisEmission(AffineGaussianObservation):
         C, _, offset = self._tensors(mean, None)
         V, tau, _ = self._factor_tensors(mean)
         H, _ = self.encode_likelihood(values[0])
-        information = C.T @ (tau[:, None]*(self.to_affine(values).T-offset)) - self.observation_dim*V[1:, :1]
+        information = C.T @ (tau[:, None]*(values.T-offset)) - self.observation_dim*V[1:, :1]
         prior_precision = torch.cholesky_inverse(_chol_cov(torch.as_tensor(prior_covariance).to(mean)))
         unique, inverse = torch.unique(weights, return_inverse=True)
         covariance = torch.cholesky_inverse(_chol_cov(prior_precision[None] + unique[:, None, None]*H))
@@ -198,7 +200,7 @@ class FactorAnalysisEmission(AffineGaussianObservation):
         covariance = torch.as_tensor(latent_covariance).to(means).reshape(-1, self.latent_dim, self.latent_dim)
         C, _, offset = self._tensors(means, None)
         V, tau, log_tau = self._factor_tensors(means)
-        residual = self.to_affine(values)-offset.T-means @ C.T
+        residual = values-offset.T-means @ C.T
         quadratic = (residual.square()*tau).sum(-1)
         quadratic += torch.einsum('ij,nji->n', C.T @ (tau[:, None]*C), covariance)
         u = torch.cat((means.new_ones((len(means), 1)), means), 1)
@@ -217,8 +219,7 @@ class FactorAnalysisEmission(AffineGaussianObservation):
         V, _, _ = self._factor_tensors(mean)
         u = torch.cat((mean.new_ones((1, 1)), mean))
         uncertainty = (u.T @ V @ u).squeeze() + torch.trace(V[1:, 1:] @ cov)
-        return self._observation_moments(
-            offset+C@mean, C@cov@C.T + Sigma + torch.diag(torch.diag(Sigma)*uncertainty))
+        return offset+C@mean, C@cov@C.T + Sigma + torch.diag(torch.diag(Sigma)*uncertainty)
 
     def state_dict(self):
         state = super().state_dict()
@@ -231,11 +232,9 @@ class FactorAnalysisEmission(AffineGaussianObservation):
     def from_state_dict(cls, state):
         if state.get('type') != 'factor_analysis':
             raise ValueError('Expected factor_analysis observation state')
-        state, coupling = cls._split_state(state)
         return cls(state['C'], state['Sigma'], state['grid'], state['offset'],
                    state['latent_covariance'], state['column_covariance'],
-                   state['expected_precision'], state['expected_log_precision'],
-                   coupling=coupling)
+                   state['expected_precision'], state['expected_log_precision'])
 
 
 def refresh_factor_observation(emission, posterior=None):
@@ -245,8 +244,7 @@ def refresh_factor_observation(emission, posterior=None):
     posterior = emission.observation_params if posterior is None else posterior
     snapshot = posterior.observation(emission.direct_observation_grid,
                                     emission.direct_observation_offset,
-                                    emission.ini_cov_def,
-                                    getattr(getattr(emission, 'observation_policy', None), 'coupling', None))
+                                    emission.ini_cov_def)
     emission.fixed_observation_model = snapshot
     emission.gp.fixed_observation_model = snapshot
     emission.__dict__.pop('_factor_local_moments', None)

@@ -34,7 +34,7 @@ def build_image_parser(dataset, description, defaults, *, representation):
     if representation == 'mfa':
         selected.update(sigma_mode='cluster_diagonal', hard_assignments=False)
     if representation == 'koopman':
-        selected.update(sigma_mode='shared_diagonal', c_mode='shared')
+        selected.update(sigma_mode='shared_diagonal', c_mode=None)
     selected.update(defaults or {})
     parser = records.build_parser(dataset, representation, description, selected)
     parser.add_argument('--image-size', nargs=2, type=int, default=(32, 32), metavar=('HEIGHT', 'WIDTH'))
@@ -113,6 +113,7 @@ def make_config(grid, args, decoder):
 def _validate(args):
     if args.representation == 'koopman':
         _koopman.validate(args)
+        args.c_mode = 'fixed' if getattr(args, 'koopman_deep', False) else 'shared'
     validate_common(args)
     validate_affine(args)
     if args.schedule != 'offline':
@@ -161,7 +162,7 @@ def _validate(args):
         raise ValueError('Image, calibration and prior controls must be finite and positive')
     if (args.normalize_samples or args.scaling != 'none' or args.unit_grid or args.max_points is not None
             or args.lds_inducing_points or args.calibrate_lds_noise_priors
-            or (args.c_mode not in (None, 'cluster', 'shared') if args.representation in ('mfa', 'koopman')
+            or (args.c_mode not in (None, 'cluster', 'shared') if args.representation in ('mfa', 'koopman') and not getattr(args, 'koopman_deep', False)
                 else args.c_mode not in (None, 'fixed')) or args.channels != [0] or args.channel is not None):
         raise ValueError('Use grayscale [0,1] frames, --image-size/--crop, fixed affine C and no extra inducing grid; '
                          'waveform/grid scaling, channels, --max-points and waveform noise calibration do not apply')
@@ -184,9 +185,15 @@ def run_image_sequence(sequence, args, run, *, title, segment, sequence_metadata
     calibration_encoder = None
     if args.representation == 'koopman':
         decoder = _koopman.initialize(values, grid, args, dimension)
-        indices = decoder.indices
-        representation_name = 'Nonlinear Koopman' if decoder.coupling else 'Affine Koopman'
-        calibration_metadata = dict(initialization='whitened PCA')
+        if getattr(args, 'koopman_deep', False):
+            representation_name = 'Deep Koopman'
+            from ..emissions._deep_koopman import calibration_indices
+            indices = calibration_indices(decoder.options, len(values))
+            calibration_metadata = dict(initialization='neural reconstruction')
+        else:
+            indices = decoder.indices
+            representation_name = 'Affine Koopman'
+            calibration_metadata = dict(initialization='whitened PCA')
         calibration_description = 'shared decoder updated inside inference'
     elif args.representation == 'mfa':
         decoder = estimate_mfa_observation(values, grid, components=dimension,

@@ -131,10 +131,6 @@ class SharedFactorAnalysisPolicy:
             return self._with_slots(count)
         return self._prior(count), list(range(count))
 
-    def _transformed(self, Y, U):
-        """Hook for an emission that is affine in a transform of the observations."""
-        return Y
-
     def _fit_mean(self, base, precision, information, Y, U, latent_cov, mass):
         return torch.cholesky_solve(information.T, torch.linalg.cholesky(precision)).T
 
@@ -174,7 +170,6 @@ class SharedFactorAnalysisPolicy:
         if not mass:
             return
         Y, U = torch.cat(data, 1), torch.cat(design, 1)
-        Y = self._transformed(Y, U)
         precision = base.m_r_cov + U @ U.T + latent_cov
         precision = .5*(precision+precision.T)
         information = base.m_mean @ base.m_r_cov + Y @ U.T

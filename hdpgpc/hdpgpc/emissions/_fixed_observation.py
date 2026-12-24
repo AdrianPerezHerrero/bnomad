@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 import torch
@@ -128,10 +128,6 @@ class AffineGaussianObservation(FixedObservationModel):
     A learned Sigma policy may pass its current covariance to the three methods;
     the decoder and offset remain fixed. `latent_covariance` is a separate LDS
     prior on f, not an encoder covariance.
-
-    An optional `coupling` (see _coupling) makes this the model of a
-    volume-preserving map g(y) instead. Its density at g(y) is then the density
-    of y, so every method still takes and scores plain observations.
     """
 
     C: np.ndarray
@@ -139,18 +135,6 @@ class AffineGaussianObservation(FixedObservationModel):
     observation_grid: np.ndarray
     offset: np.ndarray
     latent_covariance: np.ndarray
-    coupling: object = field(default=None, kw_only=True)
-
-    def to_affine(self, values):
-        """Map rows of observations to the coordinates in which the decoder is affine."""
-        return values if self.coupling is None else self.coupling.forward(values)
-
-    def from_affine(self, values):
-        """Map rows offset + C f back to observations; the inverse of to_affine."""
-        return values if self.coupling is None else self.coupling.inverse(values)
-
-    def _affine_column(self, y):
-        return y if self.coupling is None else self.coupling.forward(y.T).T
 
     def __post_init__(self):
         C = np.asarray(self.C, dtype=np.float64)
@@ -206,7 +190,7 @@ class AffineGaussianObservation(FixedObservationModel):
         if value.shape != (self.latent_dim, 1):
             raise ValueError('Latent mean has the wrong dimension')
         C, _, offset = self._tensors(value, None)
-        return self.from_affine((offset + C @ value).T).T
+        return offset + C @ value
 
     def encode(self, observation):
         """Gaussian posterior from the calibrated zero-mean latent prior."""
@@ -231,11 +215,11 @@ class AffineGaussianObservation(FixedObservationModel):
         if torch.equal(Sigma, torch.diag(torch.diag(Sigma))):
             inverse_variance = 1.0 / torch.diag(Sigma)
             weighted_C = inverse_variance[:, None] * C
-            weighted_y = inverse_variance[:, None] * (self._affine_column(y) - offset)
+            weighted_y = inverse_variance[:, None] * (y - offset)
         else:
             noise_chol = _chol_cov(Sigma)
             weighted_C = torch.cholesky_solve(C, noise_chol)
-            weighted_y = torch.cholesky_solve(self._affine_column(y) - offset, noise_chol)
+            weighted_y = torch.cholesky_solve(y - offset, noise_chol)
         precision = C.T @ weighted_C
         information = C.T @ weighted_y
         return 0.5 * (precision + precision.T), information
@@ -250,11 +234,11 @@ class AffineGaussianObservation(FixedObservationModel):
         if torch.equal(sigma, torch.diag(torch.diag(sigma))):
             inverse_variance = 1.0 / torch.diag(sigma)
             weighted_C = inverse_variance[:, None] * C
-            information = lambda y: C.T @ (inverse_variance[:, None] * (self._affine_column(y) - offset))
+            information = lambda y: C.T @ (inverse_variance[:, None] * (y - offset))
         else:
             noise_chol = _chol_cov(sigma)
             weighted_C = torch.cholesky_solve(C, noise_chol)
-            information = lambda y: C.T @ torch.cholesky_solve(self._affine_column(y) - offset, noise_chol)
+            information = lambda y: C.T @ torch.cholesky_solve(y - offset, noise_chol)
         precision = C.T @ weighted_C
         return 0.5 * (precision + precision.T), information
 
@@ -301,7 +285,7 @@ class AffineGaussianObservation(FixedObservationModel):
         C, Sigma, offset = self._tensors(mean, noise)
         if y.shape != (self.observation_dim, 1):
             raise ValueError('Observation has the wrong dimension')
-        residual = self._affine_column(y) - offset - C @ mean
+        residual = y - offset - C @ mean
         if torch.equal(Sigma, torch.diag(torch.diag(Sigma))):
             variance = torch.diag(Sigma)
             quadratic = torch.sum(residual.reshape(-1).square() / variance)
@@ -335,7 +319,6 @@ class AffineGaussianObservation(FixedObservationModel):
                 or not bool(torch.isfinite(weights).all()) or bool((weights <= 0).any())):
             raise ValueError('Independent batch requires matching observations and positive responsibilities')
         C, Sigma, offset = self._tensors(mean, noise)
-        values = self.to_affine(values)
         prior_precision = torch.cholesky_inverse(_chol_cov(covariance))
         if torch.equal(Sigma, torch.diag(torch.diag(Sigma))):
             inverse_variance = 1. / torch.diag(Sigma)
@@ -377,7 +360,7 @@ class AffineGaussianObservation(FixedObservationModel):
         if covariance.shape[-2:] != (self.latent_dim, self.latent_dim) or len(covariance) not in (1, len(values)):
             raise ValueError('Latent covariances must be one state or one state per observation')
         C, Sigma, offset = self._tensors(mean, noise)
-        residual = self.to_affine(values).T - offset - (C @ mean).squeeze(-1).T
+        residual = values.T - offset - (C @ mean).squeeze(-1).T
         if torch.equal(Sigma, torch.diag(torch.diag(Sigma))):
             variance = torch.diag(Sigma)
             quadratic = torch.sum(residual.square() / variance[:, None], dim=0)
@@ -397,30 +380,13 @@ class AffineGaussianObservation(FixedObservationModel):
         mean = _floating(latent_mean).reshape(-1, 1)
         covariance = torch.as_tensor(latent_covariance, dtype=mean.dtype, device=mean.device)
         C, Sigma, offset = self._tensors(mean, noise)
-        return self._observation_moments(offset + C @ mean, C @ covariance @ C.T + Sigma)
-
-    def _observation_moments(self, mean, covariance):
-        return (mean, covariance) if self.coupling is None else self.coupling.inverse_moments(mean, covariance)
+        return offset + C @ mean, C @ covariance @ C.T + Sigma
 
     def state_dict(self):
-        state = {'type': 'affine_gaussian', 'C': self.C.copy(),
-                 'Sigma': self.Sigma.copy(), 'grid': self.grid.copy(),
-                 'offset': self.offset.copy(),
-                 'latent_covariance': self.latent_covariance.copy()}
-        if self.coupling is not None:
-            # Flat arrays, so that callers can save a state with np.savez.
-            state.update({f'coupling_{name}': value for name, value in self.coupling.state_dict().items()})
-        return state
-
-    @staticmethod
-    def _split_state(state):
-        """A state's own entries and its coupling, if it has one."""
-        prefix, own = 'coupling_', dict(state)
-        arrays = {name[len(prefix):]: own.pop(name) for name in state if name.startswith(prefix)}
-        if not arrays:
-            return own, None
-        from ._coupling import QuadraticCoupling
-        return own, QuadraticCoupling.from_state_dict(arrays)
+        return {'type': 'affine_gaussian', 'C': self.C.copy(),
+                'Sigma': self.Sigma.copy(), 'grid': self.grid.copy(),
+                'offset': self.offset.copy(),
+                'latent_covariance': self.latent_covariance.copy()}
 
     def __deepcopy__(self, memo):
         # Immutable calibration belongs to the model, including proposal copies.
@@ -428,12 +394,11 @@ class AffineGaussianObservation(FixedObservationModel):
 
     @classmethod
     def from_state_dict(cls, state):
-        state, coupling = cls._split_state(state) if isinstance(state, dict) else ({}, None)
-        if set(state) != {
+        if not isinstance(state, dict) or set(state) != {
                 'type', 'C', 'Sigma', 'grid', 'offset', 'latent_covariance'} or state['type'] != 'affine_gaussian':
             raise ValueError('Unknown or malformed affine observation state')
         return cls(state['C'], state['Sigma'], state['grid'],
-                   state['offset'], state['latent_covariance'], coupling=coupling)
+                   state['offset'], state['latent_covariance'])
 
 
 class _AffineConditioner:

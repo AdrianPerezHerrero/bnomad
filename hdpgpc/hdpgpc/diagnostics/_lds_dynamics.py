@@ -69,8 +69,6 @@ def model_lds_dynamics(model, *, grid=None, output=0):
     a state update.
     Supply the waveform grid when the LDS uses inducing points. Without it,
     the diagnostic uses the native LDS basis.
-    The nonlinear Koopman emission is affine only after its invertible map of
-    the observations, so all quantities then refer to the mapped channels.
     """
     backend = getattr(model, '_backend', model)
     if backend is None or not hasattr(backend, 'gpmodels'):

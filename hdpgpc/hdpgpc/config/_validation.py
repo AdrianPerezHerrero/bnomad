@@ -137,7 +137,7 @@ def _affine_observation(c, policies):
     factor_analysis = obs.family == 'factor_analysis' or koopman
     boolean(obs.koopman_freeze_rotation, 'koopman_freeze_rotation')
     if not koopman and (obs.koopman_basis is not None or obs.koopman_steps != KOOPMAN_STEPS
-                        or obs.koopman_freeze_rotation or obs.koopman_coupling is not None):
+                        or obs.koopman_freeze_rotation):
         raise ValueError('Koopman settings require the koopman observation family')
     for name in ('factor_mean_precision', 'factor_loading_precision'):
         value = getattr(obs, name)
@@ -150,6 +150,16 @@ def _affine_observation(c, policies):
         raise ValueError('Use either legacy PCA fields or fixed observation fields')
     pca_observation = any(value is not None for value in pca_fields + fixed_fields)
     direct_observation_dimension = None
+    if obs.deep_koopman is not None:
+        from ..emissions._deep_koopman import validate_options
+        validate_options(obs.deep_koopman)
+        if i.schedule not in (None, 'offline') or i.offline_strategy != 'split_merge':
+            raise ValueError('Deep Koopman requires offline split_merge')
+        if (obs.family != 'linear' or obs.fixed_grid is None or policies['C'].mode != 'fixed'
+                or not np.array_equal(policies['C'].value, np.eye(len(obs.fixed_grid)))
+                or np.any(obs.fixed_offset) or policies['Sigma'].mode != 'shared_diagonal'
+                or d.lds_update != 'conjugate_batch' or d.lds_scoring != 'final'):
+            raise ValueError('Deep Koopman requires identity C, zero offset, shared_diagonal Sigma and final batch scoring')
     if factor_analysis and not pca_observation:
         raise ValueError('Factor analysis requires an affine feature grid and initialization; use with_mfa_emission')
     if pca_observation:
@@ -187,11 +197,6 @@ def _affine_observation(c, policies):
                 raise ValueError('Koopman requires a full-column-rank basis starting with the initial decoder')
             if policies['C'].mode != 'shared' or policies['Sigma'].mode != 'shared_diagonal':
                 raise ValueError('Koopman requires shared C and shared_diagonal Sigma')
-            if obs.koopman_coupling is not None:
-                from ..emissions._coupling import QuadraticCoupling
-                coupling = QuadraticCoupling.from_state_dict(obs.koopman_coupling)
-                if not np.array_equal(coupling.center, mean):
-                    raise ValueError('The Koopman coupling must be centred at the observation offset')
         if factor_analysis:
             family = (policies['C'].mode, policies['Sigma'].mode)
             if (family not in (('cluster', 'cluster_diagonal'), ('shared', 'shared_diagonal'))

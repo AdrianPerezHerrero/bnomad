@@ -46,7 +46,7 @@ def build_parser(description=None):
     parser.add_argument('--input', type=Path, help='Saved generator dataset.npz; otherwise generate in memory.')
     parser.add_argument('--output-dir', type=Path, default=Path('agents/synthetic_lds_clustering_runs'))
     parser.add_argument('--representation', choices=('oracle', 'pca', 'koopman'), default='oracle',
-                        help='Known decoder, frozen PCA or a shared affine Koopman autoencoder learned inside inference.')
+                        help='Known decoder, frozen PCA or a shared Koopman emission (affine by default).')
     _koopman.add_arguments(parser)
     parser.add_argument('--components', type=int,
                         help='PCA or Koopman components; default matches the saved/generated dimension (6 for fields/tissue, 4 for dynamics_only).')
@@ -122,7 +122,7 @@ def _validate(args):
         args.sigma_mode = 'shared_diagonal' if args.representation == 'koopman' else 'fixed'
     if args.representation == 'koopman':
         _koopman.validate(args)
-    elif any(hasattr(args, name) for name in ('koopman_steps', 'koopman_rank', 'koopman_nonlinear')):
+    elif any(key.startswith(('koopman_', 'deep_')) for key in vars(args)):
         raise ValueError('Koopman options require --representation koopman')
     validate_common(args)
     validate_affine(args)
@@ -150,15 +150,22 @@ def _state_comparison(model, data, indices, decoder, paths, representation):
     Exact parameter errors are reported only for the identical oracle basis.
     """
     inferred = np.full((len(indices), data.states.shape[1]), np.nan)
-    project = np.linalg.pinv(data.C)
+    inverse = np.linalg.pinv(data.C)
+    deep = hasattr(model._backend, 'deep_koopman')
+    if not deep:
+        transform = inverse @ decoder.C
+        shift = inverse @ (decoder.offset - data.offset)
     labels = np.asarray(model.labels_, dtype=int)
     parameters = []
     for cluster, path in paths.items():
         positions = path['indices']
         owned = labels[positions] == cluster
         positions = positions[owned]
-        decoded = decoder.from_affine(decoder.offset + path['means'][owned] @ decoder.C.T)
-        inferred[positions] = (decoded - data.offset) @ project.T
+        if deep:
+            pixels = decoder.reconstruct(path['means'][owned])
+            inferred[positions] = (pixels - data.offset) @ inverse.T
+        else:
+            inferred[positions] = path['means'][owned] @ transform.T + shift
         if not len(positions):
             continue
         truths = data.labels[indices[positions]]
@@ -220,9 +227,11 @@ def run_synthetic_clustering(args):
                 decoder = data.observation_model()
             elif args.representation == 'koopman':
                 decoder = _koopman.initialize(values, data.grid, args, args.components or data.C.shape[1])
-                metadata.update(observation=('Shared affine Koopman, learned during inference'
-                                             + (', after a learned quadratic coupling' if decoder.coupling else '')),
-                                calibration_fit_rows=decoder.indices, dynamics_step=args.dynamics_clock)
+                if getattr(args, 'koopman_deep', False):
+                    metadata.update(observation='Deep Koopman with Gaussian codes', dynamics_step=args.dynamics_clock)
+                else:
+                    metadata.update(observation='Shared affine Koopman, learned during inference',
+                                    calibration_fit_rows=decoder.indices, dynamics_step=args.dynamics_clock)
             else:
                 estimate = estimate_pca_observation(values, data.grid,
                     components=args.components if args.components is not None else data.C.shape[1],
@@ -236,12 +245,16 @@ def run_synthetic_clustering(args):
             # In PCA coordinates a scalar process variance changes scale. Use
             # the true covariance projected into that basis as a calibration
             # control, or the practitioner's explicit absolute variance.
-            transform = np.linalg.pinv(decoder.C) @ data.C
-            calibration_gamma = np.mean([np.trace(transform @ g @ transform.T) / decoder.latent_dim
-                                         for g in data.Gamma])
+            deep = getattr(args, 'koopman_deep', False)
+            if deep:
+                calibration_gamma = DEFAULT_GAMMA_PRIOR
+            else:
+                transform = np.linalg.pinv(decoder.C) @ data.C
+                calibration_gamma = np.mean([np.trace(transform @ g @ transform.T) / decoder.latent_dim
+                                             for g in data.Gamma])
             gamma = float(calibration_gamma if args.gamma_prior is None else args.gamma_prior)
-            metadata.update(gamma_prior=gamma, gamma_prior_source=(
-                'truth-informed mean variance in decoder coordinates' if args.gamma_prior is None else 'explicit'),
+            source = 'default' if deep else 'truth-informed mean variance in decoder coordinates'
+            metadata.update(gamma_prior=gamma, gamma_prior_source=source if args.gamma_prior is None else 'explicit',
                 sigma_prior_multiplier=args.sigma_prior,
                 sigma_prior_diagonal_mean=float(np.diag(decoder.Sigma).mean()),
                 source_state_matches_cluster_convention=data.state_mode == 'per_regime' and not args.shuffle)

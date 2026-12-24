@@ -145,8 +145,7 @@ def with_fixed_observation_model(config: HDPGPCConfig, model, *,
              else np.asarray(sigma_policy.value, dtype=np.float64).copy())
     observation = replace(
         config.observation, scope='cluster', family='linear', C=None, Sigma=None,
-        koopman_basis=None, koopman_steps=KOOPMAN_STEPS, koopman_freeze_rotation=False,
-        koopman_coupling=None,
+        koopman_basis=None, koopman_steps=KOOPMAN_STEPS, koopman_freeze_rotation=False, deep_koopman=None,
         C_policy=MatrixPolicyConfig(mode='fixed', value=model.C.copy()),
         Sigma_policy=replace(sigma_policy, value=sigma),
         pca_grid=None, pca_mean=None, pca_variances=None,
@@ -222,9 +221,6 @@ def with_koopman_emission(config: HDPGPCConfig, initialization, *, steps=KOOPMAN
     The local linear operators use the same dynamics policies as dynamic MFA.
     Set freeze_rotation=True to keep the calibrated subspace and loading
     mean fixed while updating the intercept, noise and posterior uncertainty.
-    An initialization estimated with nonlinear=True adds a learned invertible
-    quadratic map of the observations before the affine emission (offline only).
-    freeze_rotation=True then also keeps that map at its calibration.
     """
     from ..emissions._koopman import KoopmanInitialization
     if not isinstance(initialization, KoopmanInitialization):
@@ -233,6 +229,15 @@ def with_koopman_emission(config: HDPGPCConfig, initialization, *, steps=KOOPMAN
                              mean_precision=mean_precision, loading_precision=loading_precision)
     return replace(base, observation=replace(base.observation, family='koopman',
                     koopman_basis=initialization.basis.copy(), koopman_steps=steps,
-                    koopman_freeze_rotation=freeze_rotation,
-                    koopman_coupling=(None if initialization.coupling is None
-                                      else initialization.coupling.state_dict())))
+                    koopman_freeze_rotation=freeze_rotation))
+
+
+def with_deep_koopman_emission(config: HDPGPCConfig, initialization) -> HDPGPCConfig:
+    """Install a variational neural code with fixed identity C and shared diagonal Sigma."""
+    from ..emissions._deep_koopman import DeepKoopmanInitialization
+    if not isinstance(initialization, DeepKoopmanInitialization):
+        raise TypeError('Expected an initialization from deep_koopman_observation')
+    base = with_fixed_observation_model(config, initialization,
+                                        sigma_policy=NoisePolicyConfig(mode='shared_diagonal'))
+    return replace(base, observation=replace(base.observation, deep_koopman=initialization.options),
+                   dynamics=replace(base.dynamics, lds_update='conjugate_batch'))

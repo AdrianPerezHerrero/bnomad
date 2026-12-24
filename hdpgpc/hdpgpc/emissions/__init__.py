@@ -1,5 +1,6 @@
 """GP emissions and fixed observation encoders/decoders; implementations are private."""
 __all__ = (
+    'deep_koopman_observation',
     'EmissionModel', 'GaussianProcessEmission',
     'FixedObservationModel', 'AffineGaussianObservation',
     'FactorAnalysisEmission', 'estimate_mfa_observation',
@@ -13,6 +14,9 @@ __all__ = (
 )
 
 def __getattr__(name):
+    if name == 'deep_koopman_observation':
+        from ._deep_koopman import deep_koopman_observation
+        return deep_koopman_observation
     if name == 'estimate_koopman_observation':
         from ._koopman import estimate_koopman_observation
         return estimate_koopman_observation

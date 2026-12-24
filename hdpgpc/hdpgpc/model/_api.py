@@ -64,6 +64,8 @@ class HDPGPC:
 
     def _default_grid(self):
         import numpy as np
+        if self._config.observation.deep_koopman is not None:
+            return self._config.observation.deep_koopman['grid']
         if self._config.observation.fixed_grid is not None:
             return self._config.observation.fixed_grid
         if self._config.observation.pca_grid is not None:
@@ -113,8 +115,21 @@ class HDPGPC:
             raise ValueError('fit/update require classify=False; use OfflineInference for classification')
         self._mode = inference.schedule or 'offline'
         from ..model_selection._noise_base import resolve_noise_prior
+        options = self._config.observation.deep_koopman
+        if options is not None:
+            import numpy as np
+            from ..emissions._deep_koopman import DeepKoopman
+            if coordinates.shape[1:] != options['grid'].shape or not np.all(coordinates == options['grid']):
+                raise ValueError('Deep Koopman requires its configured raw observation grid')
+            self._config.numerics.apply()
+            grid = self._config.observation.fixed_grid
+            neural = DeepKoopman(values, len(grid), options)
+            values = neural.mean.numpy()[..., None]
+            coordinates = np.repeat(grid[None], len(values), axis=0)
         config, self._noise_prior = resolve_noise_prior(self._config, values)
         backend = config.build_model(schedule=self._mode)
+        if options is not None:
+            backend.deep_koopman = neural
         backend._birth_diagnostic_limit = int(birth_diagnostic_limit)
         backend._birth_diagnostics = []
         self._backend = backend
@@ -267,15 +282,19 @@ class HDPGPC:
                 tuple({'C': _snapshot(gp.C[-1]), 'Sigma': _snapshot(gp.Sigma[-1])}
                       for gp in output) for output in backend.gpmodels)}
         owner = backend.observation_policies[0]
+        if hasattr(backend, 'deep_koopman'):
+            deep = backend.deep_koopman
+            return dict(scope='shared', family='deep_koopman', C=_snapshot(owner.C),
+                        Sigma=_snapshot(owner.Sigma), codes=_snapshot(deep.mean),
+                        code_variance=_snapshot(deep.variance), history=deepcopy(deep.history),
+                        reconstruction_entropy=deep.local_score,
+                        network={k: _snapshot(v) for k, v in deep.net.state_dict().items()})
         if getattr(owner, 'family', None) == 'koopman':
             snapshot = backend.gpmodels[0][0].fixed_observation_model
             return {'scope': 'shared', 'family': 'koopman',
                     'C': _snapshot(owner.C), 'Sigma': _snapshot(owner.Sigma),
                     'offset': _snapshot(snapshot.offset), 'posterior': snapshot.state_dict(),
                     'encoder': _snapshot(owner.encoder), 'rotation': _snapshot(owner.rotation),
-                    # None for the affine emission. Otherwise the encoder and
-                    # decoder are affine in coupling.forward(y).
-                    'coupling': owner.coupling,
                     'updates': owner.updates, 'last_gain': owner.last_gain,
                     # Absent from policies pickled before the stationary update.
                     'last_iterations': getattr(owner, 'last_iterations', None),
@@ -338,6 +357,11 @@ class HDPGPC:
         default_coordinates = (fixed_grid
                                if fixed_grid is not None
                                else models[0].x_basis)
+        neural = getattr(self._backend, 'deep_koopman', None)
+        if neural is not None and grid is not None:
+            if not np.array_equal(_data(grid, 'grid').reshape(-1, 1), self._default_grid()):
+                raise ValueError('Deep Koopman predictions require the original grid')
+            grid = None
         coordinates = _data(default_coordinates if grid is None else grid, 'grid')
         if coordinates.ndim == 1:
             coordinates = coordinates[:, None]
@@ -351,6 +375,15 @@ class HDPGPC:
         if (means.shape != (len(coordinates), len(models)) or
                 covariances.shape != (len(models), len(coordinates), len(coordinates))):
             raise ValueError('Prediction moments do not match the requested grid')
+        if neural is not None:
+            # Spherical-radial cubature of the code Gaussian through the decoder.
+            points = np.linalg.cholesky(len(means) * covariances[0]).T
+            samples = neural.net.reconstruct(means.T + np.vstack((points, -points)))
+            means = samples.mean(0)[:, None]
+            centered = samples - means.T
+            noise = np.diag(neural.net.noise.numpy())
+            covariances = (centered.T @ centered / len(samples) + noise)[None]
+            coordinates = self._default_grid()
         return Prediction(cluster, _snapshot(coordinates), _snapshot(means), _snapshot(covariances))
 
     def posterior(self, cluster, *, observation_index=None) -> tuple[LatentState, ...]:

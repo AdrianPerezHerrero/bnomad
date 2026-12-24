@@ -110,6 +110,9 @@ class ObservationPolicy:
         observations, latents = [], []
         latent_dim = self.C.shape[1]
         latent_cov = torch.zeros((latent_dim, latent_dim), device=device, dtype=dtype)
+        # For uncertain input codes E[aaᵀ] includes the encoder variance.
+        code_variance = getattr(self, 'code_variance', None)
+        observation_cov = torch.zeros_like(self.Sigma)
         mass = 0.0
         for cluster, emission in enumerate(emissions):
             positions = [len(emission.indexes) - 1] if online else range(len(emission.indexes))
@@ -133,10 +136,11 @@ class ObservationPolicy:
                 observations.append(root * observation.to(device=device, dtype=dtype))
                 latents.append(root * emission.f_star_sm[position + 1].reshape(-1, 1).to(device=device, dtype=dtype))
                 latent_cov = latent_cov + weight * emission.cov_f_sm[position + 1].to(device=device, dtype=dtype)
+                if code_variance is not None:
+                    observation_cov.diagonal().add_(code_variance[index], alpha=weight)
                 mass += weight
         if mass == 0:
             return
-        observation_cov = torch.zeros_like(self.Sigma)
         cross_cov = torch.zeros((self.C.shape[0], latent_dim), device=device, dtype=dtype)
         base = self.posterior if online else self.prior
         self.posterior = base.posterior(

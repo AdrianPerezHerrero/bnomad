@@ -225,6 +225,11 @@ def log_configuration(config, args, *, source='configured'):
         return
     from ..config._models import resolved_lds_policies
     from ..diagnostics import format_lds_priors
+    options = config.observation.deep_koopman
+    if options is not None:
+        source = 'Deep Koopman Gaussian codes'
+        print(f"Deep Koopman: epochs={options['epochs']}, steps={options['steps']}, "
+              f"rounds={options['rounds']}, MC samples={options['samples']}")
     print(f'Schedule={args.schedule}; HMM={config.hdp.hmm_switch}; topology={config.hdp.transition_topology}; '
           f'alignment={config.alignment.policy}; fit_gp={config.emission.fit_gp}')
     if config.hdp.transition_topology == 'left_to_right':
@@ -434,7 +439,8 @@ def save_results(run, model, values, labels, grid, args, *, ordered,
             # A acts in native LDS coordinates. Display features supplied by a
             # workflow can instead be pre-projected observation coordinates.
             decoder = model._backend.gpmodels[0][int(model.cluster_ids_[0])].fixed_observation_model
-            native_codes = (values[:,:,0]-decoder.offset) @ np.linalg.pinv(decoder.C).T
+            native_codes = (model._backend.deep_koopman.mean.numpy() if hasattr(model._backend, 'deep_koopman')
+                            else (values[:,:,0]-decoder.offset) @ np.linalg.pinv(decoder.C).T)
             if args.projection_plots:
                 save(plot_embedding_dynamics(native_codes,model,labels,
                      title=run.dataset,projection_name=projection_name), 'projection_dynamics.png')
@@ -459,6 +465,9 @@ def save_results(run, model, values, labels, grid, args, *, ordered,
             shown = {cluster: values for cluster, values in group.items() if cluster in plotted_ids}
             lds_title = (run.dataset if min_cluster_samples == 1 else
                          f'{run.dataset} | clusters with >= {min_cluster_samples} assigned samples')
+            neural = getattr(model._backend, 'deep_koopman', None)
+            if neural is not None:
+                lds_title += ' | neural code coordinates'
             if args.lds_plots:
                 if shown:
                     for page, figure in enumerate(plot_lds_diagnostics(shown, title=lds_title), 1):
@@ -469,7 +478,8 @@ def save_results(run, model, values, labels, grid, args, *, ordered,
             if args.lds_dynamics_plots:
                 if shown:
                     dynamics = {cluster: values for cluster, values in
-                                model_lds_dynamics(model, grid=grid, output=output).items()
+                                model_lds_dynamics(model, grid=None if neural is not None else grid,
+                                                   output=output).items()
                                 if cluster in plotted_ids}
                     figure = plot_lds_dynamics(dynamics, title=lds_title)
                 else:
