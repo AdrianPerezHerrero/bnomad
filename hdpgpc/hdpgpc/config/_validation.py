@@ -88,6 +88,7 @@ def validate(c, *, for_build=False):
     custom_policies = _lds_policies(c, policies, pca_observation)
     _observation_scope(c, policies)
     M = _hdp(c)
+    _persistence_gate(c)
     _outputs_and_flags(c, policies)
     validate_inference(c.inference)
     if not c.inference.hard_assignments and not c.dynamics.bayesian_params:
@@ -321,6 +322,31 @@ def _hdp(c):
     return M
 
 
+def _persistence_gate(c):
+    """Gates read each regime's latent state offline; _buildable checks the affine observations."""
+    h, i = c.hdp, c.inference
+    scale = h.gate_weight_scale
+    if h.persistence_gate not in ('none', 'constant', 'recurrent'):
+        raise ValueError('persistence_gate must be none, constant or recurrent')
+    if isinstance(scale, bool) or not isinstance(scale, Real) or not math.isfinite(scale) or scale <= 0:
+        raise ValueError('gate_weight_scale must be finite and positive')
+    if h.persistence_gate == 'none':
+        return
+    if not h.hmm_switch or h.transition_topology != 'ergodic':
+        raise ValueError('persistence_gate requires HMM assignments and ergodic topology')
+    if i.offline_strategy != 'split_merge' or i.schedule in ('online', 'online_fast'):
+        raise ValueError('persistence_gate requires offline_strategy=split_merge and offline inference')
+    sticky = 'sticky' in h.hdp_hyp if h.kappa is None else h.kappa > 0
+    if sticky:
+        raise ValueError('persistence_gate replaces the sticky mass: choose a preset without _sticky, or kappa=0')
+    if c.multi_output.n_outputs != 1 or i.warp:
+        raise ValueError('persistence_gate requires one output and no warping')
+    if c.dynamics.clock == 'physical-clock':
+        raise ValueError('persistence_gate does not support physical-clock dynamics')
+    if c.numerics.cuda:
+        raise ValueError('persistence_gate currently requires CPU inference')
+
+
 def _outputs_and_flags(c, policies):
     import numpy as np
     h, e, d, o, n, obs = c.hdp, c.emission, c.dynamics, c.multi_output, c.numerics, c.observation
@@ -366,14 +392,30 @@ def _alignment(a):
         raise ValueError('noise_warp must be finite and positive')
 
 
+def _shared_clock(c):
+    """One path for all clusters is refitted as a whole; _buildable checks the affine observations."""
+    h, d, i, n = c.hdp, c.dynamics, c.inference, c.numerics
+    if i.offline_strategy != 'split_merge' or i.schedule in ('online', 'online_fast'):
+        raise ValueError('shared-clock requires offline_strategy=split_merge and offline inference')
+    if (d.lds_update != 'conjugate_batch' or d.lds_scoring != 'final' or not d.bayesian_params
+            or d.estimation_limit is not None):
+        raise ValueError('shared-clock requires Bayesian conjugate_batch updates of the whole sequence and final scoring')
+    if h.transition_topology != 'ergodic':
+        raise ValueError('shared-clock requires ergodic topology')
+    if c.multi_output.n_outputs != 1 or c.multi_output.use_snr or i.warp or c.alignment.policy != 'none' or n.cuda:
+        raise ValueError('shared-clock requires one output without SNR weights, no warping and CPU inference')
+
+
 def _dynamics(c):
     d, i, a = c.dynamics, c.inference, c.alignment
     integer(d.free_deg_MNIV, 'free_deg_MNIV', 1, optional=True)
     if d.lds_update not in ('conjugate_sequential', 'conjugate_batch',
                             'natural_gradient', 'legacy'):
         raise ValueError('lds_update must be conjugate_sequential, conjugate_batch, natural_gradient, or legacy')
-    if d.clock not in ('cluster-clock', 'cluster-clock-jump', 'physical-clock'):
-        raise ValueError('dynamics.clock must be cluster-clock, cluster-clock-jump or physical-clock')
+    if d.clock not in ('cluster-clock', 'cluster-clock-jump', 'physical-clock', 'shared-clock'):
+        raise ValueError('dynamics.clock must be cluster-clock, cluster-clock-jump, physical-clock or shared-clock')
+    if d.clock == 'shared-clock':
+        _shared_clock(c)
     if d.clock == 'cluster-clock-jump' and (
             d.lds_scoring != 'final' or i.warp or a.policy != 'none' or not d.bayesian_params):
         raise ValueError('cluster-clock-jump requires Bayesian LDS parameters, final scoring and no warping')
@@ -500,6 +542,11 @@ def _buildable(c, policies, pca_observation, direct_observation_dimension, custo
 
     if d.clock == 'cluster-clock-jump' and (not pca_observation or policies['A'].mode != 'cluster'):
         raise ValueError('cluster-clock-jump requires affine observations and a learned per-cluster A')
+    if d.clock == 'shared-clock' and (not pca_observation or obs.family == 'factor_analysis'
+                                      or policies['A'].mode != 'cluster'):
+        raise ValueError('shared-clock requires a fixed or Koopman affine decoder and a learned per-cluster A')
+    if c.hdp.persistence_gate != 'none' and not pca_observation:
+        raise ValueError('persistence_gate requires affine observations')
     if n.cuda:
         import torch
         if not torch.cuda.is_available():

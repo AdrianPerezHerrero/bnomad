@@ -358,6 +358,8 @@ def copy_emission(self, gpmodel, *, reset_trajectory, for_birth=False):
         gp_._sampling_trajectory = None if reset_trajectory else deepcopy(gpmodel._sampling_trajectory)
     if hasattr(gpmodel, '_clock_target_index'):
         gp_._clock_target_index = gpmodel._clock_target_index
+    if hasattr(gpmodel, '_shared_path'):
+        gp_._shared_path = gpmodel._shared_path
     # Branches that start a new path only need the initial state. The GP
     # reset below allocates its own covariances and clears observation lists.
     for name in ('f_star', 'f_star_sm', 'cov_f', 'cov_f_sm', 'y_var', 'var',

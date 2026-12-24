@@ -152,7 +152,12 @@ class HDPGPC:
 
     @property
     def split_merge_convergence_(self):
-        """Stopping reason, final score change and assignment stability diagnostics."""
+        """Stopping reason, final score change and assignment stability diagnostics.
+
+        For a shared recurrent fit, ``gate['coupled_converged']`` also checks the
+        retained marginals against a fresh chain update. The structure search
+        can stop with a nonzero ``gate['assignment_residual']``.
+        """
         self._require_fitted()
         return deepcopy(getattr(self._backend, '_split_merge_convergence', {}))
 
@@ -167,6 +172,42 @@ class HDPGPC:
         """Direct solver update and fallback counts across the offline fit."""
         self._require_fitted()
         return deepcopy(getattr(self._backend, '_ordered_hdp_summary', {}))
+
+    @property
+    def persistence_gates_(self):
+        """Posterior of each regime's gate, P(redraw | x) = sigmoid(bias + weights.x).
+
+        None without a persistence gate. ``mean`` and ``covariance`` order the bias
+        first; ``weights`` is empty for constant gates. Rows follow cluster numbering.
+        ``redraw_probability`` holds sigmoid(E[bias + weights.x_t]) of every regime
+        for the transition that leaves frame t.
+        """
+        self._require_fitted()
+        gates = getattr(self._backend, '_gates', None)
+        if gates is None:
+            return None
+        return {'kind': self._config.hdp.persistence_gate,
+                'bias': _snapshot(gates.mean[:, 0]), 'weights': _snapshot(gates.mean[:, 1:]),
+                'mean': _snapshot(gates.mean), 'covariance': _snapshot(gates.covariance),
+                'redraw_probability': _snapshot((gates.log_leave - gates.log_stay).sigmoid())}
+
+    @property
+    def shared_path_(self):
+        """The latent path common to all clusters under shared-clock dynamics, otherwise None.
+
+        ``mean`` (frames, d) and ``covariance`` (frames, d, d) are smoothed given the
+        whole sequence. With the fitted factors held fixed, ``filtered_mean`` and
+        ``filtered_covariance`` exclude future frames and the outgoing edge.
+        ``lag_covariance[t]`` is Cov(x_t, x_{t-1}), zero for the first frame.
+        """
+        self._require_fitted()
+        path = getattr(self._backend.gpmodels[0][0], '_shared_path', None)
+        if path is None:
+            return None
+        return {'mean': _snapshot(path.means), 'covariance': _snapshot(path.covariances),
+                'filtered_mean': _snapshot(path.filtered_means),
+                'filtered_covariance': _snapshot(path.filtered_covariances),
+                'lag_covariance': _snapshot(path.lag)}
 
     def _include(self, grid, values):
         inference = self._config.inference

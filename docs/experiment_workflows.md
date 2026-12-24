@@ -83,7 +83,7 @@ on the representation; see [noise prior defaults](noise_priors.md).
 | Offline optimizer | `--offline-strategy legacy/split_merge`, `--offline-candidate-search score_guided/noise_aware/dynamics/combined`, `--proposal-family-weights SCORE NOISE DYNAMICS`, `--split-merge-refine-steps`, `--offline-representer-selection sorted/fixed` |
 | Split/merge stopping | `--split-merge-stability-patience` (3), `--split-merge-score-rtol` (0.001) |
 | Exploration | `--hdp-preset`, `--max-clusters`, `--exploration-steps` |
-| LDS | `--dynamics-clock cluster-clock/physical-clock`, `--lds-update`, `--lds-scoring`, `--lds-degrees`, `--lds-step-size`, `--birth-lds-kl-per-dimension`, `--birth-lds-kl-exponent` |
+| LDS | `--dynamics-clock cluster-clock/cluster-clock-jump/physical-clock/shared-clock`, `--lds-update`, `--lds-scoring`, `--lds-degrees`, `--lds-step-size`, `--birth-lds-kl-per-dimension`, `--birth-lds-kl-exponent` |
 | Latent location | `--constant-input` / `--latent-equilibrium` (off), `--constant-input-strength` (1); [affine transition interpretation](latent_equilibrium.md) |
 | GP/alignment | `--fit-gp` / `--no-fit-gp`, `--alignment`, `--warp` / `--no-warp` |
 | Resolution/subset | `--max-points`, `--max-series` |
@@ -366,6 +366,7 @@ All standard runners accept `--dynamics-clock cluster-clock` (default) or
 `--dynamics-clock physical-clock`. The latter advances component trajectories
 on the shared regular sampling grid even without a component observation.
 The XJTU-SY Fourier/Haar entry scripts default to physical-clock explicitly.
+`--dynamics-clock shared-clock` moves one latent path common to all clusters.
 See [clock semantics and limitations](dynamics_clocks.md).
 
 Use `--screen-priors` to calibrate once, run small budgeted prior candidates, save recommendations, and stop before the full fit. See [prior screening](prior_screening.md) for predictive validation, budgets, supported modes and output files.

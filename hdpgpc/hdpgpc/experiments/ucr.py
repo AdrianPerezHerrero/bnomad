@@ -15,7 +15,7 @@ from ..datasets.ucr import archive_datasets, prepare_dataset, download_archive
 from ..emissions import (AffineGaussianObservation, estimate_pca_observation,
     estimate_autoencoder_observation, make_fourier_observation, make_wavelet_observation)
 from ..preprocessing import normalize_samples
-from ._arguments import inference_config, numerical_config
+from ._arguments import inference_config, numerical_config, persistence_gate_options
 from ._arguments import add_common_arguments, alignment_policy, lds_update, validate_common, validate_affine, NOISE_MODES
 from ._runs import ExperimentRun, source_digest, experiment_settings, save_results, append_summary, log_configuration
 
@@ -89,7 +89,8 @@ def make_config(grid, args, decoder=None):
     config = HDPGPCConfig(
         x_basis=grid, verbose=args.verbose,
         hdp=HDPConfig(hdp_hyp=args.hdp_preset, hmm_switch=False, max_models=args.max_clusters,
-                      transition_topology=getattr(args, 'transition_topology', 'ergodic')),
+                      transition_topology=getattr(args, 'transition_topology', 'ergodic'),
+                      **persistence_gate_options(args)),
         emission=GPEmissionConfig(kernels=[kernel], fit_gp=args.fit_gp,
                                   ini_sigma=sigma, bound_sigma=(1e-8, 1e8)),
         dynamics=DynamicsConfig(clock=getattr(args,'dynamics_clock','cluster-clock'),

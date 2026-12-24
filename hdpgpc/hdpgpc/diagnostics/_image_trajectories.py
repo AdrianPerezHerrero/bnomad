@@ -28,7 +28,7 @@ def model_latent_trajectories(model, *, output=0):
     result = {}
     for cluster in cluster_ids:
         gp = backend.gpmodels[output][int(cluster)]
-        from ..dynamics import _bouts, _clock
+        from ..dynamics import _bouts, _clock, _shared_state
         if _clock.enabled(gp):
             state=_clock.trajectory(gp)
             if not state.means:
@@ -58,8 +58,8 @@ def model_latent_trajectories(model, *, output=0):
             'prior_mean': _array(gp.f_star_sm[0]).reshape(-1),
             'prior_covariance': _array(gp.cov_f_sm[0]),
         }
-        if _bouts.enabled(gp):
-            result[int(cluster)].update(clock='cluster-clock-jump',
+        if _bouts.enabled(gp) or _shared_state.enabled(gp):
+            result[int(cluster)].update(clock=gp.dynamics_clock,
                 bout_start=np.r_[True, np.diff(indices) != 1])
     return result
 
@@ -166,7 +166,7 @@ def plot_latent_trajectories(model, *, times=None, output=0, title='', trajector
         if early_stop:
             # A final-tick arrow would forecast beyond the requested endpoint.
             selected = selected[indices[selected] < endpoints[cluster]]
-        if state.get('clock') == 'cluster-clock-jump':
+        if state.get('clock') in ('cluster-clock-jump', 'shared-clock'):
             selected = selected[np.r_[np.diff(indices) == 1, False][selected]]
         delta = predicted[selected] - xy[selected]
         axes[row, 2].scatter(xy[:, 0], xy[:, 1], color=color, s=8, alpha=.5)

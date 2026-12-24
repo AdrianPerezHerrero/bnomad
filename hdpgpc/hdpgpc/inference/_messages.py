@@ -130,19 +130,23 @@ class _LogMessages(NamedTuple):
 
 
 def _log_messages(start, transitions, evidence):
-    """Keep small path weights in log space through the joint posterior."""
+    """Keep small path weights in log space through the joint posterior.
+
+    `transitions` is one K x K table, or one table per step (T-1, K, K).
+    """
     q = _shifted_log_evidence(evidence)
     forward = torch.empty_like(q)
     backward = torch.zeros_like(q)
+    step = (lambda t: transitions) if transitions.ndim == 2 else (lambda t: transitions[t])
     for t in range(len(q)):
         incoming = start if t == 0 else torch.logsumexp(
-            forward[t - 1, :, None] + transitions, dim=0)
+            forward[t - 1, :, None] + step(t - 1), dim=0)
         forward[t] = torch.log_softmax(q[t] + incoming, dim=0)
     if not torch.isfinite(forward.amax(dim=1)).all():
         bad = torch.where(~torch.isfinite(forward.amax(dim=1)))[0][0]
         raise FloatingPointError(f'No valid HMM path at observation {int(bad)}')
     for t in range(len(q) - 2, -1, -1):
-        outgoing = torch.logsumexp(transitions + (q[t+1] + backward[t+1])[None, :], dim=1)
+        outgoing = torch.logsumexp(step(t) + (q[t+1] + backward[t+1])[None, :], dim=1)
         backward[t] = torch.log_softmax(outgoing, dim=0)
     return _LogMessages(forward, backward, transitions)
 
@@ -158,6 +162,10 @@ def assignment_messages(self, start, transitions, evidence):
     if not self.hmm_switch:
         return _iid_messages(self, evidence)
     k = evidence.shape[1]
+    if transitions.ndim == 3:
+        # State-dependent transitions: one table per step, always in log space.
+        logs = _log_messages(self.compute_trans_pi(k, start).to(evidence), transitions.to(evidence), evidence)
+        return logs.forward.exp(), logs.backward.exp(), logs
     trans = transitions if transitions.shape == (k, k) else self.compute_trans_A(k)
     trans = trans.to(evidence)
     pi = self.compute_trans_pi(k, start).to(evidence)

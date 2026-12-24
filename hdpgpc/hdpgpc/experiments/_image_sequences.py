@@ -346,7 +346,8 @@ def run_image_sequence(sequence, args, run, *, title, segment, sequence_metadata
         evaluation_frames=int(sequence.evaluation_mask.sum()),
         evaluation='in-sample temporal clustering; decoder calibration uses this sequence without labels',
         dynamics_step={'physical-clock': 'between successive sampled frames',
-                       'cluster-clock-jump': 'between adjacent retained frames within a cluster bout'}.get(
+                       'cluster-clock-jump': 'between adjacent retained frames within a cluster bout',
+                       'shared-clock': 'between successive frames of one path shared by all clusters'}.get(
                            config.dynamics.clock, 'between successive observations assigned to the same cluster'))
     metrics = partition_metrics(sequence, model.labels_) if partition_metrics is not None else None
     return save_results(run, model, values, sequence.annotations, grid, args, ordered=True,

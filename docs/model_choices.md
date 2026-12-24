@@ -12,7 +12,7 @@ ECG dataset. An observation has shape `(points, outputs)` and a batch has shape
 | Inference schedule | `offline` when the record is available; `online` for arriving observations | You need sequential updates or cannot hold the whole record |
 | LDS maps and noise | `all_free` (the original cluster-specific approach) | You want to constrain how much a cluster's observation map or dynamics can adapt |
 | Latent dimension | Full observation grid | Full LDS matrices are too large, or a lower-dimensional state is scientifically appropriate |
-| Component clock | `cluster-clock` | Use `physical-clock` when components evolve at every regular global sampling tick, including without measurements |
+| Component clock | `cluster-clock` | Use `physical-clock` when components evolve at every regular global sampling tick, including without measurements; `shared-clock` when one continuous state changes its dynamics |
 | Warp | `warp=False` | Timing variation is obscuring shape differences |
 | Birth prior | `balanced` HDP preset (`HDPConfig` default; runners use `max`) | Use `less` … `max` for coarser or more permissive regimes; for finer subdivisions lower `--sigma-prior` (see [HDP presets](hdp_presets.md)) |
 
@@ -23,6 +23,7 @@ instead makes labels independent and removes the LDS transition process.
 The time index in this equation follows the selected [component clock](dynamics_clocks.md).
 Physical-clock retains parallel component states; it does not introduce one
 common mechanical state whose transition matrix switches with its label.
+The [shared clock](shared_clock.md) does.
 
 ## LDS presets
 

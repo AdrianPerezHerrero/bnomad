@@ -88,8 +88,20 @@ another cluster is assigned an observation.
 
 This remains a set of **parallel component processes** with a switching
 observation assignment. It is not a single common mechanical state whose
-transition matrix switches with the active regime; that is a different switching
-state-space formulation.
+transition matrix switches with the active regime; that is the shared clock.
+
+### One state for all clusters
+
+With `--dynamics-clock shared-clock`, all clusters share one latent path and the
+active cluster selects the dynamics that move it:
+
+```
+z[t] = A[state[t]] z[t-1] + process_noise
+observation[t] = C z[t] + observation_noise
+```
+
+The state carries over every switch. See [the shared clock](shared_clock.md) for its
+requirements, estimation and results. The sections below describe physical-clock.
 
 ## Sampling and ODE interpretation
 

@@ -62,6 +62,10 @@ def _gaussian_score(residual, covariance):
 def validate_predictive(model, observations, grid):
     """Score a chronological suffix without changing the fitted model."""
     from ..emissions._fixed_observation import AffineGaussianObservation, _AffineConditioner
+    if model.config.hdp.persistence_gate != 'none':
+        raise ValueError('Predictive validation does not support persistence_gate transitions')
+    if model.config.dynamics.clock == 'shared-clock':
+        raise ValueError('Predictive validation does not support shared-clock dynamics')
     ids = model.cluster_ids_.astype(int)
     labels = model.labels_
     slots = {int(k): j for j, k in enumerate(ids)}

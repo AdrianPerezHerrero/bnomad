@@ -19,7 +19,7 @@ from ..datasets import (load_mitbih_record, load_daphnet_record, window_daphnet_
 from ..emissions import estimate_pca_observation, estimate_autoencoder_observation, AffineGaussianObservation
 from ..dynamics import estimate_lds_noise_priors
 from ..preprocessing import prepare_sequences, normalize_samples
-from ._arguments import inference_config, numerical_config, ExplicitValue
+from ._arguments import inference_config, numerical_config, persistence_gate_options, ExplicitValue
 from ._arguments import (add_common_arguments, alignment_policy, lds_update, validate_common, validate_affine,
                          with_noise_prior, NOISE_MODES)
 from ._runs import ExperimentRun, source_digest, experiment_settings, save_results, append_summary, log_configuration
@@ -113,7 +113,8 @@ def make_config(grid, args, outputs=1, decoder=None, noise_scales=None):
     config = HDPGPCConfig(
         x_basis=basis, verbose=args.verbose,
         hdp=HDPConfig(hdp_hyp=args.hdp_preset, hmm_switch=True, max_models=args.max_clusters,
-                      transition_topology=getattr(args, 'transition_topology', 'ergodic')),
+                      transition_topology=getattr(args, 'transition_topology', 'ergodic'),
+                      **persistence_gate_options(args)),
         emission=GPEmissionConfig(kernels=[ConstantKernel(args.gp_outputscale, tuple(args.gp_outputscale_bounds))
             * RBF(args.lengthscale, tuple(args.lengthscale_bounds)) + WhiteKernel(args.gp_noise, tuple(args.gp_noise_bounds))],
             fit_gp=args.fit_gp, ini_lengthscale=args.lengthscale, bound_lengthscale=tuple(args.lengthscale_bounds),

@@ -17,7 +17,7 @@ from ..datasets import generate_switching_lds_images, load_switching_lds_images
 from ..diagnostics import (model_latent_trajectories, plot_latent_trajectories,
                            plot_image_clustering_summary)
 from ..emissions import AffineGaussianObservation, estimate_pca_observation
-from ._arguments import inference_config, numerical_config
+from ._arguments import inference_config, numerical_config, persistence_gate_options
 from ._arguments import (add_common_arguments, validate_common, validate_affine, lds_update, with_noise_prior, ExplicitValue,
                          NOISE_MODES)
 from ._runs import (ExperimentRun, experiment_settings, save_results, append_summary,
@@ -90,7 +90,8 @@ def make_config(args, decoder, gamma):
     config = HDPGPCConfig(
         x_basis=decoder.grid, verbose=args.verbose,
         hdp=HDPConfig(hdp_hyp=args.hdp_preset, hmm_switch=args.hmm_switch, max_models=args.max_clusters,
-                      transition_topology=getattr(args, 'transition_topology', 'ergodic')),
+                      transition_topology=getattr(args, 'transition_topology', 'ergodic'),
+                      **persistence_gate_options(args)),
         # The native backend still constructs a GP container for affine LDS
         # emissions. Its kernel initialization must be complete even though
         # fit_gp=False and the observation likelihood uses the fixed decoder.

@@ -38,7 +38,9 @@ between its retained observations. `'physical-clock'` advances every component
 at every global input row and conditions it only when it receives an observation.
 This is a discrete regular sampling clock; `grid` remains the coordinate within
 an observation, rather than physical timestamps. Existing recipes without this
-field retain cluster-clock behavior. See [dynamics clocks](dynamics_clocks.md).
+field retain cluster-clock behavior. `'shared-clock'` moves one latent path common
+to all clusters. See [dynamics clocks](dynamics_clocks.md) and
+[the shared clock](shared_clock.md).
 
 `GPEmissionConfig.fit_gp=True` fits a GP kernel on the first included beat.
 For this path, supply a `ConstantKernel * RBF + WhiteKernel` kernel; its

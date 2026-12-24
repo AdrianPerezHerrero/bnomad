@@ -96,6 +96,9 @@ more flattens every transition row.
 - **Observation multipliers:** σ ∈ {0.01, 0.1, …, 1e4}, with larger values for
   the two recordings that had not collapsed by 1e4.
 
+These fits predate a [correction of the HDP score](#the-2026-12-24-score-correction),
+which mainly lowers the state counts of `max`.
+
 The table gives the results at σ ∈ {0.1, 1, 10}: 54 fits per preset.
 
 | Preset | Mean states | Single-state fits | Median ARI | Median homogeneity |
@@ -111,7 +114,8 @@ The table gives the results at σ ∈ {0.1, 1, 10}: 54 fits per preset.
   separate.
 - **`more` sits close to `max`.** It is strictly above `balanced` in 56% of
   comparisons and strictly below `max` in 41%.
-- **`max` keeps its earlier values,** so results produced with it are unchanged.
+- **`max` keeps its earlier values.** The score correction below can still change its
+  results.
 - **Nothing tested gave reliably more states than `max` at a fixed σ.**
   `transAlpha=1` matched it. A larger LDS KL exponent added few states and made
   the effect of σ less regular.
@@ -124,6 +128,26 @@ The table gives the results at σ ∈ {0.1, 1, 10}: 54 fits per preset.
   `quadrature` solver of the
   [left-to-right topology](transition_topology.md) is much slower. Pass
   `--ordered-hdp-solver row_ratio` for those fits; `max` is unaffected.
+
+### The 2026-12-24 score correction
+
+The HDP bound included the transition row of a cluster that does not exist, and its
+stick update used that row as well. Under `max` this added about 7 to 8 nats for every
+extra cluster, so the score could exceed the exact log evidence that it bounds from
+below. Both terms now use the existing rows only. The other presets were barely affected,
+because the size of the error depends on `transAlpha`.
+
+On the six generated switching-LDS series, only `max` changed noticeably:
+
+| σ | `max` before | `max` after |
+| ---: | ---: | ---: |
+| 0.1 | 3.50 states | 2.83 states |
+| 1 | 3.83 | 2.83 |
+| 10 | 3.83 | 3.17 |
+
+ARI stayed the same, and `max` is now closer to `more`. Where the data support a state
+strongly, nothing changes: five *C. elegans* recordings kept identical labels. The
+calibration has not been repeated.
 
 ### Sticky variants
 
@@ -173,8 +197,9 @@ runners that default to:
 - `more`: the record runners (MIT-BIH waveform, PCA and autoencoder, and
   Daphnet) and the Xenopus example.
 
-**Runs that don't change.** Runs with `max`, the UCR runners (independent
-labels) and recipes that pin explicit concentrations.
+**Runs that keep their hyperparameters.** Runs with `max`, the UCR runners (independent
+labels) and recipes that pin explicit concentrations. The later score correction can
+still change HMM runs; it does not affect independent labels.
 
 **Reproducing an older run.** Pin the earlier values in the configuration.
 The dataset runners have no flag for explicit concentrations:

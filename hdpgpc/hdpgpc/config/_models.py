@@ -32,6 +32,11 @@ class HDPConfig:
     inactive.
     transition_topology='left_to_right' requires HMM assignments and offline
     split/merge, using a reduced-simplex hierarchical transition prior.
+    persistence_gate='recurrent' lets each regime's probability of being left
+    depend on its current latent state; 'constant' learns one persistence per
+    regime. Both replace kappa and require offline split/merge with affine
+    observations. gate_weight_scale is the prior deviation of the recurrent
+    weights per latent prior deviation. See docs/persistence_gate.md.
     """
     M: int | None = None
     hdp_hyp: Literal['less', 'less_extra_sticky', 'balanced', 'balanced_sticky', 'more', 'more_sticky',
@@ -44,6 +49,8 @@ class HDPConfig:
     trans_alpha: float | None = None
     start_alpha: float | None = None
     kappa: float | None = None
+    persistence_gate: Literal['none', 'constant', 'recurrent'] = 'none'
+    gate_weight_scale: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -142,7 +149,8 @@ class DynamicsConfig:
     lds_step_size: float = 0.2
     reest_conditions: list[int] = field(default_factory=lambda: [1, 20, 5])
     # Physical mode advances all component states on the shared observation grid.
-    clock: Literal['cluster-clock', 'cluster-clock-jump', 'physical-clock'] = 'cluster-clock'
+    # Shared mode has one state path for all clusters; a label selects the dynamics moving it.
+    clock: Literal['cluster-clock', 'cluster-clock-jump', 'physical-clock', 'shared-clock'] = 'cluster-clock'
     # Affine latent transition z_next = A z + b; b is zero when disabled.
     # When I-A is invertible its equilibrium is solve(I-A, b).
     constant_input: bool = False
@@ -392,6 +400,9 @@ class HDPGPCConfig:
                            or (f.name == 'ordered_hdp_solver' and self.inference.ordered_hdp_solver == 'quadrature')
                            or (f.name == 'proposal_family_weights' and tuple(self.inference.proposal_family_weights) == (1.,1.,1.))
                            or (f.name == 'birth_lds_kl_exponent' and self.inference.birth_lds_kl_exponent == 1.0)))
+                       and not (name == 'hdp' and (
+                           (f.name == 'persistence_gate' and self.hdp.persistence_gate == 'none')
+                           or (f.name == 'gate_weight_scale' and self.hdp.gate_weight_scale == 1.0)))
                        and not (name == 'observation' and self.observation.family != 'koopman'
                                 and f.name in ('koopman_basis', 'koopman_steps'))
                        and not (name == 'observation' and f.name == 'koopman_freeze_rotation'
@@ -460,6 +471,8 @@ def _initialization_options(config, *, schedule=None):
         raise ValueError('online_history_limit requires an online schedule')
     if config.hdp.transition_topology == 'left_to_right' and schedule != 'offline':
         raise ValueError('left_to_right currently requires offline split_merge inference')
+    if config.hdp.persistence_gate != 'none' and schedule != 'offline':
+        raise ValueError('persistence_gate requires offline split_merge inference')
     result = {'x_basis': config.x_basis, 'verbose': config.verbose}
     for name in SECTIONS:
         section = getattr(config, name)

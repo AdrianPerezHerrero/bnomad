@@ -222,6 +222,9 @@ def log_configuration(config, args, *, source='configured'):
     from ..diagnostics import format_lds_priors
     print(f'Schedule={args.schedule}; HMM={config.hdp.hmm_switch}; topology={config.hdp.transition_topology}; '
           f'alignment={config.alignment.policy}; fit_gp={config.emission.fit_gp}')
+    if config.hdp.persistence_gate != 'none':
+        print(f'Persistence gate={config.hdp.persistence_gate}; '
+              f'weight scale={config.hdp.gate_weight_scale:g}')
     if config.hdp.transition_topology == 'left_to_right':
         print(f'Ordered HDP solver={config.inference.ordered_hdp_solver}')
     if args.schedule == 'offline':
@@ -378,6 +381,12 @@ def save_results(run, model, values, labels, grid, args, *, ordered,
         f'output_{output}_cluster_{cluster}_{name}': matrix
         for output, group in enumerate(matrices) for cluster, parameters in group.items()
         for name, matrix in parameters.items() if name in ('A', 'C', 'Gamma', 'Sigma', 'b')})
+    gates = getattr(model, 'persistence_gates_', None)
+    if gates is not None:
+        np.savez_compressed(run.path / 'persistence_gates.npz', **gates)
+    path = getattr(model, 'shared_path_', None)
+    if path is not None:
+        np.savez_compressed(run.path / 'shared_path.npz', mean=path['mean'], covariance=path['covariance'])
     if getattr(model, '_noise_prior', None) is not None:
         np.savez_compressed(run.path / 'noise_prior.npz', Sigma=model._noise_prior['Sigma'],
                             Gamma=model._noise_prior['Gamma'])

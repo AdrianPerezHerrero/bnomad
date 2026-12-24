@@ -32,9 +32,10 @@ def noise_multipliers(args):
 
 def add_dynamics_clock_argument(parser):
     parser.add_argument('--dynamics-clock', '--dynamical-clock',
-                        choices=('cluster-clock', 'cluster-clock-jump', 'physical-clock'),
+                        choices=('cluster-clock', 'cluster-clock-jump', 'physical-clock', 'shared-clock'),
                         default='cluster-clock', help='Retained observations, contiguous bouts with independent starts, '
-                        'or a shared regular sampling clock.')
+                        'one chain per cluster on a regular sampling clock, or one state path shared by all clusters '
+                        '(shared-clock: offline split_merge with an affine decoder).')
 
 
 def with_noise_prior(config, args):
@@ -94,6 +95,12 @@ def add_common_arguments(parser, *, defaults=None, ordered=False):
              'states come mainly from a smaller --sigma-prior. See docs/hdp_presets.md.')
     parser.add_argument('--transition-topology', '--topology', choices=('ergodic', 'left_to_right'), default='ergodic',
                         help='Left-to-right requires HMM assignments and offline split_merge; regimes cannot recur.')
+    parser.add_argument('--persistence-gate', choices=('none', 'constant', 'recurrent'), default='none',
+                        help="Replace the sticky mass by a learned gate: 'recurrent' lets the latent state set the "
+                             "probability of leaving a regime, 'constant' learns one probability per regime. Needs "
+                             'affine observations, offline split_merge and a preset without _sticky.')
+    parser.add_argument('--gate-weight-scale', type=float, default=1.0,
+                        help='Prior deviation of the recurrent gate weights (default: 1).')
     parser.add_argument('--ordered-hdp-solver', '--ordered-hpd-solver',
                         choices=('quadrature', 'row_ratio'), default='quadrature',
                         help='Global stick update for left_to_right: finite differences or a direct row-ratio gradient.')
@@ -170,6 +177,12 @@ def inference_config(args, *, schedule, warp, refine_default=3, patience_default
         it_limit=args.iterations if schedule == 'offline' else None)
 
 
+def persistence_gate_options(args):
+    """HDPConfig fields of the persistence gate."""
+    return dict(persistence_gate=getattr(args, 'persistence_gate', 'none'),
+                gate_weight_scale=getattr(args, 'gate_weight_scale', 1.0))
+
+
 def numerical_config(args):
     """Use the same reproducible CPU settings across experiment families."""
     from ..config import NumericalConfig
@@ -207,6 +220,16 @@ def validate_common(args):
     if topology == 'left_to_right' and (
             args.schedule != 'offline' or args.offline_strategy != 'split_merge'):
         raise ValueError('left_to_right requires --schedule offline --offline-strategy split_merge')
+    gate = getattr(args, 'persistence_gate', 'none')
+    scale = getattr(args, 'gate_weight_scale', 1.0)
+    if not math.isfinite(scale) or scale <= 0:
+        raise ValueError('gate-weight-scale must be finite and positive')
+    if gate == 'none' and scale != 1.0:
+        raise ValueError('--gate-weight-scale requires --persistence-gate recurrent')
+    if gate != 'none' and (args.schedule != 'offline' or args.offline_strategy != 'split_merge'):
+        raise ValueError('--persistence-gate requires --schedule offline --offline-strategy split_merge')
+    if gate != 'none' and 'sticky' in args.hdp_preset:
+        raise ValueError('--persistence-gate replaces the sticky mass: use --hdp-preset less, balanced, more or max')
     if getattr(args, 'min_cluster_samples', 1) < 1:
         raise ValueError('min_cluster_samples must be a positive integer')
     if (args.iterations < 1 or args.max_clusters < 1 or args.lds_degrees < 3

@@ -68,8 +68,10 @@ def affine_dynamics_diagnostics(model, paths, times, *, samples, seed, interpret
         A = _array(gp.A[-1])
         eigenvalues = np.linalg.eigvals(A)
         radius = float(max(abs(eigenvalues)))
-        differences = np.diff(times[indices])
-        regular = bool(len(differences) and np.all(np.diff(indices) == 1)
+        # Every frame is a step of the shared path; other clocks step between retained frames.
+        ticks = np.arange(len(times)) if getattr(gp, 'dynamics_clock', None) == 'shared-clock' else indices
+        differences = np.diff(times[ticks])
+        regular = bool(len(differences) and np.all(np.diff(ticks) == 1)
                        and np.allclose(differences, np.median(differences), rtol=.01, atol=2e-6))
         step = float(np.median(differences)) if regular else None
         rows = np.flatnonzero(labels == cluster)
