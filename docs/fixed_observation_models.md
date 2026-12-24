@@ -137,4 +137,4 @@ were a likelihood.
 Use the [Koopman emission](koopman_autoencoder.md) to update a common affine
 encoder and decoder from smoothed state moments during inference. The synthetic
 image runner accepts `--representation koopman` with `--components`,
-`--koopman-rank`, `--koopman-steps` and `--koopman-nonlinear`.
+`--koopman-rank` and `--koopman-steps`.

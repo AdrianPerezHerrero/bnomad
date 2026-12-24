@@ -111,12 +111,8 @@ def validate_predictive(model, observations, grid):
                 covariance = .5*(covariance+covariance.T)
                 predictions[-1].append((mean, covariance))
                 y = observation[:, output]
-                fixed = getattr(gp, 'fixed_observation_model', None)
-                if getattr(fixed, 'coupling', None) is not None:
-                    # The volume-preserving map leaves this density equal to that of y.
-                    residual = fixed.to_affine(y[None])[0]-fixed.offset-array(C @ mean).reshape(-1)
-                    score += _gaussian_score(residual, R+C @ covariance @ C.T)
-                elif noise[j][output] is not None:
+                if noise[j][output] is not None:
+                    fixed = gp.fixed_observation_model
                     residual = y-fixed.offset-array(C @ mean).reshape(-1)
                     score += noise[j][output].score(residual, covariance)
                 else:

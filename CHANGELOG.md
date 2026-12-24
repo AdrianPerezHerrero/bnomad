@@ -1,5 +1,9 @@
 # Unreleased
 
+- Added optional [Deep Koopman](docs/deep_koopman.md) for offline split/merge
+  fits. The encoder learns Gaussian codes from the smoothed state trajectories.
+  Use `--koopman-deep` to enable it and `--deep-steps 0` for the frozen control.
+
 - Fixed online HDP counts and growth, sticky scoring of the inactive slot,
   the legacy cluster limit and HMM inference under extreme score differences.
   Online assignments and sticky model selection can change. Dimension scaling
@@ -116,16 +120,6 @@
     matrix and decoder loading mean fixed, so a paired fit isolates the effect
     of learning them. The offset, noise, posterior uncertainty and dynamics
     still update. It is off by default, and recipes record it only when on.
-  - **Nonlinear option.** `estimate_koopman_observation(..., nonlinear=True)`
-    or `--koopman-nonlinear` puts an invertible quadratic map of the
-    observations before the affine emission. Half of the channels pass through
-    and shift the other half by a learned combination of fixed products.
-    - The map preserves volume, so filtering, smoothing and scoring stay exact,
-      and its weights have a closed-form ridge update inside each emission
-      update.
-    - `freeze_rotation=True` also keeps the map at its calibration.
-    - It is off by default and requires offline inference. Affine recipes
-      serialize and fit as before.
   - **Requirements.** A single observation vector and CPU inference without
     warping. Shared C and `shared_diagonal` Σ. `conjugate_batch` offline,
     sequential updates online.

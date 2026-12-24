@@ -15,11 +15,30 @@ def add_arguments(parser):
                              f'once its rotation is stationary (default {KOOPMAN_STEPS}).')
     parser.add_argument('--koopman-rank', type=int, default=SUPPRESS,
                         help='Whitening rank cap before fitting the subspace (default max(64, components)).')
-    parser.add_argument('--koopman-nonlinear', action='store_true', default=SUPPRESS,
-                        help='Learn an invertible quadratic map of the observations before the affine emission.')
+    parser.add_argument('--koopman-deep', action='store_true', default=SUPPRESS,
+                        help='Use a variational neural code with identity C (offline split_merge).')
+    parser.add_argument('--deep-epochs', type=int, default=SUPPRESS, help='Reconstruction pretraining epochs (100).')
+    parser.add_argument('--deep-steps', type=int, default=SUPPRESS,
+                        help='Neural gradient steps per retained partition (5). Zero freezes the network.')
+    parser.add_argument('--deep-rounds', type=int, default=SUPPRESS, help='Maximum neural update rounds (10).')
+    parser.add_argument('--deep-samples', type=int, default=SUPPRESS, help='MC samples per observation (2).')
+    parser.add_argument('--deep-learning-rate', type=float, default=SUPPRESS, help='Neural Adam rate (0.001).')
 
 
 def validate(args):
+    if getattr(args, 'koopman_deep', False):
+        if (args.schedule != 'offline' or args.offline_strategy != 'split_merge'
+                or args.lds_update not in (None, 'conjugate_batch')):
+            raise ValueError('--koopman-deep requires offline split_merge and conjugate_batch')
+        if getattr(args, 'c_mode', None) not in (None, 'fixed') or args.sigma_mode != 'shared_diagonal':
+            raise ValueError('--koopman-deep uses --c-mode fixed and --sigma-mode shared_diagonal')
+        if any(hasattr(args, name) for name in ('koopman_rank', 'koopman_steps', 'koopman_freeze_rotation')):
+            raise ValueError('Affine rotation controls are incompatible with --koopman-deep')
+        if getattr(args, 'screen_priors', False):
+            raise ValueError('Prior screening is unavailable for joint deep fits')
+        return
+    if any(key.startswith('deep_') for key in vars(args)):
+        raise ValueError('Deep training controls require --koopman-deep')
     if getattr(args, 'koopman_steps', KOOPMAN_STEPS) < 1:
         raise ValueError('--koopman-steps must be positive')
     if getattr(args, 'c_mode', None) not in (None, 'shared') or args.sigma_mode != 'shared_diagonal':
@@ -28,32 +47,55 @@ def validate(args):
         raise ValueError('The shared Koopman emission requires --lds-update conjugate_batch offline')
     if args.schedule != 'offline' and args.lds_update not in (None, 'conjugate_sequential'):
         raise ValueError('The shared Koopman emission uses sequential updates online')
-    if getattr(args, 'koopman_nonlinear', False) and args.schedule != 'offline':
-        raise ValueError('--koopman-nonlinear requires offline inference')
 
 
 def initialize(values, grid, args, components):
+    if getattr(args, 'koopman_deep', False):
+        from ..emissions import deep_koopman_observation
+        return deep_koopman_observation(grid, components=components,
+            max_samples=args.calibration_samples, sampling=args.calibration_sampling or 'uniform',
+            random_state=args.seed, noise_floor=args.noise_floor,
+            **{k[5:]: v for k, v in vars(args).items() if k.startswith('deep_')})
     return estimate_koopman_observation(values, grid, components=components,
         max_samples=args.calibration_samples, sampling=args.calibration_sampling or 'uniform',
         random_state=args.seed, noise_floor=args.noise_floor,
-        whitening_components=getattr(args, 'koopman_rank', None),
-        nonlinear=getattr(args, 'koopman_nonlinear', False))
+        whitening_components=getattr(args, 'koopman_rank', None))
 
 
 def configure(config, decoder, args):
     """The calling recipe already scaled Sigma and selected the dynamics."""
     scaled = replace(decoder, Sigma=config.observation.Sigma_policy.value)
-    learned = with_koopman_emission(config, scaled, steps=getattr(args, 'koopman_steps', KOOPMAN_STEPS))
+    if getattr(args, 'koopman_deep', False):
+        from ..config import with_deep_koopman_emission
+        learned = with_deep_koopman_emission(config, scaled)
+    else:
+        learned = with_koopman_emission(config, scaled, steps=getattr(args, 'koopman_steps', KOOPMAN_STEPS))
     return replace(learned, dynamics=replace(learned.dynamics,
         A_policy=config.dynamics.A_policy, Gamma_policy=config.dynamics.Gamma_policy))
 
 
 def save_fit(model, values, directory, metadata):
-    """Use the final dual encoder for projections and the posterior mean for decoding."""
+    """Export fitted affine or neural codes and deterministic reconstructions."""
     fitted = model.observation_parameters_
-    decoder, coupling = model._backend.gpmodels[0][0].fixed_observation_model, fitted['coupling']
-    codes = (decoder.to_affine(values[:, :, 0]) - fitted['offset']) @ fitted['encoder']
-    reconstruction = decoder.from_affine(codes @ fitted['C'].T + fitted['offset'])
+    if fitted['family'] == 'deep_koopman':
+        neural = model._backend.deep_koopman
+        codes = fitted['codes']
+        reconstruction = neural.net.reconstruct(codes)
+        y = values[:, :, 0]
+        total = np.sum((y - y.mean(0))**2)
+        r2 = float(1 - np.sum((y - reconstruction)**2) / total) if total > 0 else None
+        updates = sum(row['accepted'] for row in neural.history)
+        metadata.update(koopman_deep=True, koopman_updates=updates, neural_history=neural.history,
+                        calibration_fit_rows=neural.indices.tolist(), reconstruction_r2_in_sample=r2,
+                        decoder_is_fixed=neural.options['steps'] == 0,
+                        reconstruction_entropy_mc=neural.local_score)
+        np.savez_compressed(directory / 'koopman.npz', reconstruction=reconstruction,
+            **{k: fitted[k] for k in ('codes', 'code_variance', 'C', 'Sigma')},
+            **{'network_' + k: v for k, v in fitted['network'].items()})
+        print(f'Deep Koopman neural updates={updates}/{len(neural.history)}, reconstruction R²={r2}')
+        return neural.net, None, codes
+    codes = (values[:, :, 0] - fitted['offset']) @ fitted['encoder']
+    reconstruction = codes @ fitted['C'].T + fitted['offset']
     residual = np.sum((values[:, :, 0] - reconstruction)**2)
     total = np.sum((values[:, :, 0] - values[:, :, 0].mean(0))**2)
     r2 = float(1 - residual / total) if total > 0 else None
@@ -63,15 +105,11 @@ def save_fit(model, values, directory, metadata):
                     koopman_last_gradient=fitted['last_gradient'],
                     whitening_dimension=len(fitted['rotation']), decoder_is_fixed=False,
                     reconstruction_r2_in_sample=r2)
-    arrays = {key: value for key, value in fitted['posterior'].items() if key.startswith('coupling_')}
-    if coupling is not None:
-        metadata.update(koopman_nonlinear=True, koopman_coupling_features=len(coupling.scale),
-                        koopman_coupling_penalty=float(coupling.penalty))
     np.savez_compressed(directory / 'koopman.npz', codes=codes, reconstruction=reconstruction,
         **{key: fitted[key] for key in ('encoder', 'C', 'Sigma', 'offset', 'rotation', 'updates', 'last_gain')},
         **{key: fitted['posterior'][key] for key in (
-            'column_covariance', 'expected_precision', 'expected_log_precision')}, **arrays)
+            'column_covariance', 'expected_precision', 'expected_log_precision')})
     print(f"Koopman shared updates={fitted['updates']}, reconstruction R²={r2}, "
           f"last update gain={fitted['last_gain']:.6g} after {fitted['last_iterations']} steps, "
           f"gradient left={fitted['last_gradient']}")
-    return decoder, fitted['encoder'], codes
+    return model._backend.gpmodels[0][0].fixed_observation_model, fitted['encoder'], codes

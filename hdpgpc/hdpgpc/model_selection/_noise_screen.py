@@ -163,7 +163,7 @@ def _calibrate(values, grid, config, clips, sigma, gamma, seed):
         for start, end, _ in clips:
             segment = values[start:end, :, output]
             if fixed is not None:
-                codes = (fixed.to_affine(segment)-fixed.offset) @ inverse.T
+                codes = (segment-fixed.offset) @ inverse.T
             else:
                 projected = [array(gp.project_observation_to_basis(
                     gp.cond_to_cuda(gp.cond_to_torch(y)).reshape(-1, 1),

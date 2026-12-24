@@ -5,6 +5,7 @@ python examples/synthetic_lds_clustering.py --input agents/synthetic_lds_images/
 python examples/synthetic_lds_clustering.py --representation pca
 python examples/synthetic_lds_clustering.py --scenario dynamics_only --representation pca --components 4
 python examples/synthetic_lds_clustering.py --scenario dynamics_only --representation koopman --components 4
+python examples/synthetic_lds_clustering.py --representation koopman --koopman-deep --components 5
 python examples/synthetic_lds_clustering.py --a-mode fixed --no-hmm-switch
 python examples/synthetic_lds_clustering.py --shuffle
 

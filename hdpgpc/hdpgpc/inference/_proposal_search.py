@@ -59,7 +59,7 @@ def _initialize_affine(state, observations):
         decoders.append(model)
     outputs, features, details, codes = [], [], [], []
     for output, model in enumerate(decoders):
-        data = model.to_affine(values[:, :, output])
+        data = values[:, :, output]
         C = torch.tensor(model.C.copy(), dtype=data.dtype, device=data.device)
         R = torch.tensor(model.Sigma.copy(), dtype=data.dtype, device=data.device)
         offset = torch.tensor(model.offset.copy(), dtype=data.dtype, device=data.device)
@@ -122,7 +122,7 @@ def score_guided_features(state, observations):
         if isinstance(model, AffineGaussianObservation):
             decoder = torch.tensor(model.C.copy(), dtype=data.dtype, device=data.device)
             offset = torch.tensor(model.offset.copy(), dtype=data.dtype, device=data.device)
-            data = (model.to_affine(data) - offset) @ torch.linalg.pinv(decoder).T
+            data = (data - offset) @ torch.linalg.pinv(decoder).T
         outputs.append(data)
     features = torch.cat(outputs, dim=1)
     features = features - features.mean(0)

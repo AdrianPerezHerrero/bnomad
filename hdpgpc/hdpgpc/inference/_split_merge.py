@@ -113,7 +113,7 @@ def _proposal_features(state):
         if isinstance(model, AffineGaussianObservation):
             decoder = torch.tensor(model.C.copy(), dtype=data.dtype, device=data.device)
             offset = torch.tensor(model.offset.copy(), dtype=data.dtype, device=data.device)
-            data = (model.to_affine(data) - offset) @ torch.linalg.pinv(decoder).T
+            data = (data - offset) @ torch.linalg.pinv(decoder).T
         outputs.append(data)
     features = torch.cat(outputs, dim=1)
     features = features - features.mean(0)
@@ -189,6 +189,10 @@ def _score(work):
     entropy = torch.as_tensor(work.calcELBO_NonlinearTerms(
         work.cond_to_numpy(work.cond_cpu(resp)), work.cond_to_numpy(work.cond_cpu(pair))),
         device=resp.device, dtype=resp.dtype)
+    if hasattr(work, 'deep_koopman'):
+        # Shared and constant across the entire proposal round.
+        parts['reconstruction_entropy'] = work.deep_koopman.local_score
+        emission = emission + work.deep_koopman.local_score
     work._split_merge_score = emission + other + entropy
     work.elbo_last = work._split_merge_score - parts['lds'] + parts['lds_raw']
     parts['chain_entropy'] = entropy
@@ -301,6 +305,8 @@ def _stage(previous, resp, pair, sources, *, force=False, initial=False, birth_s
             ) + work.liks[:, cluster, output]
             work.snr_last[:, cluster, output] = work.compute_snr(observations[:, :, 0], gp)
     if pooled:
+        if hasattr(work, 'deep_koopman'):
+            work.observation_policies[0].code_variance = work.deep_koopman.variance
         work.update_shared_observation(resp)
         for output, models in enumerate(work.gpmodels):
             for cluster, gp in enumerate(models):
@@ -310,6 +316,10 @@ def _stage(previous, resp, pair, sources, *, force=False, initial=False, birth_s
                     gp.compute_sq_err_all(grids, observations), work._split_merge_y, output, cluster
                 ) + work.liks[:, cluster, output]
                 work.q_lat_last[:, cluster, output] = gp.compute_q_lat_all(grids)
+    if hasattr(work, 'deep_koopman'):
+        # E_q(a) log p(a|z) differs from scoring E[a] by a trace term.
+        tau = resp.new_tensor(work.gpmodels[0][0].fixed_observation_model.expected_precision)
+        work.q_last[:, :, 0] -= .5 * (work.deep_koopman.variance @ tau)[:, None]
     work.snr_norm = work.normalize_snr(work.snr_last)
     work.y_train = work.select_assigned_warp(work.y_w, resp)
     _score(work)
@@ -456,8 +466,45 @@ def _family_moves(state, *, path_cache=None):
         yield description, proposed, proposed_pair, sources
 
 
+def _refresh_codes(best, path_cache):
+    neural = best.deep_koopman.advance(best)
+    if neural is None:
+        return best
+    candidate = copy(best)
+    candidate.deep_koopman = neural
+    if not neural.history[-1]['accepted']:
+        return candidate
+    candidate.y = candidate._split_merge_y = neural.mean[..., None]
+    candidate.compute_snr_ini(candidate.y)
+    # Refit the retained partition from the original priors. Proposal scores,
+    # trajectories and geometry must all refer to the current representation.
+    candidate = _stage(candidate, best.resp_last, best.respPair_last,
+                       range(best.M), force=True, path_cache=path_cache)
+    # A gain at fixed state moments need not survive the approximate LDS refit.
+    # Compare like partitions on the untempered estimate with common MC draws.
+    gain = float(candidate.elbo_last - best.elbo_last)
+    neural.history[-1]['refit_gain'] = gain
+    if gain < 0:
+        neural.history[-1]['accepted'] = False
+        retained = copy(best)
+        retained.deep_koopman = copy(best.deep_koopman)
+        retained.deep_koopman.history = neural.history
+        return retained
+    _proposal_search.initialize(candidate, candidate._split_merge_y)
+    return candidate
+
+
+def _merge_features(state):
+    features = state._split_merge_y.reshape(state.T, -1)
+    features = (features - features.mean(0)) / features.std(0, unbiased=False).clamp_min(1e-8)
+    state._offline_merge_features = features
+    return features, _proposal_features(state)
+
+
 def fit(self, x_trains, y_trains, it_limit=None, warp=False):
     """Separate offline optimizer; preserve the public state/score/plot layouts."""
+    if getattr(self, 'requires_neural_codes', False) and not hasattr(self, 'deep_koopman'):
+        raise ValueError('Deep Koopman must be initialized via HDPGPC(config).fit(raw_observations)')
     state = copy(self)
     ordered = _topology.enabled(state)
     path_cache = _ordered_messages.PathCache() if ordered else None
@@ -494,10 +541,7 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False):
         state.redefine_default(state.x_train, state._split_merge_y, resp)
     _proposal_search.initialize(state, state._split_merge_y)
     state = _stage(state, resp, pair, range(state.M), initial=True, path_cache=path_cache)
-    features = state._split_merge_y.reshape(state.T, -1)
-    features = (features - features.mean(0)) / features.std(0, unbiased=False).clamp_min(1e-8)
-    state._offline_merge_features = features
-    split_features = _proposal_features(state)
+    features, split_features = _merge_features(state)
     history, iteration, stable_iterations, stalled_iterations = [], 0, 0, 0
     # A state that no longer changes repeats its whole pass once the selection does.
     stall_limit = _selection_period(state)
@@ -576,6 +620,13 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False):
             chosen['accepted'] = True
             if chosen_record is not None:
                 chosen_record['accepted'] = True
+        if hasattr(best, 'deep_koopman'):
+            updated = _refresh_codes(best, path_cache)
+            if updated._split_merge_y is not best._split_merge_y:
+                features, split_features = _merge_features(updated)
+                # Reconsider earlier partitions under a genuinely different representation.
+                visited.clear()
+            best = updated
         iteration += 1
         visited.setdefault(_partition_key(best.resp_last, best.respPair_last if ordered else None,
                                          path_cache=path_cache), iteration)
