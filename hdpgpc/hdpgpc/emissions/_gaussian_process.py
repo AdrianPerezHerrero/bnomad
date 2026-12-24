@@ -1133,6 +1133,9 @@ class GaussianProcessEmission:
         x_post = self.cond_to_torch(x_post).reshape(-1, 1)
         if not torch.equal(x_post, self.direct_observation_grid):
             raise ValueError('Fixed observation requires its configured waveform grid')
+        coupling = getattr(getattr(self, 'fixed_observation_model', None), 'coupling', None)
+        if coupling is not None:
+            return coupling.inverse_moments(mean.reshape(-1, 1) + offset, Sigma)
         return mean.reshape(-1, 1) + offset, Sigma
 
     def _independent_factors(self):

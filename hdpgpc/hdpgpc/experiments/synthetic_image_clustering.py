@@ -122,7 +122,7 @@ def _validate(args):
         args.sigma_mode = 'shared_diagonal' if args.representation == 'koopman' else 'fixed'
     if args.representation == 'koopman':
         _koopman.validate(args)
-    elif hasattr(args, 'koopman_steps') or hasattr(args, 'koopman_rank'):
+    elif any(hasattr(args, name) for name in ('koopman_steps', 'koopman_rank', 'koopman_nonlinear')):
         raise ValueError('Koopman options require --representation koopman')
     validate_common(args)
     validate_affine(args)
@@ -150,15 +150,15 @@ def _state_comparison(model, data, indices, decoder, paths, representation):
     Exact parameter errors are reported only for the identical oracle basis.
     """
     inferred = np.full((len(indices), data.states.shape[1]), np.nan)
-    transform = np.linalg.pinv(data.C) @ decoder.C
-    shift = np.linalg.pinv(data.C) @ (decoder.offset - data.offset)
+    project = np.linalg.pinv(data.C)
     labels = np.asarray(model.labels_, dtype=int)
     parameters = []
     for cluster, path in paths.items():
         positions = path['indices']
         owned = labels[positions] == cluster
         positions = positions[owned]
-        inferred[positions] = path['means'][owned] @ transform.T + shift
+        decoded = decoder.from_affine(decoder.offset + path['means'][owned] @ decoder.C.T)
+        inferred[positions] = (decoded - data.offset) @ project.T
         if not len(positions):
             continue
         truths = data.labels[indices[positions]]
@@ -220,7 +220,8 @@ def run_synthetic_clustering(args):
                 decoder = data.observation_model()
             elif args.representation == 'koopman':
                 decoder = _koopman.initialize(values, data.grid, args, args.components or data.C.shape[1])
-                metadata.update(observation='Shared affine Koopman, learned during inference',
+                metadata.update(observation=('Shared affine Koopman, learned during inference'
+                                             + (', after a learned quadratic coupling' if decoder.coupling else '')),
                                 calibration_fit_rows=decoder.indices, dynamics_step=args.dynamics_clock)
             else:
                 estimate = estimate_pca_observation(values, data.grid,

@@ -94,6 +94,8 @@ class ObservationConfig:
     retaining cluster-specific intercepts (conjugate_batch, sequential online).
     The koopman family shares the intercept too and constrains the posterior
     loading mean to a learned orthonormal projection in a whitened basis.
+    ``koopman_coupling`` makes that emission nonlinear: it holds the calibrated
+    arrays of an invertible quadratic map applied to the observations.
     """
     scope: Literal['cluster', 'shared', 'fixed'] = 'cluster'
     C: ndarray | None = None
@@ -117,6 +119,7 @@ class ObservationConfig:
     koopman_basis: ndarray | None = None
     koopman_steps: int = KOOPMAN_STEPS
     koopman_freeze_rotation: bool = False
+    koopman_coupling: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -318,6 +321,7 @@ NON_CONSTRUCTOR = {'alignment': {'policy', 'flow_inducing', 'flow_features',
                    'observation': {'C_policy', 'Sigma_policy',
                                    'family', 'factor_mean_precision', 'factor_loading_precision',
                                    'koopman_basis', 'koopman_steps', 'koopman_freeze_rotation',
+                                   'koopman_coupling',
                                    'pca_grid', 'pca_mean', 'pca_variances',
                                    'fixed_grid', 'fixed_offset', 'fixed_latent_covariance'},
                    'dynamics': {'A_policy', 'Gamma_policy'},
@@ -400,6 +404,8 @@ class HDPGPCConfig:
                                 and f.name in ('koopman_basis', 'koopman_steps'))
                        and not (name == 'observation' and f.name == 'koopman_freeze_rotation'
                                 and not self.observation.koopman_freeze_rotation)
+                       and not (name == 'observation' and f.name == 'koopman_coupling'
+                                and self.observation.koopman_coupling is None)
                        and not (name == 'dynamics' and (
                            (f.name == 'clock' and self.dynamics.clock == 'cluster-clock')
                            or (f.name == 'constant_input' and not self.dynamics.constant_input)
@@ -467,6 +473,8 @@ def _initialization_options(config, *, schedule=None):
         raise ValueError('online_history_limit requires an online schedule')
     if config.hdp.transition_topology == 'left_to_right' and schedule != 'offline':
         raise ValueError('left_to_right currently requires offline split_merge inference')
+    if config.observation.koopman_coupling is not None and schedule != 'offline':
+        raise ValueError('The nonlinear Koopman emission currently requires offline inference')
     result = {'x_basis': config.x_basis, 'verbose': config.verbose}
     for name in SECTIONS:
         section = getattr(config, name)

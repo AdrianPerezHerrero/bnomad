@@ -92,6 +92,7 @@ class ModelState:
         self.constant_input_strength = config.dynamics.constant_input_strength
         self.observation_scope = options['scope']
         self.factor_analysis = config.observation.family in ('factor_analysis', 'koopman')
+        self.koopman_coupling = config.observation.koopman_coupling
         self.factor_mean_precision = config.observation.factor_mean_precision
         self.factor_loading_precision = config.observation.factor_loading_precision
         self.observation_C_initial = options['C']
@@ -309,7 +310,8 @@ class ModelState:
                         self.free_deg_MNIV * self.lds_policies['Sigma'].strength,
                         self.factor_mean_precision, self.factor_loading_precision,
                         basis=config.observation.koopman_basis,
-                        steps=0 if config.observation.koopman_freeze_rotation else config.observation.koopman_steps)
+                        steps=0 if config.observation.koopman_freeze_rotation else config.observation.koopman_steps,
+                        coupling=self.fixed_observation_model.coupling)
                 elif self.factor_analysis:
                     from ..emissions._shared_factor_analysis import SharedFactorAnalysisPolicy
                     policy = SharedFactorAnalysisPolicy(initial_C, initial_Sigma,
@@ -383,12 +385,16 @@ class ModelState:
             if latent_covariance.ndim == 1:
                 latent_covariance = np.diag(latent_covariance)
             if not hasattr(self, 'fixed_observation_model'):
+                coupling = self.koopman_coupling
+                if coupling is not None:
+                    from ..emissions._coupling import QuadraticCoupling
+                    coupling = QuadraticCoupling.from_state_dict(coupling)
                 self.fixed_observation_model = AffineGaussianObservation(
                     torch.as_tensor(initial[2]).detach().cpu().numpy(),
                     torch.as_tensor(initial[3]).detach().cpu().numpy(),
                     np.asarray(self.fixed_observation_grid),
                     np.asarray(self.fixed_observation_offset),
-                    latent_covariance)
+                    latent_covariance, coupling=coupling)
             emission.fixed_observation_model = self.fixed_observation_model
             emission.gp.fixed_observation_model = self.fixed_observation_model
             emission.direct_observation_grid = torch.as_tensor(

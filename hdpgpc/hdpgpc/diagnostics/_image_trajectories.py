@@ -327,12 +327,12 @@ def plot_image_clustering_summary(model, values, annotations, *, image_shape, ti
                    else np.asarray(calibration_encoder, dtype=float))
         if encoder.shape != C.shape or not np.isfinite(encoder).all():
             raise ValueError('Calibration encoder must have finite (pixels, latent dimension) entries')
-        raw_projection = offset + ((pixels - offset) @ encoder) @ C.T
-        reconstructed = offset + states @ C.T
+        raw_projection = decoder.from_affine(offset + ((decoder.to_affine(pixels) - offset) @ encoder) @ C.T)
+        reconstructed = decoder.from_affine(offset + states @ C.T)
         next_states = states @ A.T
         if getattr(gp, 'constant_input', False):
             next_states = next_states + _array(gp.b[-1]).reshape(1,-1)
-        forecast = offset + next_states @ C.T
+        forecast = decoder.from_affine(offset + next_states @ C.T)
         majority = majorities[cluster] or 'unlabeled'
         gallery = fig.add_gridspec(5, frames_per_cluster, left=.065, right=.985,
             bottom=(figure_height - overview_height - row * cluster_height) / figure_height,

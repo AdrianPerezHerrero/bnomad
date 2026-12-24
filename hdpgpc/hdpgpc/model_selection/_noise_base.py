@@ -93,7 +93,12 @@ def noise_bases(config, values):
     if values.ndim != 3 or values.shape[2] != 1:
         raise ValueError("The 'd0' noise prior supports one output")
     C, offset = initial_map(config)
-    y = values[:, :, 0] - offset
+    rows = values[:, :, 0]
+    if config.observation.koopman_coupling is not None:
+        # The nonlinear Koopman emission is affine in its map of the observations.
+        from ..emissions._coupling import QuadraticCoupling
+        rows = QuadraticCoupling.from_state_dict(config.observation.koopman_coupling).forward(rows)
+    y = rows - offset
     if y.shape[1] != C.shape[0]:
         raise ValueError(f'Observation dimension {y.shape[1]} differs from the initial map {C.shape}')
     pinv = np.linalg.pinv(C)

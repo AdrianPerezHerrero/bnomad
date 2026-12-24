@@ -1,4 +1,7 @@
-"""One shared affine autoencoder, updated from native smoothed state moments."""
+"""One shared affine autoencoder, updated from native smoothed state moments.
+
+Optionally preceded by an invertible quadratic map of the observations (_coupling).
+"""
 from dataclasses import dataclass
 
 import numpy as np
@@ -24,8 +27,13 @@ class KoopmanInitialization(AffineGaussianObservation):
 
 def estimate_koopman_observation(observations, grid, *, components, max_samples=400,
                                  sampling='uniform', random_state=0, noise_floor=1e-6,
-                                 whitening_components=None):
-    """Initialize a whitened subspace and residual noise without labels or temporal pairs."""
+                                 whitening_components=None, nonlinear=False):
+    """Initialize a whitened subspace and residual noise without labels or temporal pairs.
+
+    nonlinear=True first fits an invertible quadratic map of the calibration
+    rows (_coupling), then initializes the subspace and noise on the mapped
+    rows. Offline inference keeps learning both.
+    """
     # Reuse the PCA sampler and sign convention. Keep extra directions available
     # to the M-step, including when the number of features is small.
     values = np.asarray(observations, dtype=float)
@@ -42,6 +50,16 @@ def estimate_koopman_observation(observations, grid, *, components, max_samples=
     rank = min(whitening_components, values.shape[1], max_samples - 1, len(values) - 1)
     grid, indices, mean, centered, singular, directions = _calibration_svd(
         values, grid, rank, max_samples, random_state, sampling, noise_floor, full_rank=True)
+    if type(nonlinear) is not bool:
+        raise ValueError('nonlinear must be boolean')
+    coupling = None
+    if nonlinear:
+        from ._coupling import calibrate_coupling
+        coupling = calibrate_coupling(centered, mean, components, random_state)
+        # phi averages to zero over these rows, so their mean stays the offset.
+        _, _, _, centered, singular, directions = _calibration_svd(
+            coupling.forward(mean + centered), grid, rank, len(indices), random_state, 'prefix',
+            noise_floor, full_rank=True)
     scales = singular[:rank] / np.sqrt(len(indices) - 1)
     rank = int(np.count_nonzero(scales > scales[0] * 1e-8))
     if rank < components:
@@ -51,7 +69,7 @@ def estimate_koopman_observation(observations, grid, *, components, max_samples=
     residual = centered - (centered @ axes) @ axes.T
     noise = np.maximum(residual.var(axis=0, ddof=1), noise_floor)
     return KoopmanInitialization(basis[:, :components], np.diag(noise), grid,
-        mean, np.eye(components), basis, tuple(map(int, indices)))
+        mean, np.eye(components), basis, tuple(map(int, indices)), coupling=coupling)
 
 
 class _ProfiledObjective:
@@ -211,9 +229,12 @@ class KoopmanPolicy(SharedFactorAnalysisPolicy):
     Gaussian conditioning, parameter uncertainty and shared KL still apply.
     """
     family = 'koopman'
+    coupling = None  # Also for policies pickled before the nonlinear option.
+    coupling_gain = 0.
 
-    def __init__(self, *args, basis, steps, **kwargs):
+    def __init__(self, *args, basis, steps, coupling=None, **kwargs):
         super().__init__(*args, **kwargs)
+        self.coupling = coupling
         self.intercepts = 1
         self.prior = self.posterior = self._prior(1)
         self.basis = self.C.new_tensor(basis)
@@ -226,6 +247,7 @@ class KoopmanPolicy(SharedFactorAnalysisPolicy):
     @property
     def encoder(self):
         # The dual of D, not the pseudoinverse of DQ. E.T @ C = I.
+        # With a coupling it applies to f(y).
         return torch.linalg.pinv(self.basis).T @ self.rotation
 
     def follow(self, source_order):
@@ -233,6 +255,24 @@ class KoopmanPolicy(SharedFactorAnalysisPolicy):
 
     def _regression_prior(self, count, online):
         return (self.posterior if online else self.prior), [0] * count
+
+    def _transformed(self, Y, U):
+        # Refit the coupling at the current decoder and noise posterior, then
+        # hand f(y) to the affine update. Both steps raise the same bound.
+        if self.coupling is None:
+            return Y
+        roots, posterior = U[:1], self.posterior  # The shared intercept's column holds sqrt(r).
+        features = roots * self.coupling.features((Y / roots).T).T
+        if self.steps:
+            noise = posterior.scale.diag()
+            self.coupling, self.coupling_gain = self.coupling.fitted(
+                Y - posterior.m_mean @ U, features, (1 + 2 / posterior.n0) / noise)
+        return Y + self.coupling.weights @ features
+
+    def kl(self):
+        # The coupling weights are a point estimate: their log prior enters the
+        # bound, and no uncertainty about them does.
+        return super().kl() if self.coupling is None else super().kl() + self.coupling.penalty
 
     def _fit_mean(self, base, precision, information, Y, U, latent_cov, mass):
         # Complete the square at the unrestricted solution, then profile the
@@ -250,7 +290,7 @@ class KoopmanPolicy(SharedFactorAnalysisPolicy):
         self.rotation, gain, solve = _minimize_rotation(objective, self.rotation, self.steps)
         # In ELBO units at the fixed state moments: the split/merge stopping rule
         # compares it with its score tolerance.
-        self.last_gain = ((base.n0 + mass) / 2 + 1) * gain
+        self.last_gain = ((base.n0 + mass) / 2 + 1) * gain + self.coupling_gain
         self.last_iterations, self.last_gradient = solve['iterations'], solve['gradient']
         self.updates += 1
         C = self.basis @ self.rotation

@@ -146,6 +146,7 @@ def with_fixed_observation_model(config: HDPGPCConfig, model, *,
     observation = replace(
         config.observation, scope='cluster', family='linear', C=None, Sigma=None,
         koopman_basis=None, koopman_steps=KOOPMAN_STEPS, koopman_freeze_rotation=False,
+        koopman_coupling=None,
         C_policy=MatrixPolicyConfig(mode='fixed', value=model.C.copy()),
         Sigma_policy=replace(sigma_policy, value=sigma),
         pca_grid=None, pca_mean=None, pca_variances=None,
@@ -221,6 +222,9 @@ def with_koopman_emission(config: HDPGPCConfig, initialization, *, steps=KOOPMAN
     The local linear operators use the same dynamics policies as dynamic MFA.
     Set freeze_rotation=True to keep the calibrated subspace and loading
     mean fixed while updating the intercept, noise and posterior uncertainty.
+    An initialization estimated with nonlinear=True adds a learned invertible
+    quadratic map of the observations before the affine emission (offline only).
+    freeze_rotation=True then also keeps that map at its calibration.
     """
     from ..emissions._koopman import KoopmanInitialization
     if not isinstance(initialization, KoopmanInitialization):
@@ -229,4 +233,6 @@ def with_koopman_emission(config: HDPGPCConfig, initialization, *, steps=KOOPMAN
                              mean_precision=mean_precision, loading_precision=loading_precision)
     return replace(base, observation=replace(base.observation, family='koopman',
                     koopman_basis=initialization.basis.copy(), koopman_steps=steps,
-                    koopman_freeze_rotation=freeze_rotation))
+                    koopman_freeze_rotation=freeze_rotation,
+                    koopman_coupling=(None if initialization.coupling is None
+                                      else initialization.coupling.state_dict())))

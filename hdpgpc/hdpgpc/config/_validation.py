@@ -137,7 +137,7 @@ def _affine_observation(c, policies):
     factor_analysis = obs.family == 'factor_analysis' or koopman
     boolean(obs.koopman_freeze_rotation, 'koopman_freeze_rotation')
     if not koopman and (obs.koopman_basis is not None or obs.koopman_steps != KOOPMAN_STEPS
-                        or obs.koopman_freeze_rotation):
+                        or obs.koopman_freeze_rotation or obs.koopman_coupling is not None):
         raise ValueError('Koopman settings require the koopman observation family')
     for name in ('factor_mean_precision', 'factor_loading_precision'):
         value = getattr(obs, name)
@@ -187,6 +187,11 @@ def _affine_observation(c, policies):
                 raise ValueError('Koopman requires a full-column-rank basis starting with the initial decoder')
             if policies['C'].mode != 'shared' or policies['Sigma'].mode != 'shared_diagonal':
                 raise ValueError('Koopman requires shared C and shared_diagonal Sigma')
+            if obs.koopman_coupling is not None:
+                from ..emissions._coupling import QuadraticCoupling
+                coupling = QuadraticCoupling.from_state_dict(obs.koopman_coupling)
+                if not np.array_equal(coupling.center, mean):
+                    raise ValueError('The Koopman coupling must be centred at the observation offset')
         if factor_analysis:
             family = (policies['C'].mode, policies['Sigma'].mode)
             if (family not in (('cluster', 'cluster_diagonal'), ('shared', 'shared_diagonal'))

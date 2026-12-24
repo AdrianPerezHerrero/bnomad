@@ -185,7 +185,7 @@ def run_image_sequence(sequence, args, run, *, title, segment, sequence_metadata
     if args.representation == 'koopman':
         decoder = _koopman.initialize(values, grid, args, dimension)
         indices = decoder.indices
-        representation_name = 'Affine Koopman'
+        representation_name = 'Nonlinear Koopman' if decoder.coupling else 'Affine Koopman'
         calibration_metadata = dict(initialization='whitened PCA')
         calibration_description = 'shared decoder updated inside inference'
     elif args.representation == 'mfa':

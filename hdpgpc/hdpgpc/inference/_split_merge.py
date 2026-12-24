@@ -113,7 +113,7 @@ def _proposal_features(state):
         if isinstance(model, AffineGaussianObservation):
             decoder = torch.tensor(model.C.copy(), dtype=data.dtype, device=data.device)
             offset = torch.tensor(model.offset.copy(), dtype=data.dtype, device=data.device)
-            data = (data - offset) @ torch.linalg.pinv(decoder).T
+            data = (model.to_affine(data) - offset) @ torch.linalg.pinv(decoder).T
         outputs.append(data)
     features = torch.cat(outputs, dim=1)
     features = features - features.mean(0)

@@ -273,6 +273,9 @@ class HDPGPC:
                     'C': _snapshot(owner.C), 'Sigma': _snapshot(owner.Sigma),
                     'offset': _snapshot(snapshot.offset), 'posterior': snapshot.state_dict(),
                     'encoder': _snapshot(owner.encoder), 'rotation': _snapshot(owner.rotation),
+                    # None for the affine emission. Otherwise the encoder and
+                    # decoder are affine in coupling.forward(y).
+                    'coupling': owner.coupling,
                     'updates': owner.updates, 'last_gain': owner.last_gain,
                     # Absent from policies pickled before the stationary update.
                     'last_iterations': getattr(owner, 'last_iterations', None),
