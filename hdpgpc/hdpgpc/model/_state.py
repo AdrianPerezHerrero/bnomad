@@ -76,6 +76,9 @@ class ModelState:
         self.proposal_family_weights = options['proposal_family_weights']
         self.transition_topology = config.hdp.transition_topology
         self.ordered_hdp_solver = config.inference.ordered_hdp_solver
+        self.persistence_gate = config.hdp.persistence_gate
+        self.gate_weight_scale = config.hdp.gate_weight_scale
+        self._gates = None
         self.hdp_concentrations = {target: getattr(config.hdp, field)
             for field, target in (('gamma', 'gamma'), ('trans_alpha', 'transAlpha'),
                                   ('start_alpha', 'startAlpha'), ('kappa', 'kappa'))

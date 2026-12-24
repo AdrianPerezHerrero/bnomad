@@ -42,8 +42,9 @@ class CharacterizationTests(unittest.TestCase):
             self.assertEqual([s["M"] for s in actual["steps"]], [1, 1, 2, 2])
             self.assertEqual([s["actual_state"] for s in actual["steps"]], [0, 0, 1, 1])
         if name.startswith("offline_"):
-            # LDS-KL/d changes this fixture's single-output dynamic split decision.
-            count = 1 if name == "offline_dynamic" else 2
+            # LDS-KL/d keeps the single-output dynamic case whole, and so does the HDP score
+            # for the multi-output and warped ones: six beats do not pay for a second state.
+            count = 2 if name == "offline_static" else 1
             self.assertEqual(actual["final"]["M"], count)
             self.assertEqual(actual["final"]["occupied_clusters"], [count] * actual["final"]["n_outputs"])
         if name.startswith("warper_"):

@@ -39,11 +39,40 @@ are installed.
 | `--deep-learning-rate` | 0.001 | Adam learning rate in both training phases |
 
 Use offline `split_merge`, one output, CPU, final scoring, conjugate batch
-updates, fixed identity C, and shared diagonal Sigma. All three clocks,
-constant input, soft or hard assignments, and ordered or ergodic topology
-use the native inference paths. D0 calibration uses the initial code means
+updates, fixed identity C, and shared diagonal Sigma. Constant input and
+soft or hard assignments use the native inference paths. The two cluster
+clocks and physical clock support ordered or ergodic topology. The
+[shared clock](shared_clock.md) requires ergodic topology and learned
+per-regime dynamics. D0 calibration uses the initial code means
 once. Neural fits currently exclude online and legacy inference, warping,
 prior screening and affine rotation controls.
+
+## Recurrence and the shared path
+
+Use a [persistence gate](persistence_gate.md) with an ergodic HMM, a
+nonsticky preset and either cluster clock or the shared clock. For example,
+
+```bash
+python examples/synthetic_lds_clustering.py --representation koopman \
+  --koopman-deep --components 3 --image-size 8 8 --segment-length 10 \
+  --dynamics-clock shared-clock --persistence-gate recurrent \
+  --hdp-preset max --exploration-steps 2 --iterations 3
+```
+
+With `shared-clock`, every frame has one state. The recurrent gate adds
+evidence from outgoing transitions to the smoother. Training the encoder
+uses the resulting state mean once per frame. The shared noise update
+uses encoder variances before the final pass. Scoring includes the variance
+correction once after smoothing, even when the gate updates the path again.
+
+With either cluster clock, the gate reads each regime's state moments and
+the network uses responsibility-weighted trajectories. Compare
+`--persistence-gate constant` at the same clock to isolate the effect of
+state-dependent switching. The default `none` disables the gate.
+
+The runners save `persistence_gates.npz` for gated fits and `shared_path.npz`
+for the shared clock. Check the gate diagnostics and the outer stopping reason
+separately in `results.json`.
 
 ## Python API
 

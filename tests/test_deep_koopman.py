@@ -119,6 +119,60 @@ class DeepKoopmanTests(unittest.TestCase):
         torch.testing.assert_close(deep.mean, initial, atol=0, rtol=0)
         self.assertEqual(deep.history, [])
 
+    def test_shared_path_with_persistence_and_deep_codes(self):
+        from hdpgpc.dynamics import _shared_state
+        from hdpgpc.emissions._deep_koopman import code_targets
+        for gate, hard in [('none', True), ('constant', False),
+                           ('recurrent', True), ('recurrent', False)]:
+            with self.subTest(gate=gate, hard=hard):
+                config, data = configured(clock='shared-clock', hard=hard)
+                config = section(config, hdp=dict(M=2, hdp_hyp='max', kappa=0.,
+                                                  persistence_gate=gate, gate_weight_scale=0.8),
+                                 inference=dict(n_explore_steps=0))
+                model = HDPGPC(HDPGPCConfig.from_yaml(config.to_yaml())).fit(data)
+                state, path = model._backend, model.shared_path_
+                codes = state.deep_koopman
+                self.assertEqual(state.M, 2)
+                self.assertTrue(any(step['accepted'] for step in codes.history))
+                target, mass = code_targets(state)
+                np.testing.assert_allclose(target, path['mean'], atol=1e-10)
+                np.testing.assert_allclose(mass, 1., atol=1e-10)
+                owner = state.observation_policies[0]
+                self.assertAlmostEqual(owner.posterior.n0 - owner.prior.n0, len(data))
+                torch.testing.assert_close(owner.code_variance, codes.variance)
+                potential = None
+                if gate != 'none':
+                    self.assertIn('gate', state._split_merge_parts)
+                    self.assertEqual(model.persistence_gates_['kind'], gate)
+                if gate == 'recurrent':
+                    gates, pair = state._gates, state.respPair_last
+                    potential = gates.path_potential(pair, gates.redraws(pair, state.trans_A))
+                again = _shared_state.smooth(state.gpmodels[0], codes.mean, state.resp_last,
+                                             gate_potential=potential)
+                np.testing.assert_allclose(again.means, path['mean'], atol=1e-6)
+                for k, gp in enumerate(state.gpmodels[0]):
+                    # The gate's final smoothing pass replaces the point scores.
+                    # The variational code correction must survive exactly once.
+                    point = _shared_state.observation_scores(gp, codes.mean)
+                    tau = torch.tensor(gp.fixed_observation_model.expected_precision)
+                    torch.testing.assert_close(state.q_last[:, k, 0],
+                                               point - .5 * (codes.variance @ tau))
+                    torch.testing.assert_close(state.q_lat_last[:, k, 0], _shared_state.latent_scores(gp))
+                self.assertEqual(model.predictive(0).mean.shape, (6, 1))
+
+    def test_recurrent_deep_cluster_clocks_and_invalid_combinations(self):
+        for clock in ('cluster-clock', 'cluster-clock-jump', 'physical-clock'):
+            cfg, data = configured(clock=clock, rounds=1)
+            gate = dict(persistence_gate='recurrent', kappa=0., hdp_hyp='max')
+            if clock == 'physical-clock':
+                with self.assertRaisesRegex(ValueError, 'physical-clock'):
+                    section(cfg, hdp=gate)
+                continue
+            model = HDPGPC(section(cfg, hdp=gate)).fit(data)
+            self.assertIsNone(model.shared_path_)
+            self.assertEqual(model.persistence_gates_['weights'].shape[1], 2)
+            self.assertEqual(len(model.observation_parameters_['history']), 1)
+
     def test_image_recipes_and_invalid_options(self):
         from hdpgpc.experiments import _image_sequences, calms21, cas_colon
         grid = np.arange(6)[:, None]

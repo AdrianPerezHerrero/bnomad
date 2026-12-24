@@ -96,6 +96,10 @@ class OfflineInference(InferenceEngine):
         """Run the existing classify_batch schedule on the bound owner."""
         if getattr(self._model, 'transition_topology', 'ergodic') != 'ergodic':
             raise ValueError('Ordered topology does not support the legacy classify_batch utility')
+        if getattr(self._model, 'persistence_gate', 'none') != 'none':
+            raise ValueError('persistence_gate does not support the legacy classify_batch utility')
+        if getattr(self._model, 'dynamics_clock', None) == 'shared-clock':
+            raise ValueError('shared-clock does not support the legacy classify_batch utility')
         from . import _offline
 
         return _offline.classify_batch(self._model, x_trains, y_trains, learning, it_limit, warp)
@@ -104,6 +108,10 @@ class OfflineInference(InferenceEngine):
         """Run the existing fit_labels schedule on the bound owner."""
         if getattr(self._model, 'transition_topology', 'ergodic') != 'ergodic':
             raise ValueError('Ordered topology does not support the legacy fit_labels utility')
+        if getattr(self._model, 'persistence_gate', 'none') != 'none':
+            raise ValueError('persistence_gate does not support the legacy fit_labels utility')
+        if getattr(self._model, 'dynamics_clock', None) == 'shared-clock':
+            raise ValueError('shared-clock does not support the legacy fit_labels utility')
         from . import _offline
 
         return _offline.fit_labels(self._model, x_trains, y_trains, labels, M, warp)

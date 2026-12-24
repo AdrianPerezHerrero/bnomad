@@ -158,6 +158,12 @@ class CodeNetwork(nn.Module):
 
 def code_targets(state):
     """Sum r_tk E[z_tk] and r_tk over the same retained observations as the LDS."""
+    from ..dynamics import _shared_state
+    if _shared_state.enabled(state):
+        # The gate-conditioned path is common to all labels. Use each frame
+        # once, even when small soft responsibilities are pruned from views.
+        means = torch.as_tensor(state.gpmodels[0][0]._shared_path.means)
+        return means, means.new_ones((len(means), 1))
     target = torch.zeros_like(state.deep_koopman.mean)
     mass = target.new_zeros((len(target), 1))
     for k, gp in enumerate(state.gpmodels[0]):

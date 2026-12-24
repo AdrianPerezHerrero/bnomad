@@ -6,7 +6,7 @@ Physical-clock updates use the sampling trajectory, including unobserved ticks.
 
 import numpy as np
 import torch
-from . import _bouts, _clock
+from . import _bouts, _clock, _shared_state
 from ._learning import lag_covariance
 from ._distributions import matrix_normal_inv_wishart, inv_wishart
 
@@ -356,6 +356,8 @@ def _retained_statistics(self, first, stop, *, resp=None, allow_warped=False, st
     Observation i corresponds to filtered state i+1. Filtered state zero is
     the prior. A transition belongs to the window only if both ends do.
     """
+    if _shared_state.enabled(self):
+        return _shared_state.statistics(self, first, stop, resp=resp)
     obs_y, obs_x, obs_roots = [], [], []
     trans_y, trans_x, trans_roots = [], [], []
     reference = self.cov_f_sm[0]
@@ -722,6 +724,8 @@ def refresh_affine_trajectory(emission):
     Replay exactly the retained measurements, including their original weights
     and tick indices. Never reapply the observations to a parameter posterior.
     """
+    if _shared_state.enabled(emission):
+        return  # one path spans all clusters; its owner smooths it after this update
     physical = _clock.enabled(emission)
     if physical:
         state = _clock.trajectory(emission)
