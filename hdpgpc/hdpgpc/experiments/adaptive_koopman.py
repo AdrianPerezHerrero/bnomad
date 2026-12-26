@@ -57,7 +57,7 @@ def record_arguments(args, record, arm, count):
             for key in ('deep_beta_features', 'deep_beta_mass', 'deep_slab_scale'):
                 delattr(opts, key)
         else:
-            # Weight starts only apply to the MLP. The other codes start from PCA.
+            # Weight starts only apply to the MLP. The other codes always start from PCA.
             for key in ('deep_initialization', 'deep_init_seed'):
                 vars(opts).pop(key, None)
             if arm == 'linear-code':

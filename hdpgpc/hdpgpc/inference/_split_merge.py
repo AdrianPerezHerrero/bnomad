@@ -610,28 +610,35 @@ def _refresh_codes(best, path_cache):
     neural = best.deep_koopman.advance(best)
     if neural is None:
         return best
-    candidate = copy(best)
-    candidate.deep_koopman = neural
-    if not neural.history[-1]['accepted']:
-        return candidate
-    candidate.y = candidate._split_merge_y = neural.mean[..., None]
-    candidate.compute_snr_ini(candidate.y)
-    # Refit the retained partition from the original priors. Proposal scores,
-    # trajectories and geometry must all refer to the current representation.
-    candidate = _stage(candidate, best.resp_last, best.respPair_last,
-                       range(best.M), force=True, path_cache=path_cache)
-    # A gain at fixed state moments need not survive the approximate LDS refit.
-    # Compare like partitions on the untempered estimate with common MC draws.
-    gain = float(candidate.elbo_last - best.elbo_last)
-    neural.history[-1]['refit_gain'] = gain
-    if gain < 0:
-        neural.history[-1]['accepted'] = False
-        retained = copy(best)
-        retained.deep_koopman = copy(best.deep_koopman)
-        retained.deep_koopman.history = neural.history
-        return retained
-    _proposal_search.initialize(candidate, candidate._split_merge_y)
-    return candidate
+    record = neural.history[-1]
+    if record['accepted']:
+        candidate = copy(best)
+        candidate.deep_koopman = neural
+        candidate.y = candidate._split_merge_y = neural.mean[..., None]
+        candidate.compute_snr_ini(candidate.y)
+        try:
+            # Refit the retained partition from the original priors. Proposal scores,
+            # trajectories and geometry must all refer to the current representation.
+            candidate = _stage(candidate, best.resp_last, best.respPair_last,
+                               range(best.M), force=True, path_cache=path_cache)
+            # A gain at fixed state moments need not survive the approximate LDS refit.
+            # Compare like partitions on the untempered estimate with common MC draws.
+            gain = float(candidate.elbo_last - best.elbo_last)
+            if not math.isfinite(gain):
+                raise FloatingPointError('Nonfinite refit gain')
+        except (torch.linalg.LinAlgError, FloatingPointError) as error:
+            record.update(refit_gain=None, error=str(error))
+        else:
+            record['refit_gain'] = gain
+            if gain >= 0:
+                _proposal_search.initialize(candidate, candidate._split_merge_y)
+                return candidate
+        record['accepted'] = False
+    if best.verbose and 'error' in record:
+        print(f'Neural update rejected: {record["error"]}', flush=True)
+    retained = copy(best)
+    retained.deep_koopman = best.deep_koopman.with_history(neural.history)
+    return retained
 
 
 def _merge_features(state):

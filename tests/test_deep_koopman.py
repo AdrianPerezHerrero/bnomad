@@ -2,7 +2,9 @@
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import json
 import unittest
+from unittest import mock
 
 import numpy as np
 import torch
@@ -14,10 +16,12 @@ from hdpgpc.experiments import _koopman
 from test_schedule_compatibility import recipe, section, switching
 
 
-def configured(*, hard=True, clock='cluster-clock', steps=3, rounds=2):
+def configured(*, hard=True, clock='cluster-clock', steps=3, rounds=2, initialization='random', learning_rate=.001):
+    # An undertrained random network leaves room for accepted updates on this tiny series.
     x = switching()
     init = deep_koopman_observation(np.arange(6), components=2, epochs=20,
-                                    steps=steps, rounds=rounds, random_state=7)
+                                    steps=steps, rounds=rounds, random_state=7,
+                                    initialization=initialization, learning_rate=learning_rate)
     base = recipe('split_merge', x, hard)
     config = with_deep_koopman_emission(base, init)
     return section(config, alignment=dict(policy='none'), dynamics=dict(clock=clock, constant_input=True),
@@ -40,12 +44,50 @@ class DeepKoopmanTests(unittest.TestCase):
             torch.testing.assert_close(net.decode(mean), x @ axes.T @ axes)
             torch.testing.assert_close(variance.log(), torch.full_like(mean, -4.))
             self.assertTrue(all(p.requires_grad for p in net.parameters()))
+            # Identical units receive identical gradients and never separate.
+            for layer in (net.encoder[0], net.encoder[2], net.decoder[0], net.decoder[2]):
+                self.assertEqual(len(torch.unique(layer.weight.detach().round(decimals=10), dim=0)),
+                                 layer.out_features)
 
-    def test_weight_seed_is_independent_and_default_recipe_is_unchanged(self):
+    def test_pca_start_rejects_unsupported_components(self):
+        from hdpgpc.emissions._deep_koopman import DeepKoopman
+        rng = np.random.default_rng(3)
+        flat = np.full((40, 6), .1)
+        flat[:, :2] = rng.normal(size=(40, 2))
+        full = rng.normal(size=(40, 6))
+        def fit(values, components, **kwargs):
+            init = deep_koopman_observation(np.arange(6), components=components, epochs=1, **kwargs)
+            return DeepKoopman(values[..., None], components, init.options)
+        fit(flat, 2)
+        fit(full, 6)
+        # Constant channels and centred rows both leave fewer directions than columns.
+        for values, components, options in ((flat, 3, {}), (full, 4, dict(max_samples=4))):
+            with self.assertRaisesRegex(ValueError, f'support {components - 1} PCA components'):
+                fit(values, components, **options)
+            fit(values, components, initialization='random', **options)
+
+    def test_pca_is_the_default_and_saved_recipes_keep_their_start(self):
+        from hdpgpc.emissions._deep_koopman import DeepKoopman
+        def options(**kwargs):
+            return deep_koopman_observation(np.arange(6), components=2, epochs=3, **kwargs).options
+        default = options()
+        self.assertEqual(default['initialization'], 'pca')
+        # Recipes written before the default changed carry no start.
+        saved = {key: value for key, value in default.items() if key != 'initialization'}
+        self.assertEqual(set(saved), set(options(initialization='random')))
+        means = [DeepKoopman(switching(), 2, recipe).mean
+                 for recipe in (saved, options(initialization='random'), default)]
+        self.assertTrue(torch.equal(means[0], means[1]))
+        self.assertFalse(torch.equal(means[0], means[2]))
+        with self.assertRaisesRegex(ValueError, "initialization='random'"):
+            options(init_seed=3)
+
+    def test_weight_seed_is_independent(self):
         from hdpgpc.emissions._deep_koopman import DeepKoopman
         data = switching()
         def options(**kwargs):
-            return deep_koopman_observation(np.arange(6), components=2, epochs=3, **kwargs).options
+            return deep_koopman_observation(np.arange(6), components=2, epochs=3,
+                                            **{'initialization': 'random', **kwargs}).options
         original = options(random_state=7)
         self.assertNotIn('initialization', original)
         self.assertNotIn('init_seed', original)
@@ -65,15 +107,16 @@ class DeepKoopmanTests(unittest.TestCase):
             options(initialization='other')
 
     def test_pca_initialization_replay_and_config(self):
-        config, data = configured(clock='shared-clock')
-        opts = dict(config.observation.deep_koopman, initialization='pca')
-        config = section(config, observation=dict(deep_koopman=opts))
+        config, data = configured(clock='shared-clock', initialization='pca', learning_rate=1e-4)
         restored = HDPGPCConfig.from_yaml(config.to_yaml())
+        self.assertEqual(restored.observation.deep_koopman['initialization'], 'pca')
         first, second = [HDPGPC(c).fit(data) for c in (config, restored)]
         np.testing.assert_array_equal(first.labels_, second.labels_)
         np.testing.assert_array_equal(first.observation_parameters_['codes'],
                                       second.observation_parameters_['codes'])
-        self.assertEqual(len(first.observation_parameters_['history']), 2)
+        history = first.observation_parameters_['history']
+        self.assertEqual(len(history), 2)
+        self.assertTrue(any(row['accepted'] for row in history))
 
     def test_pretraining_seed_controls_calibration_but_leaves_em_draws_independent(self):
         from hdpgpc.emissions._deep_koopman import DeepKoopman
@@ -91,6 +134,51 @@ class DeepKoopmanTests(unittest.TestCase):
             deep_koopman_observation(np.arange(6), components=2, pretrain_seed=2**32)
         with self.assertRaisesRegex(ValueError, 'PCA initialization'):
             deep_koopman_observation(np.arange(2), components=3, initialization='pca')
+
+    def test_numerical_failure_in_neural_update_keeps_the_retained_fit(self):
+        from hdpgpc.emissions._deep_koopman import DeepKoopman
+        from hdpgpc.inference import _split_merge
+        stage, evaluate, update = _split_merge._stage, DeepKoopman._refresh, _split_merge._refresh_codes
+
+        def raising(error):
+            def fault(*args, **kwargs):
+                raise error('injected')
+            return fault
+
+        def nonfinite_refit(*args, **kwargs):
+            state = stage(*args, **kwargs)
+            state.elbo_last = state.elbo_last * float('nan')
+            return state
+
+        def nonfinite_codes(network):
+            evaluate(network)
+            network.mean = network.mean * float('nan')
+
+        faults = [(_split_merge, '_stage', raising(torch.linalg.LinAlgError)),
+                  (_split_merge, '_stage', raising(FloatingPointError)),
+                  (_split_merge, '_stage', nonfinite_refit),
+                  (DeepKoopman, '_refresh', raising(FloatingPointError)),
+                  (DeepKoopman, '_refresh', nonfinite_codes)]
+        for clock in ('cluster-clock', 'shared-clock'):
+            frozen = HDPGPC(configured(clock=clock, steps=0)[0]).fit(switching())
+            config, data = configured(clock=clock)
+            for owner, name, fault in faults:
+                # Only the neural update fails. Proposals and their refits stay intact.
+                def failing(*args):
+                    with mock.patch.object(owner, name, fault):
+                        return update(*args)
+                with self.subTest(clock=clock, fault=f'{name} {fault.__qualname__}'):
+                    with mock.patch.object(_split_merge, '_refresh_codes', failing):
+                        model = HDPGPC(config).fit(data)
+                    result, expected = model.observation_parameters_, frozen.observation_parameters_
+                    np.testing.assert_array_equal(model.labels_, frozen.labels_)
+                    for key in ('codes', 'code_variance', 'Sigma'):
+                        np.testing.assert_array_equal(result[key], expected[key])
+                    self.assertEqual(float(model._backend.elbo_last), float(frozen._backend.elbo_last))
+                    # A failed attempt still spends its round, and the record can be saved.
+                    self.assertEqual(len(result['history']), 2)
+                    self.assertTrue(all(row['error'] and not row['accepted'] for row in result['history']))
+                    json.dumps(result['history'], allow_nan=False)
 
     def test_code_posterior_variance_enters_sigma_and_every_score_once(self):
         cfg, data = configured(steps=0)
@@ -155,7 +243,9 @@ class DeepKoopmanTests(unittest.TestCase):
         self.assertFalse(np.array_equal(params['codes'], frozen.observation_parameters_['codes']))
         from hdpgpc.emissions._deep_koopman import CodeNetwork
         with TemporaryDirectory() as output:
-            _koopman.save_fit(fit, data, Path(output), {})
+            metadata = {}
+            _koopman.save_fit(fit, data, Path(output), metadata)
+            self.assertEqual(metadata['deep_initialization'], 'random')
             with np.load(Path(output) / 'koopman.npz', allow_pickle=False) as archive:
                 net = CodeNetwork(6, 2)
                 net.load_state_dict({k[8:]: torch.tensor(archive[k])
@@ -250,13 +340,18 @@ class DeepKoopmanTests(unittest.TestCase):
             config.validate(for_build=True)
             self.assertEqual(config.observation.deep_koopman['epochs'], 12)
             np.testing.assert_allclose(config.observation.Sigma_policy.value, .25 * np.eye(2))
-            for flag, value, key, expected in [('--deep-init-seed', '3', 'init_seed', 3),
-                                                ('--deep-pretrain-seed', '4', 'pretrain_seed', 4),
-                                                ('--deep-initialization', 'pca', 'initialization', 'pca')]:
+            self.assertEqual(config.observation.deep_koopman['initialization'], 'pca')
+            def parse(*flags):
                 args = module.build_parser(representation='koopman').parse_args(
-                    ['--components', '2', '--koopman-deep', flag, value])
+                    ['--components', '2', '--koopman-deep', *flags])
                 _image_sequences._validate(args)
-                self.assertEqual(_koopman.initialize(switching(), grid, args, 2).options[key], expected)
+                return _koopman.initialize(switching(), grid, args, 2).options
+            self.assertEqual(parse('--deep-pretrain-seed', '4')['pretrain_seed'], 4)
+            weights = parse('--deep-initialization', 'random', '--deep-init-seed', '3')
+            self.assertEqual(weights['init_seed'], 3)
+            self.assertNotIn('initialization', weights)
+            with self.assertRaisesRegex(ValueError, '--deep-initialization random'):
+                parse('--deep-init-seed', '3')
         with self.assertRaises(ValueError):
             configured(steps=-1)
         config, data = configured()

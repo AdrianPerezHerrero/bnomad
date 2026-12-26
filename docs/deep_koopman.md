@@ -5,9 +5,10 @@ split/merge inference. It shares one representation across regimes. The
 [affine Koopman model](koopman_autoencoder.md) remains the default.
 
 The nonlinear part comes in two versions. The MLP on this page is the default,
-with random or [PCA initialization](#controlling-initialization). The
+with [PCA or random initial weights](#controlling-initialization). The
 [adaptive Koopman extension](adaptive_koopman.md) replaces it with a
-Beta–Bernoulli prior over nonlinear features. Both support an optional
+Beta–Bernoulli prior over nonlinear features and always starts from PCA. Both
+use the same inference and failure handling, and support an optional
 [tempered search](adaptive_koopman.md#optional-tempered-search).
 
 ## Run a paired experiment
@@ -43,9 +44,9 @@ are installed.
 | `--deep-rounds` | 10 | Maximum attempted neural updates, subject to normal inference stopping |
 | `--deep-samples` | 2 | Reparameterized samples per row for the reconstruction expectation |
 | `--deep-learning-rate` | 0.001 | Adam learning rate in both training phases |
-| `--deep-initialization` | `random` | MLP only. Choose `pca` for initial weights derived from the calibration data |
+| `--deep-initialization` | `pca` | MLP only. Start from a principal component projection, or choose `random` weights |
 | `--deep-pretrain-seed` | `--seed` | Select calibration rows, initialize random weights or feature directions and shuffle pretraining batches |
-| `--deep-init-seed` | Pretraining seed | MLP only. Override only the initial random weights |
+| `--deep-init-seed` | Pretraining seed | MLP only. Override only the initial weights of `--deep-initialization random` |
 
 Use offline `split_merge`, one output, CPU, final scoring, conjugate batch
 updates, fixed identity C, and shared diagonal Sigma. Constant input and
@@ -59,11 +60,12 @@ prior screening and affine rotation controls.
 ## Controlling initialization
 
 The Python equivalents on `deep_koopman_observation` are `initialization`,
-`pretrain_seed` and `init_seed`. Existing recipes use `random_state` for all
-three stochastic stages. The experiment runners pass `--seed` as
+`pretrain_seed` and `init_seed`. Without the two seeds, `random_state` controls
+every stochastic stage. The experiment runners pass `--seed` as
 `random_state` and also seed the numerical backend.
 
-To isolate the effect of initial weights, hold `--seed 42` fixed and vary
+To isolate the effect of random initial weights, add
+`--deep-initialization random`, hold `--seed 42` fixed and vary
 `--deep-init-seed`. To start with the same pretrained network across runs
 on identical inputs, use `--deep-pretrain-seed 42` and vary `--seed`.
 Neural update batches and Monte Carlo draws still use `--seed`. For an
@@ -71,15 +73,23 @@ end-to-end robustness study, vary the pretraining seed as well. A fixed
 pretraining seed can reproduce a poor representation just as reliably as
 a good one.
 
-With `--deep-initialization pca`, the initial encoder and decoder implement a
-principal component projection and reconstruction of the standardized
-calibration rows. This works because SiLU(x) − SiLU(−x) = x. Paired hidden
-units carry the positive and negative inputs. All layers are then trained
-on the original observations using the usual loss. This option requires
-at least as many calibration rows and input features as code dimensions.
-It is incompatible with `--deep-init-seed`. Row selection and batch order
-still depend on the pretraining seed. Near-tied singular values can yield
-different bases across machines.
+By default the initial encoder and decoder implement a principal component
+projection and reconstruction of the standardized calibration rows. This works
+because SiLU(x) − SiLU(−x) = x. Paired hidden units carry the positive and
+negative inputs. All layers are then trained on the original observations using
+the usual loss. Row selection and batch order still depend on the pretraining
+seed. Near-tied singular values can yield different bases across machines.
+
+This start needs as many independent directions in the calibration rows as code
+dimensions. Few rows, constant channels or exact copies of other channels reduce
+that number, and the fit then stops with an error that reports it. Lower
+`--components` or use `--deep-initialization random`, which has no such limit.
+`--deep-init-seed` also requires the random start.
+
+Random weights were the default before PCA. Saved configurations keep the start
+they were created with. Rerunning an old command needs
+`--deep-initialization random` to reproduce its weights. `results.json` records
+the start of each run as `deep_initialization`.
 
 ## Recurrence and the shared path
 
@@ -143,9 +153,9 @@ y_t \mid a_t \sim \mathcal N(g_\theta(a_t),R).
 $$
 
 The encoder has two SiLU hidden layers of widths 2h and h followed by mean
-and log-variance heads. By default h is the larger of 16 and the code dimension.
-For PCA initialization h is the larger of 16 and twice the code dimension,
-so experiments above eight components also change hidden width.
+and log-variance heads. By default h is the larger of 16 and twice the code
+dimension. With random initialization h is the larger of 16 and the code
+dimension, so the two starts also differ in hidden width above eight components.
 The decoder reverses the hidden widths. Pretraining
 standardizes the input and minimizes reconstruction error. The initial code
 means are standardized per coordinate with an inverse scaling inside the
@@ -170,8 +180,9 @@ One proposal round shares frozen codes and a cached reconstruction plus
 entropy term. After the winning partition is chosen, a neural trial uses
 minibatches of up to 256 rows. Paired checks use common random draws over
 the full sequence. A positive neural gain triggers a refit on the retained
-partition. If the untempered score estimate falls, the previous state is
-retained. A changed representation refreshes proposal features and clears
+partition. If the untempered score estimate falls, or either step fails
+numerically, the previous state is retained and the attempt still counts
+towards the maximum number of rounds. A changed representation refreshes proposal features and clears
 the previous partition cycle cache. Neither this stochastic estimate nor
 the optional dimension-tempered selection criterion guarantees monotonic
 improvement of the true evidence.
@@ -181,7 +192,8 @@ improvement of the true evidence.
 `koopman.npz` contains code means, diagonal code variances, identity C,
 posterior mean Sigma, deterministic reconstructions at the code means and
 the network parameters and buffers with a `network_` prefix. The metadata
-in `results.json` includes attempted gains and acceptance decisions.
+in `results.json` includes attempted gains, acceptance decisions and the message
+of any numerical failure.
 `latent_trajectories.npz` contains the separate smoothed LDS states.
 The LDS matrices act in code coordinates. Image galleries decode state and
 forecast means into pixels. The public `predictive()` method estimates raw

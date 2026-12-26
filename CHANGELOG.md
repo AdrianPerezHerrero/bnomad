@@ -3,8 +3,13 @@
 - Added optional [Deep Koopman](docs/deep_koopman.md) for offline split/merge
   fits. The encoder learns Gaussian codes from the smoothed state trajectories.
   Use `--koopman-deep` to enable it and `--deep-steps 0` for the frozen control.
-  `--deep-initialization pca` starts the MLP at a PCA reconstruction, and
-  `--deep-pretrain-seed` and `--deep-init-seed` separate its random stages.
+- Deep Koopman networks now start from a principal component projection of the
+  calibration rows. Use `--deep-initialization random` to reproduce earlier
+  commands. Saved configurations keep their original start. Requests for more
+  components than the calibration rows support stop with an error, and
+  `--deep-init-seed` requires the random start.
+- A numerical failure in a Deep Koopman neural update now rejects that update
+  and keeps the current fit instead of ending inference.
 - Added an [adaptive Koopman emission](docs/adaptive_koopman.md) as an alternative
   to the MLP. A Beta–Bernoulli prior selects nonlinear features on top of a PCA
   decoder. Use `--deep-beta-features` with `--koopman-deep`, or `beta_features` in

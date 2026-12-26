@@ -173,9 +173,41 @@ class AdaptiveKoopmanTests(unittest.TestCase):
             np.testing.assert_array_equal(a.indices, other.indices)
             torch.testing.assert_close(a.net.direction, other.net.direction, atol=0, rtol=0)
         self.assertNotEqual(a.local_score, b.local_score)
-        for kw in (dict(initialization='pca'), dict(init_seed=3)):
-            with self.assertRaisesRegex(ValueError, 'MLP weights'):
+        # PCA is the only start, so naming it does not change the recipe.
+        self.assertEqual(set(options(initialization='pca')), set(options()))
+        for kw in (dict(initialization='random'), dict(init_seed=3)):
+            with self.assertRaisesRegex(ValueError, 'always starts from PCA'):
                 options(**kw)
+
+    def test_numerical_failure_in_update_keeps_the_retained_fit(self):
+        from hdpgpc.emissions._beta_koopman import AdaptiveCodeNetwork
+        from hdpgpc.emissions._deep_koopman import DeepKoopman
+        update = AdaptiveCodeNetwork.update_posterior
+
+        def nonfinite(net, batches):
+            update(net, batches)
+            net.posterior.mean.mul_(float('nan'))
+
+        def raising(net, batches):
+            raise FloatingPointError('injected')
+
+        frozen = HDPGPC(adaptive(steps=0)[0]).fit(switching(n=36))
+        config, data = adaptive()
+        advance = DeepKoopman.advance
+        for fault in (nonfinite, raising):
+            # Only the update of an existing fit fails. The initial calibration stays intact.
+            def failing(codes, state):
+                with patch.object(AdaptiveCodeNetwork, 'update_posterior', fault):
+                    return advance(codes, state)
+            with self.subTest(fault=fault.__name__), patch.object(DeepKoopman, 'advance', failing):
+                model = HDPGPC(config).fit(data)
+            result, expected = model.observation_parameters_, frozen.observation_parameters_
+            np.testing.assert_array_equal(model.labels_, frozen.labels_)
+            np.testing.assert_array_equal(result['codes'], expected['codes'])
+            np.testing.assert_array_equal(result['network']['posterior.mean'],
+                                          expected['network']['posterior.mean'])
+            self.assertTrue(result['history'])
+            self.assertTrue(all(row['error'] and not row['accepted'] for row in result['history']))
 
     def test_affine_and_nonlinear_calibration(self):
         from hdpgpc.emissions._deep_koopman import DeepKoopman
@@ -203,8 +235,10 @@ class AdaptiveKoopmanTests(unittest.TestCase):
         self.assertEqual(init.options['slab_scale'], .4)
         with self.assertRaisesRegex(ValueError, 'require --deep-beta-features'):
             _koopman.validate(parser.parse_args(['--koopman-deep', '--deep-beta-mass', '2']))
-        for flags in (['--deep-initialization', 'pca'], ['--deep-init-seed', '3']):
-            with self.assertRaisesRegex(ValueError, 'MLP weights'):
+        _koopman.validate(parser.parse_args(['--koopman-deep', '--deep-beta-features', '12',
+                                             '--deep-initialization', 'pca']))
+        for flags in (['--deep-initialization', 'random'], ['--deep-init-seed', '3']):
+            with self.assertRaisesRegex(ValueError, 'always starts from PCA'):
                 _koopman.validate(parser.parse_args(['--koopman-deep', '--deep-beta-features', '12', *flags]))
 
 
@@ -270,13 +304,15 @@ class AdaptiveRunnerTests(unittest.TestCase):
                 self.assertEqual(options.get('beta_features'), expected)
 
     def test_weight_start_only_reaches_the_mlp_arm(self):
-        for flags, key, value in [(['--deep-initialization', 'pca'], 'initialization', 'pca'),
-                                  (['--deep-init-seed', '3'], 'init_seed', 3)]:
+        # MLP recipes with random weights carry no 'initialization' entry.
+        for flags, expected in [([], dict(initialization='pca')),
+                                (['--deep-initialization', 'random', '--deep-init-seed', '3'], dict(init_seed=3))]:
             args = self.options(*flags, '--deep-pretrain-seed', '9')
             for arm in self.runner.ARMS[1:]:
                 options = self.config(args, 'worm1', arm).observation.deep_koopman
                 self.assertEqual(options['pretrain_seed'], 9)
-                self.assertEqual(options.get(key), value if arm == 'deep' else None)
+                self.assertEqual({k: options[k] for k in ('initialization', 'init_seed') if k in options},
+                                 expected if arm == 'deep' else {})
             self.assertIsNone(self.config(args, 'worm1', 'affine').observation.deep_koopman)
 
     def test_joint_adaptive_gate_path_and_tempered_assignments(self):

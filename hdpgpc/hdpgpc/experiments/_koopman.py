@@ -6,6 +6,7 @@ import numpy as np
 from .._defaults import KOOPMAN_STEPS
 from ..config import with_koopman_emission
 from ..emissions import estimate_koopman_observation
+from ..emissions._deep_koopman import weight_start
 
 
 def add_arguments(parser, *, select_deep=True):
@@ -20,12 +21,13 @@ def add_arguments(parser, *, select_deep=True):
                             help='Use a variational neural code with identity C (offline split_merge).')
     parser.add_argument('--deep-epochs', type=int, default=SUPPRESS, help='Reconstruction pretraining epochs (100).')
     parser.add_argument('--deep-initialization', choices=('random', 'pca'), default=SUPPRESS,
-                        help='Initial MLP weights before pretraining (default random).')
+                        help='Initial MLP weights before pretraining (default pca).')
     parser.add_argument('--deep-pretrain-seed', type=int, default=SUPPRESS,
-                        help='Seed calibration rows, initial weights or ridges, and pretraining order '
+                        help='Seed calibration rows, random weights or feature directions, and pretraining order '
                              '(default: --seed).')
     parser.add_argument('--deep-init-seed', type=int, default=SUPPRESS,
-                        help='Override only the initial random MLP weights (default: --deep-pretrain-seed).')
+                        help='Override only the initial MLP weights of --deep-initialization random '
+                             '(default: --deep-pretrain-seed).')
     parser.add_argument('--deep-steps', type=int, default=SUPPRESS,
                         help='Neural gradient steps per retained partition (5). Zero freezes the network.')
     parser.add_argument('--deep-rounds', type=int, default=SUPPRESS, help='Maximum neural update rounds (10).')
@@ -46,11 +48,11 @@ def validate(args):
                 hasattr(args, 'deep_beta_mass') or hasattr(args, 'deep_slab_scale')):
             raise ValueError('Adaptive prior options require --deep-beta-features')
         if hasattr(args, 'deep_beta_features') and (
-                hasattr(args, 'deep_initialization') or hasattr(args, 'deep_init_seed')):
-            raise ValueError('--deep-initialization and --deep-init-seed set MLP weights. '
-                             'Use --deep-pretrain-seed with --deep-beta-features')
-        if hasattr(args, 'deep_init_seed') and getattr(args, 'deep_initialization', 'random') != 'random':
-            raise ValueError('--deep-init-seed only applies to random initialization')
+                getattr(args, 'deep_initialization', 'pca') != 'pca' or hasattr(args, 'deep_init_seed')):
+            raise ValueError('--deep-beta-features always starts from PCA. --deep-initialization random '
+                             'and --deep-init-seed only apply to the MLP')
+        if hasattr(args, 'deep_init_seed') and getattr(args, 'deep_initialization', None) != 'random':
+            raise ValueError('--deep-init-seed requires --deep-initialization random')
         for key in ('deep_init_seed', 'deep_pretrain_seed'):
             if not 0 <= getattr(args, key, 0) < 2**32:
                 raise ValueError(f"--{key.replace('_', '-')} must be in [0, 2**32)")
@@ -113,6 +115,7 @@ def save_fit(model, values, directory, metadata):
         r2 = float(1 - np.sum((y - reconstruction)**2) / total) if total > 0 else None
         updates = sum(row['accepted'] for row in neural.history)
         metadata.update(koopman_deep=True, koopman_updates=updates, neural_history=neural.history,
+                        deep_initialization=weight_start(neural.options),
                         calibration_fit_rows=neural.indices.tolist(), reconstruction_r2_in_sample=r2,
                         decoder_is_fixed=neural.options['steps'] == 0,
                         reconstruction_entropy_mc=neural.local_score)
