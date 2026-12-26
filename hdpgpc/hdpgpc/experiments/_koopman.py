@@ -18,6 +18,12 @@ def add_arguments(parser):
     parser.add_argument('--koopman-deep', action='store_true', default=SUPPRESS,
                         help='Use a variational neural code with identity C (offline split_merge).')
     parser.add_argument('--deep-epochs', type=int, default=SUPPRESS, help='Reconstruction pretraining epochs (100).')
+    parser.add_argument('--deep-initialization', choices=('random', 'pca'), default=SUPPRESS,
+                        help='Initial neural weights before pretraining (default random).')
+    parser.add_argument('--deep-pretrain-seed', type=int, default=SUPPRESS,
+                        help='Seed calibration rows, initial weights and pretraining order (default: --seed).')
+    parser.add_argument('--deep-init-seed', type=int, default=SUPPRESS,
+                        help='Override only the initial random weights (default: --deep-pretrain-seed).')
     parser.add_argument('--deep-steps', type=int, default=SUPPRESS,
                         help='Neural gradient steps per retained partition (5). Zero freezes the network.')
     parser.add_argument('--deep-rounds', type=int, default=SUPPRESS, help='Maximum neural update rounds (10).')
@@ -27,6 +33,11 @@ def add_arguments(parser):
 
 def validate(args):
     if getattr(args, 'koopman_deep', False):
+        if hasattr(args, 'deep_init_seed') and getattr(args, 'deep_initialization', 'random') != 'random':
+            raise ValueError('--deep-init-seed only applies to random initialization')
+        for key in ('deep_init_seed', 'deep_pretrain_seed'):
+            if not 0 <= getattr(args, key, 0) < 2**32:
+                raise ValueError(f"--{key.replace('_', '-')} must be in [0, 2**32)")
         if (args.schedule != 'offline' or args.offline_strategy != 'split_merge'
                 or args.lds_update not in (None, 'conjugate_batch')):
             raise ValueError('--koopman-deep requires offline split_merge and conjugate_batch')

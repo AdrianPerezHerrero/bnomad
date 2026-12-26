@@ -19,8 +19,15 @@ from ._observation import ObservationPolicy
 def validate_options(options):
     required = {'grid', 'epochs', 'steps', 'rounds', 'samples', 'learning_rate',
                 'max_samples', 'sampling', 'seed', 'noise_floor'}
-    if not isinstance(options, dict) or set(options) != required:
+    if not isinstance(options, dict) or set(options) - {'initialization', 'init_seed', 'pretrain_seed'} != required:
         raise ValueError('Invalid Deep Koopman recipe')
+    if options.get('initialization', 'random') not in ('random', 'pca'):
+        raise ValueError('Deep Koopman initialization must be random or pca')
+    for key in ('init_seed', 'pretrain_seed'):
+        if key in options and (type(options[key]) is not int or not 0 <= options[key] < 2**32):
+            raise ValueError(f'Deep Koopman {key} must be an integer in [0, 2**32)')
+    if 'init_seed' in options and options.get('initialization') == 'pca':
+        raise ValueError('Deep Koopman init_seed only applies to random initialization')
     grid = np.asarray(options['grid'])
     if (not isinstance(options['grid'], np.ndarray) or grid.ndim != 2 or grid.shape[1] != 1
             or not len(grid) or not np.isfinite(grid).all()):
@@ -43,7 +50,8 @@ def calibration_indices(options, count):
         raise ValueError('Deep Koopman needs at least two calibration observations')
     if options['sampling'] == 'prefix':
         return np.arange(size)
-    return np.sort(np.random.default_rng(options['seed']).choice(count, size, replace=False))
+    seed = options.get('pretrain_seed', options['seed'])
+    return np.sort(np.random.default_rng(seed).choice(count, size, replace=False))
 
 
 @dataclass(frozen=True)
@@ -54,7 +62,8 @@ class DeepKoopmanInitialization(AffineGaussianObservation):
 
 def deep_koopman_observation(grid, *, components, epochs=100, steps=5, rounds=10,
                              samples=2, learning_rate=0.001, max_samples=400,
-                             sampling='uniform', random_state=0, noise_floor=1e-6):
+                             sampling='uniform', random_state=0, noise_floor=1e-6,
+                             initialization='random', init_seed=None, pretrain_seed=None):
     """Build the code-space observation. Neural calibration happens during fit."""
     if type(components) is not int or components < 1:
         raise ValueError('Deep Koopman requires positive integer components')
@@ -62,7 +71,15 @@ def deep_koopman_observation(grid, *, components, epochs=100, steps=5, rounds=10
     options = dict(grid=grid[:, None] if grid.ndim == 1 else grid.copy(), epochs=epochs,
                    steps=steps, rounds=rounds, samples=samples, learning_rate=learning_rate,
                    max_samples=max_samples, sampling=sampling, seed=random_state, noise_floor=noise_floor)
+    if initialization != 'random':
+        options['initialization'] = initialization
+    if init_seed is not None:
+        options['init_seed'] = init_seed
+    if pretrain_seed is not None:
+        options['pretrain_seed'] = pretrain_seed
     validate_options(options)
+    if initialization == 'pca' and components > len(grid):
+        raise ValueError('PCA initialization requires components <= input features')
     eye = np.eye(components)
     return DeepKoopmanInitialization(eye, eye, np.arange(components)[:, None],
                                      np.zeros(components), eye, options)
@@ -93,13 +110,22 @@ class CodeObservationPolicy(ObservationPolicy):
                 refresh_affine_trajectory(emission)
 
 
+def _paired_frame(width, dim):
+    """Orthonormal cosine columns and their negatives, spreading each PC across units."""
+    n = width // 2
+    rows = torch.arange(n, dtype=torch.float64)[:, None] + .5
+    basis = torch.cos((math.pi / n) * rows * torch.arange(dim)) * math.sqrt(2 / n)
+    basis[:, 0] /= math.sqrt(2)
+    return torch.cat((basis, -basis))
+
+
 class CodeNetwork(nn.Module):
     """Shared MLP with a diagonal Gaussian encoder and Gaussian decoder."""
 
-    def __init__(self, features, dim):
+    def __init__(self, features, dim, *, initialization='random'):
         super().__init__()
         # Keep the requested code dimension as the narrowest learned layer.
-        inner = max(16, dim)
+        inner = max(16, 2 * dim if initialization == 'pca' else dim)
         outer = 2 * inner
         self.encoder = nn.Sequential(nn.Linear(features, outer), nn.SiLU(), nn.Linear(outer, inner), nn.SiLU())
         self.location = nn.Linear(inner, dim)
@@ -127,9 +153,34 @@ class CodeNetwork(nn.Module):
         values = codes if torch.is_tensor(codes) else torch.tensor(codes, dtype=torch.float64)
         return self.decode(values).numpy()
 
+    @torch.no_grad()
+    def _initialize_pca(self, standardized):
+        """Start exactly at a PCA reconstruction using SiLU(u) - SiLU(-u) = u."""
+        dim = self.location.out_features
+        if dim > min(standardized.shape):
+            raise ValueError('PCA initialization needs at least one calibration row and feature per component')
+        axes = torch.linalg.svd(standardized, full_matrices=False).Vh[:dim]
+        # Choose a consistent sign for each principal direction.
+        pivots = axes.gather(1, axes.abs().argmax(1, keepdim=True))
+        axes = axes * pivots.sign()
+        outer = _paired_frame(self.encoder[0].out_features, dim)
+        inner = _paired_frame(self.encoder[2].out_features, dim)
+        for layer, weight in (
+            (self.encoder[0], outer @ axes),
+            (self.encoder[2], inner @ outer.T),
+            (self.location, inner.T),
+            (self.decoder[0], inner),
+            (self.decoder[2], outer @ inner.T),
+            (self.decoder[4], axes.T @ outer.T),
+        ):
+            layer.weight.copy_(weight)
+            layer.bias.zero_()
+
     def calibrate(self, y, options, generator):
         self.center.copy_(y.mean(0))
         self.scale.copy_(y.std(0, unbiased=False).clamp_min(1e-6))
+        if options.get('initialization') == 'pca':
+            self._initialize_pca((y - self.center) / self.scale)
         optimizer = torch.optim.Adam(self.parameters(), lr=options['learning_rate'])
         for _ in range(options['epochs']):
             for indices in torch.randperm(len(y), generator=generator).split(128):
@@ -183,10 +234,10 @@ class DeepKoopman:
         self.options = options
         self.y = torch.as_tensor(values[:, :, 0], dtype=torch.float64)
         self.indices = calibration_indices(options, len(values))
-        seed = options['seed']
+        seed = options.get('pretrain_seed', options['seed'])
         with torch.random.fork_rng(devices=[]):
-            torch.random.default_generator.manual_seed(seed)
-            self.net = CodeNetwork(self.y.shape[1], dim)
+            torch.random.default_generator.manual_seed(options.get('init_seed', seed))
+            self.net = CodeNetwork(self.y.shape[1], dim, initialization=options.get('initialization', 'random'))
         self.net.calibrate(self.y[self.indices], options, torch.Generator().manual_seed(seed))
         self.history = []
         self._refresh()
