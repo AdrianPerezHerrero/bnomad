@@ -252,6 +252,8 @@ def _score(work):
         work.startStateCount_last = resp.sum(0)
         work.hdp.update_iid_weights(resp)
         work.trans_A = work.hdp.iid_log_transitions(count)
+    # A recurrent shared path replaces the measurement scores during gate
+    # fitting. Apply the code correction once, after that final smoothing pass.
     if hasattr(work, 'deep_koopman'):
         # E_q(a) log p(a|z) differs from scoring E[a] by a trace term.
         tau = resp.new_tensor(work.gpmodels[0][0].fixed_observation_model.expected_precision)
@@ -363,6 +365,7 @@ def _stage(previous, resp, pair, sources, *, force=False, initial=False, birth_s
                     work.transition_policies[output].attach(gp)
     work.y_w, work.x_w, work.liks = _warps(work, previous, sources)
     if hasattr(work, 'deep_koopman'):
+        # Both routes update the pooled Sigma, including the update inside shared_state.fit.
         work.observation_policies[0].code_variance = work.deep_koopman.variance
     if shared_path:
         # Learn dynamics and decoder from a path conditioned on the inherited

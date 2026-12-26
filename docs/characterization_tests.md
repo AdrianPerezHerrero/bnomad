@@ -6,8 +6,8 @@ and [latest validation audit](documentation_audit.md) for current source and che
 
 The shared model fixture uses the default dimension scaling of the LDS KL term
 (`birth_lds_kl_per_dimension=True`). Set it to `False` for unscaled controls.
-The native engines replay 14 scenarios with 4,712 recorded boundaries. The
-public API replays 12 scenarios with 4,530 boundaries. Event order, discrete
+The native engines replay 14 scenarios with 4,914 recorded boundaries. The
+public API replays 12 scenarios with 4,732 boundaries. Event order, discrete
 values and shapes remain exact. The finite float tolerances are unchanged.
 
 The December 2026 update checks successful streaming with multiple channels
@@ -21,6 +21,14 @@ including the static smoother, full-data posterior and both reset scores.
 `test_estimator_and_streaming.py` compares moments with direct conditioning of
 a joint Gaussian and checks invariance under bounded snapshot retention.
 Recorded class names in trace IDs remain historical identifiers.
+
+The 24 December 2026 revision corrects the HDP score and stick update, which had
+included the row of a cluster that does not exist (see [HDP presets](hdp_presets.md)).
+Every HMM fixture was recorded again. In each offline trace the first difference is the
+stick update. `offline_multi`, `offline_multi_snr` and `offline_warp` now keep one cluster
+instead of two: the score error had paid for the split of their six observations. Tests in
+`test_inference_invariants.py` check that the score is below the exact log evidence and
+that the stick update maximizes it.
 
 New tests in test_native_architecture.py enforce absent legacy modules, direct
 component ownership, no retired runtime imports and immutable fixture hashes.

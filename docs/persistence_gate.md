@@ -20,13 +20,14 @@ number of regimes and the destinations. The actual probability of leaving is
 | `persistence_gate` | Probability of a redraw | Use |
 |---|---|---|
 | `none` (default) | not modelled | the HDP-HMM as before |
-| `constant` | \(\sigma(b_i)\), one per regime | state-independent persistence |
+| `constant` | \(\sigma(b_i)\), one per regime | control: persistence without the latent state |
 | `recurrent` | \(\sigma(b_i+w_i^\top x_t)\) | state-dependent switching |
 
 Compare `recurrent` with `constant` at fixed clock, emission and HDP settings
-to isolate the effect of the latent state. Both gated modes score one redraw
-row per allocated regime. They keep the HDP remainder column and exclude the
-padding row. Ungated fits retain the previous HDP scoring convention.
+to isolate the effect of the latent state. The difference between `none` and
+`constant` is only how persistence is modelled. The gated modes score one
+redraw row per allocated regime. All modes keep the HDP remainder column and
+exclude the padding row.
 
 ```sh
 python examples/mitbih_autoencoder_clustering.py --records 207 \
@@ -47,9 +48,11 @@ Default gate settings are omitted from serialized recipes.
 ## Requirements
 
 Offline `split_merge`, HMM assignments, ergodic topology, one output with an
-affine Gaussian observation interface, no warping, CPU inference and any clock
-except `physical-clock`. Deep Koopman and [adaptive Beta–Bernoulli Koopman](adaptive_koopman.md)
-use this interface in code space. Under the [shared clock](shared_clock.md),
+affine Gaussian observation interface (PCA, autoencoder, Fourier, MFA or affine
+Koopman), no warping, CPU inference and any clock except `physical-clock`.
+[Deep Koopman](deep_koopman.md#recurrence-and-the-shared-path) and
+[adaptive Beta–Bernoulli Koopman](adaptive_koopman.md) use this interface in
+code space. Under the [shared clock](shared_clock.md),
 all gates read the same latent path. Sticky presets require an explicit
 `kappa=0` to avoid modelling persistence twice. Other
 combinations raise an error. Predictive prior screening does not support gates.
@@ -126,3 +129,33 @@ With `cluster-clock-jump`, entering another regime restarts the latent state.
 This restart can discourage label changes when the observation noise is small.
 Use `shared-clock` when the state should carry over between regimes and the
 observed switching pattern should inform the smoothed trajectory.
+
+## Earlier experiments (before shared-clock feedback)
+
+**Synthetic, well specified.** Two regimes with the same decoder and noise, eight
+seeds, regime count fixed at two, initialized from corrupted reference labels.
+With the experimental bout update, `recurrent` scored 43 above `none` when exits depended on the state and
+raised ARI from 0.92 to 0.98. When exits were random it scored 6 below `none`
+with the same ARI. `constant` stayed within 3 of `none`. On the state-dependent
+example the native jump-clock update gave mean ARI 0.558 for all three gates.
+
+**C. elegans, five worms** (`max`, σ=1, γ=0.1, D=10, `cluster-clock-jump`, one fit
+per worm). The gate did not improve agreement with the reference states: mean ARI
+was 0.298 for `none`, 0.298 for `constant` and 0.285 for `recurrent`. The
+separate diagnostic with fixed reference labels and whitened PCA features
+treated every exit as a redraw and every self-transition as persistence.
+The recurrent gate's bound beat the constant one by 19 to 73 nats across worms
+when the diagnostic included the unannotated class.
+
+## Limitations under the jump clock
+
+**Label updates are nearly rigid.** Under `cluster-clock-jump`, a frame outside
+regime *k* is scored at *k*'s prior mean. This penalty is large when the
+observation noise is small, so message passing moves a boundary by about one frame
+per iteration, and split/merge proposals do most of the segmentation. No
+transition prior, sticky or gated, can change labels much through this update.
+The gate then acts mainly through the score that accepts or rejects proposals.
+
+**Every switch restarts the latent state.** In the *C. elegans* fits a restart cost
+17 to 19 nats more per switch than carrying the state into the new regime would
+have. The score therefore favours few switches, whatever the transition model.

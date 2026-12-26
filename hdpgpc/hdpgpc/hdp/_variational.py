@@ -39,8 +39,10 @@ def _stick_masses(rho, remainder=True):
 
 
 def _fit_sticks(theta, start, rho, omega, n_doc, alpha, start_alpha, gamma, kappa):
+    # The n_doc Dirichlet vectors are the start vector and one row per state. theta can
+    # carry a trailing padding row, which has no distribution and enters no statistic.
     # Evaluate each digamma once. Keep the existing normalization and jitter.
-    log_rows = digamma(theta)
+    log_rows = digamma(theta[:n_doc - 1])
     log_start = digamma(start)
     log_rows -= np.log(np.exp(log_rows).sum(axis=1, keepdims=True) + 1e-5)
     log_start -= np.log(np.exp(log_start).sum() + 1e-5)
@@ -380,15 +382,11 @@ class HDPVariational:
             if (alpha, kappa, gamma) != (self.transAlpha, self.kappa, self.gamma):
                 raise ValueError('Ordered ELBO must use the configured transition prior')
             return _topology.linear_terms(self._state, transStateCount, rho, omega, transTheta)
-        # The gated HDP has exactly one redraw row per existing regime. The
-        # extra destination column carries new-state mass, but its source row
-        # is only storage padding. Keep ungated fits on their existing score.
-        if getattr(self._state, 'persistence_gate', 'none') != 'none':
-            transTheta = transTheta[:rho.size]
-            transStateCount = transStateCount[:rho.size]
         transStateCount_ = transStateCount
         Ltop = self.L_top(rho=rho, omega=omega, alpha=alpha, startAlpha=startAlpha, kappa=kappa, gamma=gamma)
-        LdiffcDir = - self.c_Dir(transTheta) - self.c_Dir(startTheta)
+        # One Dirichlet row per state, as counted by L_top. The padded trailing row has
+        # no transitions and no prior term to cancel it, so it must not be scored.
+        LdiffcDir = - self.c_Dir(transTheta[:rho.size]) - self.c_Dir(startTheta)
         K = transStateCount_.shape[0]
         if startTheta.shape[0] == rho.size:
             Ebeta = self.cond_to_numpy(self.cond_cpu(self.rho2beta(rho, returnSize='K')))
@@ -409,10 +407,10 @@ class HDPVariational:
         #     (transStateCount_ - transTheta) *
         #     (digamma(transTheta) - digammaSum[:, np.newaxis])
         # )
-        LtransSlack = np.sum(
+        LtransSlack = np.sum((
             (transStateCount_ - transTheta) *
             (digamma(transTheta) - digammaSum[:, None])
-        )
+        )[:rho.size])
         return Ltop + LdiffcDir + LstartSlack + LtransSlack
 
 
@@ -525,12 +523,9 @@ class HDPVariational:
         def array(value):
             return self.cond_to_numpy(self.cond_cpu(value)) if value is not None else None
 
-        rows = array(self.transTheta if transTheta is None else transTheta)
-        if getattr(self._state, 'persistence_gate', 'none') != 'none':
-            rows = rows[:self.M if M is None else M - 1]
         try:
             rho, omega, self.OptimizerInfo = _fit_sticks(
-                rows,
+                array(self.transTheta if transTheta is None else transTheta),
                 array(self.startTheta if startTheta is None else startTheta),
                 array(getattr(self, 'rho', None) if rho is None else rho),
                 array(getattr(self, 'omega', None) if omega is None else omega),

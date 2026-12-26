@@ -228,11 +228,16 @@ def log_configuration(config, args, *, source='configured'):
     options = config.observation.deep_koopman
     if options is not None:
         source = 'Deep Koopman Gaussian codes'
+        beta = 'beta_features' in options
         calibration = (f"beta_features={options['beta_features']}, beta_mass={options['beta_mass']}, "
-                       f"slab_scale={options['slab_scale']}" if 'beta_features' in options
-                       else f"epochs={options['epochs']}")
+                       f"slab_scale={options['slab_scale']}" if beta else f"epochs={options['epochs']}")
         print(f"Deep Koopman: {calibration}, steps={options['steps']}, "
               f"rounds={options['rounds']}, MC samples={options['samples']}")
+        if any(key in options for key in ('initialization', 'init_seed', 'pretrain_seed')):
+            pretrain = options.get('pretrain_seed', options['seed'])
+            weights = ('PCA' if beta or options.get('initialization') == 'pca'
+                       else f"random (seed={options.get('init_seed', pretrain)})")
+            print(f"Deep Koopman weights={weights}, pretraining seed={pretrain}, update seed={options['seed']}")
     print(f'Schedule={args.schedule}; HMM={config.hdp.hmm_switch}; topology={config.hdp.transition_topology}; '
           f'alignment={config.alignment.policy}; fit_gp={config.emission.fit_gp}')
     if config.hdp.persistence_gate != 'none':

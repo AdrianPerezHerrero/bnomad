@@ -1605,6 +1605,217 @@
       "new_sha256": "c5ee77404a45dff03bf987a4bb0ad626eca7df00005dbc7e1d9e9f40510f8571",
       "old_sha256": "ab536d1c12b8777c8660117ab6dada87c07c47cfc2f4a7a52bfd0ba44c06fb6b",
       "review": "Explicitly requested LDS-KL/d fixture policy; previous inference references verified with explicit False."
+    },
+    {
+      "difference_counts": {
+        "float": 4
+      },
+      "file": "tests/characterization/baselines/hdp_messages.json",
+      "new_sha256": "0fccfd4ce215496e4b2d916fc8d2a12c9194281ce8811a78ad0536cf524dd775",
+      "old_sha256": "8a06cec665c4c3d740e44b262ebc245cabb77cee573a7d37277d772202852d6e",
+      "review": "Score and optimize one Dirichlet row per state. The padded transition row had no transitions and no prior term to cancel it, yet entered the HDP linear terms and the stick statistics."
+    },
+    {
+      "difference_counts": {
+        "float": 72
+      },
+      "file": "tests/characterization/baselines/offline_dynamic.json",
+      "new_sha256": "1fc0ca61e70704f68570d0a81457f489b26ff8ccd99d5ffe929274d64e009bcc",
+      "old_sha256": "16a36b3255ca22772b920cf913c3d8cccc8abd6d5d30143e7f68c5a022de71c5",
+      "review": "Score and optimize one Dirichlet row per state. The padded transition row had no transitions and no prior term to cancel it, yet entered the HDP linear terms and the stick statistics."
+    },
+    {
+      "difference_counts": {
+        "length": 54,
+        "type": 3,
+        "discrete": 33,
+        "float": 15
+      },
+      "file": "tests/characterization/baselines/offline_multi.json",
+      "new_sha256": "13a3b89db5a3db7f5f2b68b874732e2851575561a0ddaedd4b6c0f89cb99608b",
+      "old_sha256": "ef2b67d37cf0c7429bb1954dad7dbc9eb86d6befb179af1d5d0061a9faae6117",
+      "review": "Score and optimize one Dirichlet row per state. The padded transition row had no transitions and no prior term to cancel it, yet entered the HDP linear terms and the stick statistics."
+    },
+    {
+      "difference_counts": {
+        "length": 54,
+        "type": 3,
+        "discrete": 33,
+        "float": 15
+      },
+      "file": "tests/characterization/baselines/offline_multi_snr.json",
+      "new_sha256": "82978de439a45e2206d41e04bfc2314dd0aac6e2d00c7167c8621b39c2a8d737",
+      "old_sha256": "e2263fa7f9e72b39bc5024a4d13731749aae57c9b061c452e0ab9a4036c3ef88",
+      "review": "Score and optimize one Dirichlet row per state. The padded transition row had no transitions and no prior term to cancel it, yet entered the HDP linear terms and the stick statistics."
+    },
+    {
+      "difference_counts": {
+        "float": 94
+      },
+      "file": "tests/characterization/baselines/offline_static.json",
+      "new_sha256": "8a44bb58fb3b77151b586d8759ddf40e29298dbfd36c02ab9a9d777fc49fc820",
+      "old_sha256": "a06d80d8e0f040781b69a43e4b8f43f4e128b10de9c412568d35c661a23ea141",
+      "review": "Score and optimize one Dirichlet row per state. The padded transition row had no transitions and no prior term to cancel it, yet entered the HDP linear terms and the stick statistics."
+    },
+    {
+      "difference_counts": {
+        "length": 54,
+        "type": 3,
+        "discrete": 32,
+        "float": 21
+      },
+      "file": "tests/characterization/baselines/offline_warp.json",
+      "new_sha256": "9d7c86d92ee57d6575e82aa321bcd74e3b6b247533e286dd82c2eb646572885f",
+      "old_sha256": "331b5958110022c3c889ade14045e1ddfc5ec9c17b31587e210e5ad19714cf27",
+      "review": "Score and optimize one Dirichlet row per state. The padded transition row had no transitions and no prior term to cancel it, yet entered the HDP linear terms and the stick statistics."
+    },
+    {
+      "difference_counts": {
+        "float": 125
+      },
+      "file": "tests/characterization/baselines/online_dynamic.json",
+      "new_sha256": "676ee980a68342337223926fd3ab7a7f99efce1a57199f333b0c3aae38861047",
+      "old_sha256": "8c57ba01e4a17a3f5b352a6b8ed9998af5833cd9e5e0d4661d572de308bb4b3f",
+      "review": "Score and optimize one Dirichlet row per state. The padded transition row had no transitions and no prior term to cancel it, yet entered the HDP linear terms and the stick statistics."
+    },
+    {
+      "difference_counts": {
+        "float": 90
+      },
+      "file": "tests/characterization/baselines/online_fast.json",
+      "new_sha256": "d14a9041170f002f90045b66b2f3ede76f5f1ceb50b83ded06e59fb383f86686",
+      "old_sha256": "27ab2d421568aad2e521059b5de06e6b58d60e72005cab01c3df683c8c98ef16",
+      "review": "Score and optimize one Dirichlet row per state. The padded transition row had no transitions and no prior term to cancel it, yet entered the HDP linear terms and the stick statistics."
+    },
+    {
+      "difference_counts": {
+        "length": 1,
+        "float": 96,
+        "type": 6
+      },
+      "file": "tests/characterization/baselines/online_multi.json",
+      "new_sha256": "f63be3d37f896dbe2a90781986a7afea3d15e4668844b7793e204baa82b4035e",
+      "old_sha256": "18497f3b522efd789f79cebc37823e2c85ef2ec277df0ddaa9a375b64d9c31c7",
+      "review": "Score and optimize one Dirichlet row per state. The padded transition row had no transitions and no prior term to cancel it, yet entered the HDP linear terms and the stick statistics."
+    },
+    {
+      "difference_counts": {
+        "float": 125
+      },
+      "file": "tests/characterization/baselines/online_static.json",
+      "new_sha256": "6516ba6f8717076d6e79c96f5ae8c7b10d9f5e8c18cffa38c45ecab8bb8aba47",
+      "old_sha256": "fea77fa7f2e95a91cf1cab967b65616e5a66e5e7a4111884d03b2e1d3dc27512",
+      "review": "Score and optimize one Dirichlet row per state. The padded transition row had no transitions and no prior term to cancel it, yet entered the HDP linear terms and the stick statistics."
+    },
+    {
+      "difference_counts": {
+        "float": 123
+      },
+      "file": "tests/characterization/baselines/online_warp.json",
+      "new_sha256": "14d3912cb9bdb39f933f9eb203eb6b2c76f50e7d31f7aff46ae3bb90694d92b9",
+      "old_sha256": "4ae465d67894fb7fca726c1e237e01073d946f729936f7bfbdab68212b194c58",
+      "review": "Score and optimize one Dirichlet row per state. The padded transition row had no transitions and no prior term to cancel it, yet entered the HDP linear terms and the stick statistics."
+    },
+    {
+      "difference_counts": {
+        "environment": 1,
+        "reviewed_changes": 1
+      },
+      "file": "tests/characterization/baselines/manifest.json",
+      "new_sha256": "2e51d311dcaa7ee71e0c1b82d9c4c8b924dbd6e512ad9eae6ae4c6d144cd063d",
+      "old_sha256": "3576c562046493a4980dc76866569baf7a02f3017d0506a7683587d18dc45f20",
+      "review": "Score and optimize one Dirichlet row per state. The padded transition row had no transitions and no prior term to cancel it, yet entered the HDP linear terms and the stick statistics."
+    },
+    {
+      "difference_counts": {
+        "offline_dynamic": {
+          "float": 3096
+        },
+        "offline_multi": {
+          "length": 55,
+          "type": 3,
+          "discrete": 33,
+          "float": 15
+        },
+        "offline_multi_snr": {
+          "length": 55,
+          "type": 3,
+          "discrete": 33,
+          "float": 15
+        },
+        "offline_static": {
+          "float": 5128
+        },
+        "offline_warp": {
+          "length": 55,
+          "type": 3,
+          "discrete": 32,
+          "float": 21
+        },
+        "online_dynamic": {
+          "float": 1884
+        },
+        "online_fast": {
+          "float": 844
+        },
+        "online_multi": {
+          "length": 2,
+          "float": 96,
+          "type": 6
+        },
+        "online_static": {
+          "float": 1902
+        },
+        "online_warp": {
+          "float": 1843
+        }
+      },
+      "file": "tests/fixtures/inference_reference.json.gz",
+      "new_sha256": "3cde602389f58f252b2172933033e90664f2e6f674152e92c17b331c6a0d5d74",
+      "old_sha256": "e261fd5a105614ebd7905ab1872b49cecd028d36c51fb54ded81e79ced23d117",
+      "review": "Score and optimize one Dirichlet row per state. The padded transition row had no transitions and no prior term to cancel it, yet entered the HDP linear terms and the stick statistics."
+    },
+    {
+      "difference_counts": {
+        "forced_reuse": {
+          "float": 493
+        },
+        "offline_limit": {
+          "float": 1346
+        },
+        "offline_single": {
+          "float": 262
+        },
+        "reload_labels": {
+          "float": 212
+        }
+      },
+      "file": "tests/fixtures/inference_edge_reference.json.gz",
+      "new_sha256": "b232c46a72811b2eabcc6ad7cb8ca1e381de1602d1549df146b0d41415a06445",
+      "old_sha256": "7ac575b3b6402d6beca38180af67bb6dcd16f0d383a245c585fa73626fcb5b00",
+      "review": "Score and optimize one Dirichlet row per state. The padded transition row had no transitions and no prior term to cancel it, yet entered the HDP linear terms and the stick statistics."
+    },
+    {
+      "difference_counts": {
+        "objectives": {
+          "float": 1
+        },
+        "objectives_sticky": {
+          "float": 1
+        },
+        "optimize_regular": {
+          "discrete": 2,
+          "float": 7
+        },
+        "optimize_sticky": {
+          "discrete": 3,
+          "float": 7
+        }
+      },
+      "file": "tests/fixtures/hdp_reference.json",
+      "new_sha256": "7279e883a791b79a09adfebc03839ab4b34546cedb55df5d3638ff51b0432bd5",
+      "old_sha256": "1efc5d819d276cb3c429601993eb03ac49222f3dad4b586469d9bd4b24649b31",
+      "review": "Score and optimize one Dirichlet row per state. The padded transition row had no transitions and no prior term to cancel it, yet entered the HDP linear terms and the stick statistics."
     }
   ],
   "fixture_policy": {
@@ -1613,7 +1824,7 @@
   },
   "hash_encoding": "SHA-256; JSON text normalizes CRLF to LF, binary gzip remains byte-exact",
   "invariants": [
-    "With LDS-KL/d, offline_dynamic retains 1 occupied cluster; offline multi-output, SNR, warped and static fixtures retain 2 per output.",
+    "With LDS-KL/d, offline_dynamic retains 1 occupied cluster; since 2026-12-24 (no score for the padded HDP row) so do the multi-output, SNR and warped fixtures. The static fixture retains 2 per output.",
     "Online static growth remains [1,1,2,2]",
     "Known online warp and multi-output failures retain their exception types",
     "Forced online reuse now succeeds without creating clusters or losing history",
@@ -1626,27 +1837,27 @@
     "hdpgpc/hdpgpc/examples/reference_offline.json": "a5873491b0f37226781ff83b19599c1ad9e0150e3f209e9bb81bed281c1bd5d6",
     "tests/characterization/baselines/emission_dynamic.json": "4ed6aca09d30a363dde97388c62e6162bee2eb772e42032d7c541b90c65a980b",
     "tests/characterization/baselines/emission_static.json": "9049269ccaae508086d1f35b18f408ac530b5db3c9c363f86603b146834748c9",
-    "tests/characterization/baselines/hdp_messages.json": "8a06cec665c4c3d740e44b262ebc245cabb77cee573a7d37277d772202852d6e",
-    "tests/characterization/baselines/manifest.json": "3576c562046493a4980dc76866569baf7a02f3017d0506a7683587d18dc45f20",
-    "tests/characterization/baselines/offline_dynamic.json": "16a36b3255ca22772b920cf913c3d8cccc8abd6d5d30143e7f68c5a022de71c5",
-    "tests/characterization/baselines/offline_multi.json": "ef2b67d37cf0c7429bb1954dad7dbc9eb86d6befb179af1d5d0061a9faae6117",
-    "tests/characterization/baselines/offline_multi_snr.json": "e2263fa7f9e72b39bc5024a4d13731749aae57c9b061c452e0ab9a4036c3ef88",
-    "tests/characterization/baselines/offline_static.json": "a06d80d8e0f040781b69a43e4b8f43f4e128b10de9c412568d35c661a23ea141",
-    "tests/characterization/baselines/offline_warp.json": "331b5958110022c3c889ade14045e1ddfc5ec9c17b31587e210e5ad19714cf27",
-    "tests/characterization/baselines/online_dynamic.json": "8c57ba01e4a17a3f5b352a6b8ed9998af5833cd9e5e0d4661d572de308bb4b3f",
-    "tests/characterization/baselines/online_fast.json": "27ab2d421568aad2e521059b5de06e6b58d60e72005cab01c3df683c8c98ef16",
-    "tests/characterization/baselines/online_multi.json": "18497f3b522efd789f79cebc37823e2c85ef2ec277df0ddaa9a375b64d9c31c7",
-    "tests/characterization/baselines/online_static.json": "fea77fa7f2e95a91cf1cab967b65616e5a66e5e7a4111884d03b2e1d3dc27512",
-    "tests/characterization/baselines/online_warp.json": "4ae465d67894fb7fca726c1e237e01073d946f729936f7bfbdab68212b194c58",
+    "tests/characterization/baselines/hdp_messages.json": "0fccfd4ce215496e4b2d916fc8d2a12c9194281ce8811a78ad0536cf524dd775",
+    "tests/characterization/baselines/manifest.json": "2e51d311dcaa7ee71e0c1b82d9c4c8b924dbd6e512ad9eae6ae4c6d144cd063d",
+    "tests/characterization/baselines/offline_dynamic.json": "1fc0ca61e70704f68570d0a81457f489b26ff8ccd99d5ffe929274d64e009bcc",
+    "tests/characterization/baselines/offline_multi.json": "13a3b89db5a3db7f5f2b68b874732e2851575561a0ddaedd4b6c0f89cb99608b",
+    "tests/characterization/baselines/offline_multi_snr.json": "82978de439a45e2206d41e04bfc2314dd0aac6e2d00c7167c8621b39c2a8d737",
+    "tests/characterization/baselines/offline_static.json": "8a44bb58fb3b77151b586d8759ddf40e29298dbfd36c02ab9a9d777fc49fc820",
+    "tests/characterization/baselines/offline_warp.json": "9d7c86d92ee57d6575e82aa321bcd74e3b6b247533e286dd82c2eb646572885f",
+    "tests/characterization/baselines/online_dynamic.json": "676ee980a68342337223926fd3ab7a7f99efce1a57199f333b0c3aae38861047",
+    "tests/characterization/baselines/online_fast.json": "d14a9041170f002f90045b66b2f3ede76f5f1ceb50b83ded06e59fb383f86686",
+    "tests/characterization/baselines/online_multi.json": "f63be3d37f896dbe2a90781986a7afea3d15e4668844b7793e204baa82b4035e",
+    "tests/characterization/baselines/online_static.json": "6516ba6f8717076d6e79c96f5ae8c7b10d9f5e8c18cffa38c45ecab8bb8aba47",
+    "tests/characterization/baselines/online_warp.json": "14d3912cb9bdb39f933f9eb203eb6b2c76f50e7d31f7aff46ae3bb90694d92b9",
     "tests/characterization/baselines/warper_batch.json": "ef65a2af15dde57043fddfb19f135db0fb8b10a27fdc2e4e2b2ea1fa3046bd52",
     "tests/characterization/baselines/warper_scalar.json": "410f9c63b21e8e7994c81f59187b903aafcd085c0e2fd1c41abb5fe5fde7dade",
     "tests/fixtures/alignment_reference.json": "09580b9ef6d70de771edaefa6cc2f0888d05beb603a6a5832b6db032837e454b",
     "tests/fixtures/calculation_reference.json": "787e381d1932612ae598b3cce8375e8036228edfbdaf4c7576003a2c3c8f00bb",
     "tests/fixtures/dynamics_reference.json": "483ada85d7f71409e2c3d2f59979074ab8dbab6d69f4c8c619cbf380d66d07a8",
     "tests/fixtures/emission_reference.json": "9b94abdfb42b3d8abf11e13c95e965725185c3fa08218bc9182ce8b5cdb62ce9",
-    "tests/fixtures/hdp_reference.json": "1efc5d819d276cb3c429601993eb03ac49222f3dad4b586469d9bd4b24649b31",
-    "tests/fixtures/inference_edge_reference.json.gz": "7ac575b3b6402d6beca38180af67bb6dcd16f0d383a245c585fa73626fcb5b00",
-    "tests/fixtures/inference_reference.json.gz": "e261fd5a105614ebd7905ab1872b49cecd028d36c51fb54ded81e79ced23d117"
+    "tests/fixtures/hdp_reference.json": "7279e883a791b79a09adfebc03839ab4b34546cedb55df5d3638ff51b0432bd5",
+    "tests/fixtures/inference_edge_reference.json.gz": "b232c46a72811b2eabcc6ad7cb8ca1e381de1602d1549df146b0d41415a06445",
+    "tests/fixtures/inference_reference.json.gz": "3cde602389f58f252b2172933033e90664f2e6f674152e92c17b331c6a0d5d74"
   },
-  "source_revision": "034c61b + reviewed reference fixes (2026-10-27); reviewed hard-assignment coherence fix (2026-11-11); production-default LDS-KL/d fixture policy (2026-11-18); 2026-12-14 inference corrections based on 8ba8960; round two, 2026-12-14: retained LDS statistics and online proposal reuse"
+  "source_revision": "034c61b + reviewed reference fixes (2026-10-27); reviewed hard-assignment coherence fix (2026-11-11); production-default LDS-KL/d fixture policy (2026-11-18); 2026-12-14 inference corrections based on 8ba8960; round two, 2026-12-14: retained LDS statistics and online proposal reuse; HDP padding row excluded from the score and the stick statistics (2026-12-24)"
 }

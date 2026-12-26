@@ -3,6 +3,15 @@
 - Added optional [Deep Koopman](docs/deep_koopman.md) for offline split/merge
   fits. The encoder learns Gaussian codes from the smoothed state trajectories.
   Use `--koopman-deep` to enable it and `--deep-steps 0` for the frozen control.
+  `--deep-initialization pca` starts the MLP at a PCA reconstruction, and
+  `--deep-pretrain-seed` and `--deep-init-seed` separate its random stages.
+- Added an [adaptive Koopman emission](docs/adaptive_koopman.md) as an alternative
+  to the MLP. A Beta–Bernoulli prior selects nonlinear features on top of a PCA
+  decoder. Use `--deep-beta-features` with `--koopman-deep`, or `beta_features` in
+  `deep_koopman_observation`. The MLP remains the default.
+- Added an optional tempered split/merge search, `fit(temperatures=...)`. A tempered
+  branch replaces the current fit only if it improves the untempered score.
+  `HDPGPC.tempering_history_` records the attempts.
 
 - Fixed online HDP counts and growth, sticky scoring of the inactive slot,
   the legacy cluster limit and HMM inference under extreme score differences.
@@ -41,6 +50,24 @@
 - `--screen-priors` under the d0 base estimates the bases once on the whole
   series and screens the powers of ten in [0.01, 10] without refinement.
   Recommendations name the base (`--noise-base d0 ...`).
+- Added an opt-in persistence gate for the HDP-HMM (`HDPConfig.persistence_gate`,
+  `--persistence-gate`). `recurrent` lets each regime's probability of being left
+  depend on its latent state; `constant` is the control with one probability per
+  regime. It replaces `kappa` and needs offline `split_merge` with affine
+  observations. The default omits gate settings from stored recipes.
+  With `shared-clock`, the recurrent gate and Gaussian trajectory now update
+  each other. Check `split_merge_convergence_['gate']` for convergence of the
+  retained fit. See `docs/persistence_gate.md`.
+- **Corrected the HDP-HMM score.** The bound and the stick update included the
+  transition row of a cluster that does not exist. With `max` this added about 7 to 8
+  nats per extra cluster. HMM results can change, mostly with `max`, which now finds
+  slightly fewer states where the evidence is weak. Independent labels are unaffected.
+  See `docs/hdp_presets.md`.
+- Added the opt-in `shared-clock` (`DynamicsConfig.clock`, `--dynamics-clock shared-clock`):
+  one latent path common to all clusters, whose dynamics the active cluster selects
+  (a switching linear dynamical system). It needs offline `split_merge` with a fixed or
+  Koopman affine decoder. `HDPGPC.shared_path_` and `shared_path.npz` hold the path. The
+  other clocks give the same results as before. See `docs/shared_clock.md`.
 - **Changed the HMM values of the HDP presets.** All presets now share
   `gamma=1` and `startAlpha=1`, and `transAlpha` is 30 / 10 / 3 / 0.01 for
   `less` / `balanced` / `more` / `max`. `max` is unchanged. The sticky variants

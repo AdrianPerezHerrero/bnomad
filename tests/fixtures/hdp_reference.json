@@ -1,7 +1,7 @@
 {
   "source_sha256": {
-    "hdp/_variational.py": "dbf02f3ff1fb236ad2b4ad153b0c375fabc02b790920d01e1457fc5af618be16",
-    "hdp/_optimizer.py": "15ba1b62e370eb83b70bffbee6d43b275c8ab839b7b8cdace0b1766f1741e2ec"
+    "hdp/_variational.py": "dadac088db1b2bd5ac5c44171345bf6b9f3ecb4ddc2d81f6474a8b234f0ce6ba",
+    "hdp/_optimizer.py": "8f77b1d2b66efe098adbf4374bdc68dae1d1b9c51942a5583212ac13ed3fbcb6"
   },
   "torch": "2.9.0+cu128",
   "seed": 42,
@@ -1219,7 +1219,7 @@
       }
     },
     "objectives": {
-      "linear": -164.165158621165,
+      "linear": -104.25898454053127,
       "mutated_counts": {
         "dtype": "float64",
         "shape": [
@@ -1272,7 +1272,7 @@
       "entropy": 12.803149145646678
     },
     "objectives_sticky": {
-      "linear": -164.08574211480106,
+      "linear": -104.17956803416735,
       "mutated_counts": {
         "dtype": "float64",
         "shape": [
@@ -2621,9 +2621,9 @@
             3
           ],
           "values": [
-            0.3449224160523186,
-            0.4744618979916516,
-            0.7729516953859212
+            0.34109425889847267,
+            0.4672512611752745,
+            0.751662027548456
           ]
         },
         {
@@ -2632,15 +2632,15 @@
             3
           ],
           "values": [
-            16.310144391705716,
-            13.655865268130333,
-            18.62800713292581
+            16.358952221900598,
+            13.584963169079925,
+            16.906438842837872
           ]
         }
       ],
       "info": {
-        "funcalls": 14,
-        "nit": 13,
+        "funcalls": 15,
+        "nit": 14,
         "warnflag": 0,
         "init": {
           "dtype": "float64",
@@ -2660,7 +2660,7 @@
         "factr": 100000.0,
         "msg": "CONVERGENCE: NORM_OF_PROJECTED_GRADIENT_<=_PGTOL",
         "nOverflow": 0,
-        "fval": 9.078574803363562
+        "fval": 8.661037427284455
       },
       "prior_solution": [
         {
@@ -2671,7 +2671,7 @@
           "values": [
             0.5882353498539897,
             0.5882362412830632,
-            0.5882352669895348
+            0.5882352669895345
           ]
         },
         {
@@ -2680,12 +2680,12 @@
             3
           ],
           "values": [
-            1.6999953790850493,
-            1.700008186438064,
-            1.7000002215599785
+            1.6999953790850495,
+            1.7000081864380643,
+            1.7000002215599788
           ]
         },
-        -1.070024831801566,
+        -1.0700248318015662,
         {
           "funcalls": 10,
           "nit": 9,
@@ -2719,9 +2719,9 @@
             3
           ],
           "values": [
-            0.3532559654820426,
-            0.4783690184565782,
-            0.7608328003761834
+            0.34900159846214485,
+            0.47051799380387876,
+            0.7378379490881065
           ]
         },
         {
@@ -2730,15 +2730,15 @@
             3
           ],
           "values": [
-            13.293782671792869,
-            11.690505988949322,
-            17.305211775829047
+            13.321873306828122,
+            11.5999928149629,
+            15.617859902295981
           ]
         }
       ],
       "info": {
-        "funcalls": 16,
-        "nit": 14,
+        "funcalls": 14,
+        "nit": 13,
         "warnflag": 0,
         "init": {
           "dtype": "float64",
@@ -2756,9 +2756,9 @@
         },
         "nRestarts": 0,
         "factr": 100000.0,
-        "msg": "CONVERGENCE: NORM_OF_PROJECTED_GRADIENT_<=_PGTOL",
+        "msg": "CONVERGENCE: REL_REDUCTION_OF_F_<=_FACTR*EPSMCH",
         "nOverflow": 0,
-        "fval": 31.908193331241456
+        "fval": 30.218410082030537
       },
       "prior_solution": [
         {
@@ -2769,7 +2769,7 @@
           "values": [
             0.5882353498539897,
             0.5882362412830632,
-            0.5882352669895348
+            0.5882352669895345
           ]
         },
         {
@@ -2778,12 +2778,12 @@
             3
           ],
           "values": [
-            1.6999953790850493,
-            1.700008186438064,
-            1.7000002215599785
+            1.6999953790850495,
+            1.7000081864380643,
+            1.7000002215599788
           ]
         },
-        -1.070024831801566,
+        -1.0700248318015662,
         {
           "funcalls": 10,
           "nit": 9,
@@ -2817,6 +2817,16 @@
         "objectives_sticky"
       ],
       "reason": "Exclude sticky self-mass on the padded source row."
+    },
+    {
+      "date": "2026-12-24",
+      "cases": [
+        "objectives",
+        "objectives_sticky",
+        "optimize_regular",
+        "optimize_sticky"
+      ],
+      "reason": "Score and optimize one Dirichlet row per state. The padded transition row had no transitions and no prior term to cancel it, yet entered the HDP linear terms and the stick statistics."
     }
   ]
 }

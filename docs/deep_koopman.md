@@ -4,8 +4,11 @@ This experimental option trains a neural encoder and decoder inside offline
 split/merge inference. It shares one representation across regimes. The
 [affine Koopman model](koopman_autoencoder.md) remains the default.
 
-The [adaptive Koopman extension](adaptive_koopman.md) uses a Beta–Bernoulli
-prior for nonlinear features and supports an optional tempered search.
+The nonlinear part comes in two versions. The MLP on this page is the default,
+with random or [PCA initialization](#controlling-initialization). The
+[adaptive Koopman extension](adaptive_koopman.md) replaces it with a
+Beta–Bernoulli prior over nonlinear features. Both support an optional
+[tempered search](adaptive_koopman.md#optional-tempered-search).
 
 ## Run a paired experiment
 
@@ -40,13 +43,70 @@ are installed.
 | `--deep-rounds` | 10 | Maximum attempted neural updates, subject to normal inference stopping |
 | `--deep-samples` | 2 | Reparameterized samples per row for the reconstruction expectation |
 | `--deep-learning-rate` | 0.001 | Adam learning rate in both training phases |
+| `--deep-initialization` | `random` | MLP only. Choose `pca` for initial weights derived from the calibration data |
+| `--deep-pretrain-seed` | `--seed` | Select calibration rows, initialize random weights or feature directions and shuffle pretraining batches |
+| `--deep-init-seed` | Pretraining seed | MLP only. Override only the initial random weights |
 
 Use offline `split_merge`, one output, CPU, final scoring, conjugate batch
-updates, fixed identity C, and shared diagonal Sigma. All three clocks,
-constant input, soft or hard assignments, and ordered or ergodic topology
-use the native inference paths. D0 calibration uses the initial code means
+updates, fixed identity C, and shared diagonal Sigma. Constant input and
+soft or hard assignments use the native inference paths. The two cluster
+clocks and physical clock support ordered or ergodic topology. The
+[shared clock](shared_clock.md) requires ergodic topology and learned
+per-regime dynamics. D0 calibration uses the initial code means
 once. Neural fits currently exclude online and legacy inference, warping,
 prior screening and affine rotation controls.
+
+## Controlling initialization
+
+The Python equivalents on `deep_koopman_observation` are `initialization`,
+`pretrain_seed` and `init_seed`. Existing recipes use `random_state` for all
+three stochastic stages. The experiment runners pass `--seed` as
+`random_state` and also seed the numerical backend.
+
+To isolate the effect of initial weights, hold `--seed 42` fixed and vary
+`--deep-init-seed`. To start with the same pretrained network across runs
+on identical inputs, use `--deep-pretrain-seed 42` and vary `--seed`.
+Neural update batches and Monte Carlo draws still use `--seed`. For an
+end-to-end robustness study, vary the pretraining seed as well. A fixed
+pretraining seed can reproduce a poor representation just as reliably as
+a good one.
+
+With `--deep-initialization pca`, the initial encoder and decoder implement a
+principal component projection and reconstruction of the standardized
+calibration rows. This works because SiLU(x) − SiLU(−x) = x. Paired hidden
+units carry the positive and negative inputs. All layers are then trained
+on the original observations using the usual loss. This option requires
+at least as many calibration rows and input features as code dimensions.
+It is incompatible with `--deep-init-seed`. Row selection and batch order
+still depend on the pretraining seed. Near-tied singular values can yield
+different bases across machines.
+
+## Recurrence and the shared path
+
+Use a [persistence gate](persistence_gate.md) with an ergodic HMM, a
+nonsticky preset and either cluster clock or the shared clock. For example,
+
+```bash
+python examples/synthetic_lds_clustering.py --representation koopman \
+  --koopman-deep --components 3 --image-size 8 8 --segment-length 10 \
+  --dynamics-clock shared-clock --persistence-gate recurrent \
+  --hdp-preset max --exploration-steps 2 --iterations 3
+```
+
+With `shared-clock`, every frame has one state. The recurrent gate adds
+evidence from outgoing transitions to the smoother. Training the encoder
+uses the resulting state mean once per frame. The shared noise update
+uses encoder variances before the final pass. Scoring includes the variance
+correction once after smoothing, even when the gate updates the path again.
+
+With either cluster clock, the gate reads each regime's state moments and
+the network uses responsibility-weighted trajectories. Compare
+`--persistence-gate constant` at the same clock to isolate the effect of
+state-dependent switching. The default `none` disables the gate.
+
+The runners save `persistence_gates.npz` for gated fits and `shared_path.npz`
+for the shared clock. Check the gate diagnostics and the outer stopping reason
+separately in `results.json`.
 
 ## Python API
 
@@ -83,7 +143,9 @@ y_t \mid a_t \sim \mathcal N(g_\theta(a_t),R).
 $$
 
 The encoder has two SiLU hidden layers of widths 2h and h followed by mean
-and log-variance heads. Here h is the larger of 16 and the code dimension.
+and log-variance heads. By default h is the larger of 16 and the code dimension.
+For PCA initialization h is the larger of 16 and twice the code dimension,
+so experiments above eight components also change hidden width.
 The decoder reverses the hidden widths. Pretraining
 standardizes the input and minimizes reconstruction error. The initial code
 means are standardized per coordinate with an inverse scaling inside the

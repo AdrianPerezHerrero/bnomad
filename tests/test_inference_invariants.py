@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import unittest
 
 import numpy as np
+from scipy.special import gammaln, logsumexp
 import torch
 
 from hdpgpc import HDPGPC
@@ -246,7 +247,7 @@ class NumericalInvariants(unittest.TestCase):
                 theta, pi = b._calcThetaFull(counts, start, k + 1)
                 rho, omega = b.rho.numpy(), b.omega.numpy()
                 args = (rho, omega, b.transAlpha, b.startAlpha, b.kappa, b.gamma)
-                reference = b.L_top(*args) - b.c_Dir(theta.numpy()) - b.c_Dir(pi.numpy())
+                reference = b.L_top(*args) - b.c_Dir(theta[:k].numpy()) - b.c_Dir(pi.numpy())
                 score = b.calcELBO_LinearTerms(
                     *args,
                     theta.numpy(),
@@ -255,6 +256,84 @@ class NumericalInvariants(unittest.TestCase):
                     np.pad(counts.numpy(), ((0, 1), (0, 1))),
                 )
                 self.assertAlmostEqual(score, reference, places=9)
+
+    def test_hdp_score_is_a_lower_bound_of_the_exact_transition_evidence(self):
+        # p(counts, start) = E over the sticks of a product of Dirichlet-multinomials,
+        # integrated on a grid. A padding row scored as a real one breaks the bound
+        # at small transition concentrations.
+        def dirichlet_multinomial(prior, n):
+            return (gammaln(prior.sum(-1)) - gammaln(prior.sum(-1) + n.sum())
+                    + (gammaln(prior + n) - gammaln(prior)).sum(-1))
+
+        nodes, weights = np.polynomial.legendre.leggauss(200)
+        u, w = (nodes + 1) / 2, weights / 2
+        gaps = {}
+        for k, alpha, kappa in itertools.product((1, 2), (0.01, 3.0, 30.0), (0.0, 1000.0)):
+            with self.subTest(k=k, alpha=alpha, kappa=kappa):
+                b = config(initial=k).build_model()
+                b.transAlpha, b.startAlpha, b.gamma, b.kappa = alpha, 1.0, 1.0, kappa
+                counts = torch.tensor([[40., 3.], [2., 25.]], dtype=torch.float64)[:k, :k]
+                start = torch.eye(k, dtype=torch.float64)[0]
+                b.M = k
+                b.reinit_global_params(k, counts, start)
+                for _ in range(30):
+                    b.transTheta, b.startTheta = b._calcThetaFull(counts, start, k + 1)
+                    b.rho, b.omega = b.find_optimum_rhoOmega()
+                b.transTheta, b.startTheta = b._calcThetaFull(counts, start, k + 1)
+                pairs = torch.stack((torch.zeros_like(counts), counts))
+                score = float(b.elbo_Linears(start.expand(2, k), pairs))
+
+                sticks = np.stack([g.ravel() for g in np.meshgrid(*[u] * k, indexing='ij')], -1)
+                mass = np.log(np.stack([g.ravel() for g in np.meshgrid(*[w] * k, indexing='ij')], -1)).sum(-1)
+                rest = np.cumprod(np.c_[np.ones(len(sticks)), 1 - sticks], axis=1)
+                beta = np.c_[sticks * rest[:, :-1], rest[:, -1]]
+                log = mass + np.log(beta[:, 0])  # the start state; Beta(1, 1) sticks have density one
+                for row in range(k):
+                    prior = alpha * beta + kappa * np.eye(k + 1)[row]
+                    log = log + dirichlet_multinomial(prior, np.r_[counts[row].numpy(), 0.])
+                exact = logsumexp(log)
+                self.assertLessEqual(score, exact + 1e-6)
+                gaps[k, alpha, kappa] = exact - score
+        # The bound is also tight where the concentration is small and not sticky.
+        self.assertLess(gaps[1, 0.01, 0.0], 1.0)
+        self.assertLess(gaps[2, 0.01, 0.0], 2.5)
+
+    def test_hdp_padding_row_enters_neither_the_score_nor_the_sticks(self):
+        b = config(initial=3).build_model()
+        counts = torch.arange(9., dtype=torch.float64).reshape(3, 3)
+        theta, pi = b._calcThetaFull(counts, torch.eye(3, dtype=torch.float64)[0], 4)
+        changed = theta.clone()
+        changed[3] = torch.tensor([5., .1, 2., 9.])
+        args = (b.rho.numpy(), b.omega.numpy(), b.transAlpha, b.startAlpha, b.kappa, b.gamma)
+        for value, other in zip(b.find_optimum_rhoOmega(pi, theta), b.find_optimum_rhoOmega(pi, changed)):
+            torch.testing.assert_close(value, other, rtol=0, atol=0)
+        score, other = (b.calcELBO_LinearTerms(*args, t.numpy(), pi.numpy(), np.eye(4)[0],
+                                               np.pad(counts.numpy(), ((0, 1), (0, 1))))
+                        for t in (theta, changed))
+        self.assertAlmostEqual(score, other, places=9)
+
+    def test_hdp_stick_update_maximizes_the_score(self):
+        rng = np.random.default_rng(3)
+        for k, alpha, kappa in itertools.product((2, 4), (0.01, 10.0), (0.0, 50.0)):
+            with self.subTest(k=k, alpha=alpha, kappa=kappa):
+                b = config(initial=k).build_model()
+                b.M, b.transAlpha, b.startAlpha, b.gamma, b.kappa = k, alpha, 1.0, 1.0, kappa
+                counts = torch.tensor(rng.poisson(5., (k, k)) + 30. * np.eye(k))
+                start = torch.eye(k, dtype=torch.float64)[0]
+                b.reinit_global_params(k, counts, start)
+                theta, pi = b._calcThetaFull(counts, start, k + 1)
+                rho, omega = (v.numpy() for v in b.find_optimum_rhoOmega(pi, theta))
+
+                def score(rho, omega):
+                    return b.calcELBO_LinearTerms(
+                        rho, omega, alpha, 1.0, kappa, 1.0, theta.numpy(), pi.numpy(),
+                        np.pad(start.numpy(), (0, 1)), np.pad(counts.numpy(), ((0, 1), (0, 1))))
+
+                best = score(rho, omega)
+                for _ in range(40):
+                    step = rng.normal(scale=.05, size=(2, k))
+                    odds = np.log(rho / (1 - rho)) + step[0]
+                    self.assertLessEqual(score(1 / (1 + np.exp(-odds)), omega * np.exp(step[1])), best + 1e-6)
 
     def test_single_stick_objective_and_gradient_match_general_path(self):
         rng = np.random.default_rng(42)

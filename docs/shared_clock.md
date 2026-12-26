@@ -46,13 +46,19 @@ the normalized off-diagonal part of the HDP row.
 - Use `cluster-clock-jump` when a new bout says nothing about where the last one ended,
   such as separate trials or episodes.
 
+Their scores refer to the same observations and can be compared. On generated data the
+score picked the clock that had produced the data, by about 700 to 1,300 nats over
+2,000 frames.
+
 ## Requirements
 
 Offline `split_merge` with full-batch Bayesian updates (`conjugate_batch`, final
 scoring), ergodic topology, one output without SNR weights, no warping, CPU, a learned
 transition matrix per cluster and a common decoder. This can be a fixed decoder
-(PCA, autoencoder, Fourier or wavelet) or a Koopman decoder. For [adaptive Koopman](adaptive_koopman.md),
-the smoothed trajectory provides targets for the encoder at every frame. Other combinations raise an error. Classifying new batches,
+(PCA, autoencoder, Fourier or wavelet), affine Koopman, or an identity observation in
+code space ([Deep Koopman](deep_koopman.md#recurrence-and-the-shared-path) and
+[adaptive Koopman](adaptive_koopman.md)). In code space the smoothed trajectory provides
+targets for the encoder at every frame. Other combinations raise an error. Classifying new batches,
 fitting given labels and predictive prior screening are not supported.
 
 ## Estimation
@@ -73,6 +79,14 @@ Labels and path factorize, \(q(z)\,q(x)\).
   dynamics enter at their posterior means and pay their KL terms.
 
 Changing one label can move the whole path, so every proposal refits all
-clusters. Check the [coupled convergence diagnostics](persistence_gate.md#shared-clock-feedback)
+clusters. With 16 clusters and 3,100 frames of a 10-dimensional state, smoothing
+takes about 0.1 s and scoring 0.05 s. Check the
+[coupled convergence diagnostics](persistence_gate.md#shared-clock-feedback)
 when using a recurrent gate. The gate and trajectory can settle while label
 probabilities are still changing.
+
+**Label updates are cautious.** The path is smoothed under the current labels and
+therefore favours them. On generated data, starting from the true labels
+gave a higher ARI than starting from corrupted ones (0.82 against 0.71). Scoring each
+frame with its label left out of the smoother was tried and rejected: it counts the
+evidence of neighbouring frames repeatedly and lowered ARI to 0.38.

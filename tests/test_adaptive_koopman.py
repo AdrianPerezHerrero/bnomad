@@ -160,6 +160,23 @@ class AdaptiveKoopmanTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'soft ergodic'):
             HDPGPC(section(cfg, inference=dict(hard_assignments=True))).fit(data, temperatures=(2., 1.))
 
+    def test_pretraining_seed_applies_but_mlp_weight_starts_do_not(self):
+        from hdpgpc.emissions._deep_koopman import DeepKoopman
+        data = switching(n=36)
+        def options(**kw):
+            return deep_koopman_observation(np.arange(6), components=2, beta_features=6, max_samples=20, **kw).options
+        self.assertFalse({'initialization', 'init_seed', 'pretrain_seed'} & set(options()))
+        a, b, c = [DeepKoopman(data, 2, options(**kw)) for kw in (
+            dict(random_state=4, pretrain_seed=17), dict(random_state=7, pretrain_seed=17), dict(random_state=17))]
+        # Same rows and feature directions, with independent evaluation draws.
+        for other in (b, c):
+            np.testing.assert_array_equal(a.indices, other.indices)
+            torch.testing.assert_close(a.net.direction, other.net.direction, atol=0, rtol=0)
+        self.assertNotEqual(a.local_score, b.local_score)
+        for kw in (dict(initialization='pca'), dict(init_seed=3)):
+            with self.assertRaisesRegex(ValueError, 'MLP weights'):
+                options(**kw)
+
     def test_affine_and_nonlinear_calibration(self):
         from hdpgpc.emissions._deep_koopman import DeepKoopman
         rng = np.random.default_rng(42)
@@ -186,6 +203,9 @@ class AdaptiveKoopmanTests(unittest.TestCase):
         self.assertEqual(init.options['slab_scale'], .4)
         with self.assertRaisesRegex(ValueError, 'require --deep-beta-features'):
             _koopman.validate(parser.parse_args(['--koopman-deep', '--deep-beta-mass', '2']))
+        for flags in (['--deep-initialization', 'pca'], ['--deep-init-seed', '3']):
+            with self.assertRaisesRegex(ValueError, 'MLP weights'):
+                _koopman.validate(parser.parse_args(['--koopman-deep', '--deep-beta-features', '12', *flags]))
 
 
 class AdaptiveRunnerTests(unittest.TestCase):
@@ -248,6 +268,16 @@ class AdaptiveRunnerTests(unittest.TestCase):
                 self.assertEqual(options['steps'], 3)
                 expected = {'deep': None, 'linear-code': 0}.get(arm, 12)
                 self.assertEqual(options.get('beta_features'), expected)
+
+    def test_weight_start_only_reaches_the_mlp_arm(self):
+        for flags, key, value in [(['--deep-initialization', 'pca'], 'initialization', 'pca'),
+                                  (['--deep-init-seed', '3'], 'init_seed', 3)]:
+            args = self.options(*flags, '--deep-pretrain-seed', '9')
+            for arm in self.runner.ARMS[1:]:
+                options = self.config(args, 'worm1', arm).observation.deep_koopman
+                self.assertEqual(options['pretrain_seed'], 9)
+                self.assertEqual(options.get(key), value if arm == 'deep' else None)
+            self.assertIsNone(self.config(args, 'worm1', 'affine').observation.deep_koopman)
 
     def test_joint_adaptive_gate_path_and_tempered_assignments(self):
         from copy import copy
