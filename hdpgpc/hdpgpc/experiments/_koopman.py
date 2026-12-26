@@ -19,11 +19,12 @@ def add_arguments(parser):
                         help='Use a variational neural code with identity C (offline split_merge).')
     parser.add_argument('--deep-epochs', type=int, default=SUPPRESS, help='Reconstruction pretraining epochs (100).')
     parser.add_argument('--deep-initialization', choices=('random', 'pca'), default=SUPPRESS,
-                        help='Initial neural weights before pretraining (default random).')
+                        help='Initial neural weights before pretraining (default pca).')
     parser.add_argument('--deep-pretrain-seed', type=int, default=SUPPRESS,
-                        help='Seed calibration rows, initial weights and pretraining order (default: --seed).')
+                        help='Seed calibration rows, random weights and pretraining order (default: --seed).')
     parser.add_argument('--deep-init-seed', type=int, default=SUPPRESS,
-                        help='Override only the initial random weights (default: --deep-pretrain-seed).')
+                        help='Override only the initial weights of --deep-initialization random '
+                             '(default: --deep-pretrain-seed).')
     parser.add_argument('--deep-steps', type=int, default=SUPPRESS,
                         help='Neural gradient steps per retained partition (5). Zero freezes the network.')
     parser.add_argument('--deep-rounds', type=int, default=SUPPRESS, help='Maximum neural update rounds (10).')
@@ -33,8 +34,8 @@ def add_arguments(parser):
 
 def validate(args):
     if getattr(args, 'koopman_deep', False):
-        if hasattr(args, 'deep_init_seed') and getattr(args, 'deep_initialization', 'random') != 'random':
-            raise ValueError('--deep-init-seed only applies to random initialization')
+        if hasattr(args, 'deep_init_seed') and getattr(args, 'deep_initialization', None) != 'random':
+            raise ValueError('--deep-init-seed requires --deep-initialization random')
         for key in ('deep_init_seed', 'deep_pretrain_seed'):
             if not 0 <= getattr(args, key, 0) < 2**32:
                 raise ValueError(f"--{key.replace('_', '-')} must be in [0, 2**32)")
@@ -97,6 +98,7 @@ def save_fit(model, values, directory, metadata):
         r2 = float(1 - np.sum((y - reconstruction)**2) / total) if total > 0 else None
         updates = sum(row['accepted'] for row in neural.history)
         metadata.update(koopman_deep=True, koopman_updates=updates, neural_history=neural.history,
+                        deep_initialization=neural.options.get('initialization', 'random'),
                         calibration_fit_rows=neural.indices.tolist(), reconstruction_r2_in_sample=r2,
                         decoder_is_fixed=neural.options['steps'] == 0,
                         reconstruction_entropy_mc=neural.local_score)

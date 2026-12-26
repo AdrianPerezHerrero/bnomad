@@ -3,6 +3,13 @@
 - Added optional [Deep Koopman](docs/deep_koopman.md) for offline split/merge
   fits. The encoder learns Gaussian codes from the smoothed state trajectories.
   Use `--koopman-deep` to enable it and `--deep-steps 0` for the frozen control.
+- Deep Koopman networks now start from a principal component projection of the
+  calibration rows. Use `--deep-initialization random` to reproduce earlier
+  commands. Saved configurations keep their original start. Requests for more
+  components than the calibration rows support stop with an error, and
+  `--deep-init-seed` requires the random start.
+- A numerical failure in a Deep Koopman neural update now rejects that update
+  and keeps the current fit instead of ending inference.
 
 - Fixed online HDP counts and growth, sticky scoring of the inactive slot,
   the legacy cluster limit and HMM inference under extreme score differences.

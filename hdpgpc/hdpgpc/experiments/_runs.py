@@ -230,11 +230,10 @@ def log_configuration(config, args, *, source='configured'):
         source = 'Deep Koopman Gaussian codes'
         print(f"Deep Koopman: epochs={options['epochs']}, steps={options['steps']}, "
               f"rounds={options['rounds']}, MC samples={options['samples']}")
-        if any(key in options for key in ('initialization', 'init_seed', 'pretrain_seed')):
-            pretrain = options.get('pretrain_seed', options['seed'])
-            start = options.get('initialization', 'random')
-            weights = 'PCA' if start == 'pca' else f"random (seed={options.get('init_seed', pretrain)})"
-            print(f"Deep Koopman weights={weights}, pretraining seed={pretrain}, update seed={options['seed']}")
+        pretrain = options.get('pretrain_seed', options['seed'])
+        start = options.get('initialization', 'random')
+        weights = 'PCA' if start == 'pca' else f"random (seed={options.get('init_seed', pretrain)})"
+        print(f"Deep Koopman weights={weights}, pretraining seed={pretrain}, update seed={options['seed']}")
     print(f'Schedule={args.schedule}; HMM={config.hdp.hmm_switch}; topology={config.hdp.transition_topology}; '
           f'alignment={config.alignment.policy}; fit_gp={config.emission.fit_gp}')
     if config.hdp.persistence_gate != 'none':

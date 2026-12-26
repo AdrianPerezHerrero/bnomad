@@ -15,6 +15,9 @@ from torch import nn
 from ._fixed_observation import AffineGaussianObservation
 from ._observation import ObservationPolicy
 
+# Smallest calibration spread of a code, in standardized input units.
+CODE_SCALE_FLOOR = 1e-5
+
 
 def validate_options(options):
     required = {'grid', 'epochs', 'steps', 'rounds', 'samples', 'learning_rate',
@@ -27,7 +30,7 @@ def validate_options(options):
         if key in options and (type(options[key]) is not int or not 0 <= options[key] < 2**32):
             raise ValueError(f'Deep Koopman {key} must be an integer in [0, 2**32)')
     if 'init_seed' in options and options.get('initialization') == 'pca':
-        raise ValueError('Deep Koopman init_seed only applies to random initialization')
+        raise ValueError("Deep Koopman init_seed requires initialization='random'")
     grid = np.asarray(options['grid'])
     if (not isinstance(options['grid'], np.ndarray) or grid.ndim != 2 or grid.shape[1] != 1
             or not len(grid) or not np.isfinite(grid).all()):
@@ -63,7 +66,7 @@ class DeepKoopmanInitialization(AffineGaussianObservation):
 def deep_koopman_observation(grid, *, components, epochs=100, steps=5, rounds=10,
                              samples=2, learning_rate=0.001, max_samples=400,
                              sampling='uniform', random_state=0, noise_floor=1e-6,
-                             initialization='random', init_seed=None, pretrain_seed=None):
+                             initialization='pca', init_seed=None, pretrain_seed=None):
     """Build the code-space observation. Neural calibration happens during fit."""
     if type(components) is not int or components < 1:
         raise ValueError('Deep Koopman requires positive integer components')
@@ -71,6 +74,7 @@ def deep_koopman_observation(grid, *, components, epochs=100, steps=5, rounds=10
     options = dict(grid=grid[:, None] if grid.ndim == 1 else grid.copy(), epochs=epochs,
                    steps=steps, rounds=rounds, samples=samples, learning_rate=learning_rate,
                    max_samples=max_samples, sampling=sampling, seed=random_state, noise_floor=noise_floor)
+    # Recipes saved before PCA became the default have no entry and mean random.
     if initialization != 'random':
         options['initialization'] = initialization
     if init_seed is not None:
@@ -79,7 +83,8 @@ def deep_koopman_observation(grid, *, components, epochs=100, steps=5, rounds=10
         options['pretrain_seed'] = pretrain_seed
     validate_options(options)
     if initialization == 'pca' and components > len(grid):
-        raise ValueError('PCA initialization requires components <= input features')
+        raise ValueError("PCA initialization requires components <= input features. "
+                         "Reduce components or use initialization='random'")
     eye = np.eye(components)
     return DeepKoopmanInitialization(eye, eye, np.arange(components)[:, None],
                                      np.zeros(components), eye, options)
@@ -114,8 +119,12 @@ def _paired_frame(width, dim):
     """Orthonormal cosine columns and their negatives, spreading each PC across units."""
     n = width // 2
     rows = torch.arange(n, dtype=torch.float64)[:, None] + .5
-    basis = torch.cos((math.pi / n) * rows * torch.arange(dim)) * math.sqrt(2 / n)
-    basis[:, 0] /= math.sqrt(2)
+    if dim == 1:
+        # A constant column alone would give every unit the same weights for good.
+        basis = torch.cos((math.pi / n) * rows * .5) * math.sqrt(2 / n)
+    else:
+        basis = torch.cos((math.pi / n) * rows * torch.arange(dim)) * math.sqrt(2 / n)
+        basis[:, 0] /= math.sqrt(2)
     return torch.cat((basis, -basis))
 
 
@@ -157,9 +166,12 @@ class CodeNetwork(nn.Module):
     def _initialize_pca(self, standardized):
         """Start exactly at a PCA reconstruction using SiLU(u) - SiLU(-u) = u."""
         dim = self.location.out_features
-        if dim > min(standardized.shape):
-            raise ValueError('PCA initialization needs at least one calibration row and feature per component')
-        axes = torch.linalg.svd(standardized, full_matrices=False).Vh[:dim]
+        _, singular, axes = torch.linalg.svd(standardized, full_matrices=False)
+        supported = int((singular > CODE_SCALE_FLOOR * math.sqrt(len(standardized))).sum())
+        if dim > supported:
+            raise ValueError(f'The calibration rows support {supported} PCA components, not {dim}. '
+                             "Reduce components or use initialization='random'")
+        axes = axes[:dim]
         # Choose a consistent sign for each principal direction.
         pivots = axes.gather(1, axes.abs().argmax(1, keepdim=True))
         axes = axes * pivots.sign()
@@ -193,7 +205,7 @@ class CodeNetwork(nn.Module):
         with torch.no_grad():
             mean, _ = self.encode(y)
             self.location_center.copy_(mean.mean(0))
-            self.location_scale.copy_(mean.std(0, unbiased=False).clamp_min(1e-5))
+            self.location_scale.copy_(mean.std(0, unbiased=False).clamp_min(CODE_SCALE_FLOOR))
             fitted = self.decode(self.encode(y)[0])
             self.noise.copy_((fitted - y).square().mean(0).clamp_min(options['noise_floor']))
 
@@ -256,6 +268,12 @@ class DeepKoopman:
         if not math.isfinite(self.local_score):
             raise FloatingPointError('Nonfinite Deep Koopman reconstruction or entropy')
 
+    def with_history(self, history):
+        """Share this network and its codes under an updated training record."""
+        shared = copy(self)
+        shared.history = history
+        return shared
+
     def advance(self, state):
         """Optimize only neural parameters, holding the accepted state moments fixed."""
         options = self.options
@@ -280,9 +298,13 @@ class DeepKoopman:
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
-        candidate._refresh()
-        gain = candidate.local_score - self.local_score + float(
-            cost(self.mean, self.variance, slice(None)) - cost(candidate.mean, candidate.variance, slice(None)))
-        chosen = candidate if gain > 0 else copy(self)
-        chosen.history = self.history + [dict(neural_gain=gain, accepted=gain > 0)]
-        return chosen
+        try:
+            candidate._refresh()
+            gain = candidate.local_score - self.local_score + float(
+                cost(self.mean, self.variance, slice(None)) - cost(candidate.mean, candidate.variance, slice(None)))
+            if not math.isfinite(gain):
+                raise FloatingPointError('Nonfinite Deep Koopman neural gain')
+        except FloatingPointError as error:
+            return self.with_history(self.history + [dict(neural_gain=None, accepted=False, error=str(error))])
+        return (candidate if gain > 0 else self).with_history(
+            self.history + [dict(neural_gain=gain, accepted=gain > 0)])
