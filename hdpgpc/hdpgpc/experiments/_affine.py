@@ -2,9 +2,9 @@
 from dataclasses import replace
 import numpy as np
 from ..config import (HDPGPCConfig, HDPConfig, GPEmissionConfig, DynamicsConfig,
-    AlignmentConfig, MatrixPolicyConfig,
+    AlignmentConfig, MatrixPolicyConfig, MultiOutputConfig,
     NoisePolicyConfig, with_mfa_emission, with_fixed_observation_model)
-from ._arguments import inference_config, numerical_config
+from ._arguments import inference_config, numerical_config, persistence_gate_options
 from ._arguments import lds_update, with_noise_prior
 
 
@@ -23,8 +23,10 @@ def make_config(args, initialization, *, dynamic):
             bayesian_params=True, free_deg_MNIV=args.lds_degrees,
             lds_update=lds_update(args), lds_scoring='final', lds_step_size=args.lds_step_size),
         alignment=AlignmentConfig(policy='none'),
+        multi_output=MultiOutputConfig(use_snr=False),
         hdp=HDPConfig(hdp_hyp=args.hdp_preset, hmm_switch=args.hmm_switch,
-            max_models=args.max_clusters, transition_topology=args.transition_topology),
+            max_models=args.max_clusters, transition_topology=args.transition_topology,
+            **persistence_gate_options(args)),
         inference=inference_config(args, schedule='offline', warp=False),
         numerics=numerical_config(args))
     if args.representation == 'mfa':

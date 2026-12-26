@@ -380,6 +380,12 @@ class HDPVariational:
             if (alpha, kappa, gamma) != (self.transAlpha, self.kappa, self.gamma):
                 raise ValueError('Ordered ELBO must use the configured transition prior')
             return _topology.linear_terms(self._state, transStateCount, rho, omega, transTheta)
+        # The gated HDP has exactly one redraw row per existing regime. The
+        # extra destination column carries new-state mass, but its source row
+        # is only storage padding. Keep ungated fits on their existing score.
+        if getattr(self._state, 'persistence_gate', 'none') != 'none':
+            transTheta = transTheta[:rho.size]
+            transStateCount = transStateCount[:rho.size]
         transStateCount_ = transStateCount
         Ltop = self.L_top(rho=rho, omega=omega, alpha=alpha, startAlpha=startAlpha, kappa=kappa, gamma=gamma)
         LdiffcDir = - self.c_Dir(transTheta) - self.c_Dir(startTheta)
@@ -519,9 +525,12 @@ class HDPVariational:
         def array(value):
             return self.cond_to_numpy(self.cond_cpu(value)) if value is not None else None
 
+        rows = array(self.transTheta if transTheta is None else transTheta)
+        if getattr(self._state, 'persistence_gate', 'none') != 'none':
+            rows = rows[:self.M if M is None else M - 1]
         try:
             rho, omega, self.OptimizerInfo = _fit_sticks(
-                array(self.transTheta if transTheta is None else transTheta),
+                rows,
                 array(self.startTheta if startTheta is None else startTheta),
                 array(getattr(self, 'rho', None) if rho is None else rho),
                 array(getattr(self, 'omega', None) if omega is None else omega),

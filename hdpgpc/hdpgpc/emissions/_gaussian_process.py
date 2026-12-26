@@ -9,7 +9,7 @@ import torch
 import math
 from bisect import bisect_right
 from ..dynamics._models import _LINEAR, _STATIC
-from ..dynamics import _bouts, _clock, _trajectory
+from ..dynamics import _bouts, _clock, _shared_state, _trajectory
 from ..dynamics._distributions import matrix_normal_inv_wishart, inv_wishart
 dtype = torch.float64
 torch.set_default_dtype(dtype)
@@ -867,6 +867,8 @@ class GaussianProcessEmission:
         if _clock.enabled(self):
             return torch.stack([_clock.observation_score(self,x_trains[t],y_trains[t],t)
                                 for t in range(n_samps)])
+        if _shared_state.enabled(self):
+            return _shared_state.observation_scores(self, y_trains)
 
         device = x_trains.device if torch.is_tensor(x_trains) else x_trains[0].device
         sq_err = torch.zeros(n_samps, device=device, dtype=torch.float64)
@@ -1008,6 +1010,8 @@ class GaussianProcessEmission:
             scores=_clock.latent_scores(self,len(x_trains))
             result[:len(scores)]=scores
             return result
+        if _shared_state.enabled(self):
+            return _shared_state.latent_scores(self)
 
         sq_err = torch.zeros(x_trains.shape[0], device=x_trains[0].device)
         if self.N == 0:

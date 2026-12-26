@@ -228,10 +228,16 @@ def log_configuration(config, args, *, source='configured'):
     options = config.observation.deep_koopman
     if options is not None:
         source = 'Deep Koopman Gaussian codes'
-        print(f"Deep Koopman: epochs={options['epochs']}, steps={options['steps']}, "
+        calibration = (f"beta_features={options['beta_features']}, beta_mass={options['beta_mass']}, "
+                       f"slab_scale={options['slab_scale']}" if 'beta_features' in options
+                       else f"epochs={options['epochs']}")
+        print(f"Deep Koopman: {calibration}, steps={options['steps']}, "
               f"rounds={options['rounds']}, MC samples={options['samples']}")
     print(f'Schedule={args.schedule}; HMM={config.hdp.hmm_switch}; topology={config.hdp.transition_topology}; '
           f'alignment={config.alignment.policy}; fit_gp={config.emission.fit_gp}')
+    if config.hdp.persistence_gate != 'none':
+        print(f'Persistence gate={config.hdp.persistence_gate}; '
+              f'weight scale={config.hdp.gate_weight_scale:g}')
     if config.hdp.transition_topology == 'left_to_right':
         print(f'Ordered HDP solver={config.inference.ordered_hdp_solver}')
     if args.schedule == 'offline':
@@ -280,6 +286,16 @@ def save_mfa_posteriors(model, directory):
             joint_mean=array(posterior.m_mean), column_precision=array(posterior.m_r_cov),
             noise_scale=array(posterior.scale), degrees=posterior.n0,
             intercept_count=owner.intercepts)
+
+
+def save_switching_posteriors(model, directory):
+    """Export the retained gate and shared state posteriors when enabled."""
+    gates = getattr(model, 'persistence_gates_', None)
+    if gates is not None:
+        np.savez_compressed(directory / 'persistence_gates.npz', **gates)
+    path = getattr(model, 'shared_path_', None)
+    if path is not None:
+        np.savez_compressed(directory / 'shared_path.npz', **path)
 
 
 def save_results(run, model, values, labels, grid, args, *, ordered,
@@ -388,6 +404,7 @@ def save_results(run, model, values, labels, grid, args, *, ordered,
         f'output_{output}_cluster_{cluster}_{name}': matrix
         for output, group in enumerate(matrices) for cluster, parameters in group.items()
         for name, matrix in parameters.items() if name in ('A', 'C', 'Gamma', 'Sigma', 'b')})
+    save_switching_posteriors(model, run.path)
     if getattr(model, '_noise_prior', None) is not None:
         np.savez_compressed(run.path / 'noise_prior.npz', Sigma=model._noise_prior['Sigma'],
                             Gamma=model._noise_prior['Gamma'])

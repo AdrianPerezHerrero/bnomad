@@ -58,7 +58,7 @@ def statistics(state, resp, parent, values):
         keep &= retained
     retained = torch.where(keep)[0]
     source, target = retained[:-1], retained[1:]
-    if getattr(state, 'dynamics_clock', 'cluster-clock') in ('physical-clock', 'cluster-clock-jump'):
+    if getattr(state, 'dynamics_clock', 'cluster-clock') in ('physical-clock', 'cluster-clock-jump', 'shared-clock'):
         adjacent = target - source == 1
         source, target = source[adjacent], target[adjacent]
     if len(target) < 4:

@@ -1,5 +1,10 @@
 # Dynamics clocks
 
+For one continuous state path that carries through regime switches, see
+[shared-clock](shared_clock.md). Combine it with a [recurrent persistence
+gate](persistence_gate.md) for two-way feedback between the trajectory and
+the transitions, including with [adaptive Koopman emissions](adaptive_koopman.md).
+
 The clocks support the optional [constant latent input](latent_equilibrium.md),
 enabled with `--constant-input` or `--latent-equilibrium`. This adds an affine
 transition intercept without changing which observations define a clock step.

@@ -8,25 +8,36 @@ from ..config import with_koopman_emission
 from ..emissions import estimate_koopman_observation
 
 
-def add_arguments(parser):
+def add_arguments(parser, *, select_deep=True):
     from argparse import SUPPRESS
     parser.add_argument('--koopman-steps', type=int, default=SUPPRESS,
                         help='Maximum trust-region steps per shared emission update; each update stops earlier '
                              f'once its rotation is stationary (default {KOOPMAN_STEPS}).')
     parser.add_argument('--koopman-rank', type=int, default=SUPPRESS,
                         help='Whitening rank cap before fitting the subspace (default max(64, components)).')
-    parser.add_argument('--koopman-deep', action='store_true', default=SUPPRESS,
-                        help='Use a variational neural code with identity C (offline split_merge).')
+    if select_deep:
+        parser.add_argument('--koopman-deep', action='store_true', default=SUPPRESS,
+                            help='Use a variational neural code with identity C (offline split_merge).')
     parser.add_argument('--deep-epochs', type=int, default=SUPPRESS, help='Reconstruction pretraining epochs (100).')
     parser.add_argument('--deep-steps', type=int, default=SUPPRESS,
                         help='Neural gradient steps per retained partition (5). Zero freezes the network.')
     parser.add_argument('--deep-rounds', type=int, default=SUPPRESS, help='Maximum neural update rounds (10).')
     parser.add_argument('--deep-samples', type=int, default=SUPPRESS, help='MC samples per observation (2).')
     parser.add_argument('--deep-learning-rate', type=float, default=SUPPRESS, help='Neural Adam rate (0.001).')
+    parser.add_argument('--deep-beta-features', type=int, default=SUPPRESS,
+                        help='Use a beta-process residual with this many candidate features. '
+                             'Zero selects an affine code. PCA replaces MLP pretraining.')
+    parser.add_argument('--deep-beta-mass', type=float, default=SUPPRESS,
+                        help='Beta-process mass per decoder channel (2).')
+    parser.add_argument('--deep-slab-scale', type=float, default=SUPPRESS,
+                        help='Active weight prior SD relative to each channel SD (0.3).')
 
 
 def validate(args):
     if getattr(args, 'koopman_deep', False):
+        if not hasattr(args, 'deep_beta_features') and (
+                hasattr(args, 'deep_beta_mass') or hasattr(args, 'deep_slab_scale')):
+            raise ValueError('Adaptive prior options require --deep-beta-features')
         if (args.schedule != 'offline' or args.offline_strategy != 'split_merge'
                 or args.lds_update not in (None, 'conjugate_batch')):
             raise ValueError('--koopman-deep requires offline split_merge and conjugate_batch')
@@ -89,6 +100,8 @@ def save_fit(model, values, directory, metadata):
                         calibration_fit_rows=neural.indices.tolist(), reconstruction_r2_in_sample=r2,
                         decoder_is_fixed=neural.options['steps'] == 0,
                         reconstruction_entropy_mc=neural.local_score)
+        if 'beta_bernoulli' in fitted:
+            metadata['beta_bernoulli'] = fitted['beta_bernoulli']
         np.savez_compressed(directory / 'koopman.npz', reconstruction=reconstruction,
             **{k: fitted[k] for k in ('codes', 'code_variance', 'C', 'Sigma')},
             **{'network_' + k: v for k, v in fitted['network'].items()})

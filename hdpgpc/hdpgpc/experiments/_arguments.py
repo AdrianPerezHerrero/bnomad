@@ -39,9 +39,10 @@ def noise_multipliers(args):
 
 def add_dynamics_clock_argument(parser):
     parser.add_argument('--dynamics-clock', '--dynamical-clock',
-                        choices=('cluster-clock', 'cluster-clock-jump', 'physical-clock'),
+                        choices=('cluster-clock', 'cluster-clock-jump', 'physical-clock', 'shared-clock'),
                         default='cluster-clock', help='Retained observations, contiguous bouts with independent starts, '
-                        'or a shared regular sampling clock.')
+                        'one chain per cluster on a regular sampling clock, or one state path shared by all clusters '
+                        '(shared-clock: offline split_merge with an affine decoder).')
 
 
 def with_noise_prior(config, args):
@@ -70,12 +71,8 @@ def with_noise_prior(config, args):
     return replace(config, noise_prior=NoisePriorConfig(base=args.noise_base, sigma=sigma, gamma=gamma))
 
 
-def add_common_arguments(parser, *, defaults=None, ordered=False):
-    from ._prior_screen import add_screen_arguments
-    add_screen_arguments(parser)
-    parser.add_argument('--schedule', choices=('offline', 'online', 'online_fast'), default='offline')
-    parser.add_argument('--offline-strategy', choices=('legacy', 'split_merge'), default='legacy',
-                        help='Offline optimizer: sequential birth/deletion or transactional group split/merge.')
+def add_model_arguments(parser):
+    """HDP, dynamics and proposal controls shared by batch experiment runners."""
     from ..inference._proposal_quotas import canonical_name
     parser.add_argument('--offline-candidate-search', '--candidate-search', type=canonical_name,
                         choices=('score_guided', 'noise_aware', 'dynamics', 'combined'), default='combined',
@@ -86,7 +83,7 @@ def add_common_arguments(parser, *, defaults=None, ordered=False):
     parser.add_argument('--offline-representer-selection', choices=('sorted', 'fixed'), default='sorted',
                         help='Reselect offline representatives by score, or preserve their initial seeds.')
     parser.add_argument('--split-merge-refine-steps', type=int, default=3,
-                        help='Local refinement passes per split/merge branch (default: 3).')
+                        help='Local refinement passes per split/merge branch (default: %(default)s).')
     parser.add_argument('--split-merge-stability-patience', type=int, default=3,
                         help='Consecutive stable outer iterations required to stop (default: 3).')
     parser.add_argument('--split-merge-score-rtol', type=float, default=1e-3,
@@ -101,6 +98,12 @@ def add_common_arguments(parser, *, defaults=None, ordered=False):
              'states come mainly from a smaller --sigma-prior. See docs/hdp_presets.md.')
     parser.add_argument('--transition-topology', '--topology', choices=('ergodic', 'left_to_right'), default='ergodic',
                         help='Left-to-right requires HMM assignments and offline split_merge; regimes cannot recur.')
+    parser.add_argument('--persistence-gate', choices=('none', 'constant', 'recurrent'), default='none',
+                        help="Replace the sticky mass by a learned gate: 'recurrent' lets the latent state set the "
+                             "probability of leaving a regime, 'constant' learns one probability per regime. Needs "
+                             'affine observations, offline split_merge and a preset without _sticky.')
+    parser.add_argument('--gate-weight-scale', type=float, default=1.0,
+                        help='Prior deviation of the recurrent gate weights (default: 1).')
     parser.add_argument('--ordered-hdp-solver', '--ordered-hpd-solver',
                         choices=('quadrature', 'row_ratio'), default='row_ratio', action=ExplicitValue,
                         help='Global stick update for left_to_right: row_ratio (default since 2026-12; direct '
@@ -108,10 +111,6 @@ def add_common_arguments(parser, *, defaults=None, ordered=False):
                              'much slower on left-to-right fits). Inactive with ergodic topology. '
                              'See docs/transition_topology.md.')
     parser.add_argument('--lds-degrees', '--lds-degrees-of-freedom', type=int, default=10)
-    parser.add_argument('--lds-update', choices=('conjugate_batch', 'conjugate_sequential',
-                                               'natural_gradient', 'legacy'), default=None)
-    parser.add_argument('--lds-scoring', choices=('final', 'historical'), default='final')
-    parser.add_argument('--lds-step-size', type=float, default=.2)
     add_dynamics_clock_argument(parser)
     from .._defaults import D0_SIGMA_PRIOR, D0_GAMMA_PRIOR
     parser.add_argument('--noise-base', choices=('given', 'd0'), default='d0', action=ExplicitValue,
@@ -129,13 +128,26 @@ def add_common_arguments(parser, *, defaults=None, ordered=False):
                         dest='constant_input_strength', type=float, default=1.0,
                         help='Zero-centered latent intercept prior precision (default: 1).')
     parser.add_argument('--exploration-steps', type=int, default=10)
-    parser.add_argument('--online-history-limit', type=int, default=None,
-                        help='Keep this many full streaming score and label snapshots.')
     parser.add_argument('--hard-assignments', action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument('--birth-lds-kl-per-dimension', action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument('--birth-lds-kl-exponent', type=float, default=1.0,
                         help='Structure scores divide the LDS KL by state dimension ** this (default: 1).')
     parser.add_argument('--verbose', choices=('silent', 'progress', 'debug'), default='progress')
+
+
+def add_common_arguments(parser, *, defaults=None, ordered=False):
+    from ._prior_screen import add_screen_arguments
+    add_screen_arguments(parser)
+    parser.add_argument('--schedule', choices=('offline', 'online', 'online_fast'), default='offline')
+    parser.add_argument('--offline-strategy', choices=('legacy', 'split_merge'), default='legacy',
+                        help='Offline optimizer: sequential birth/deletion or transactional group split/merge.')
+    add_model_arguments(parser)
+    parser.add_argument('--lds-update', choices=('conjugate_batch', 'conjugate_sequential',
+                                               'natural_gradient', 'legacy'), default=None)
+    parser.add_argument('--lds-scoring', choices=('final', 'historical'), default='final')
+    parser.add_argument('--lds-step-size', type=float, default=.2)
+    parser.add_argument('--online-history-limit', type=int, default=None,
+                        help='Keep this many full streaming score and label snapshots.')
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--fit-gp', action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument('--fixed-gp-hyperparameters', dest='fit_gp', action='store_false', help=argparse.SUPPRESS)
@@ -180,6 +192,12 @@ def inference_config(args, *, schedule, warp, refine_default=3, patience_default
         it_limit=args.iterations if schedule == 'offline' else None)
 
 
+def persistence_gate_options(args):
+    """HDPConfig fields of the persistence gate."""
+    return dict(persistence_gate=getattr(args, 'persistence_gate', 'none'),
+                gate_weight_scale=getattr(args, 'gate_weight_scale', 1.0))
+
+
 def numerical_config(args):
     """Use the same reproducible CPU settings across experiment families."""
     from ..config import NumericalConfig
@@ -218,9 +236,23 @@ def validate_common(args):
     if topology == 'left_to_right' and (
             args.schedule != 'offline' or args.offline_strategy != 'split_merge'):
         raise ValueError('left_to_right requires --schedule offline --offline-strategy split_merge')
+    gate = getattr(args, 'persistence_gate', 'none')
+    scale = getattr(args, 'gate_weight_scale', 1.0)
+    if not math.isfinite(scale) or scale <= 0:
+        raise ValueError('gate-weight-scale must be finite and positive')
+    if gate != 'recurrent' and scale != 1.0:
+        raise ValueError('--gate-weight-scale requires --persistence-gate recurrent')
+    if gate != 'none' and getattr(args, 'dynamics_clock', None) == 'physical-clock':
+        raise ValueError('--persistence-gate does not support physical-clock')
+    if (gate != 'none' or getattr(args, 'dynamics_clock', None) == 'shared-clock') and topology != 'ergodic':
+        raise ValueError('Persistence gates and shared-clock require ergodic topology')
+    if gate != 'none' and (args.schedule != 'offline' or args.offline_strategy != 'split_merge'):
+        raise ValueError('--persistence-gate requires --schedule offline --offline-strategy split_merge')
+    if gate != 'none' and 'sticky' in args.hdp_preset:
+        raise ValueError('--persistence-gate replaces the sticky mass: use --hdp-preset less, balanced, more or max')
     if getattr(args, 'min_cluster_samples', 1) < 1:
         raise ValueError('min_cluster_samples must be a positive integer')
-    if (args.iterations < 1 or args.max_clusters < 1 or args.lds_degrees < 3
+    if (args.iterations < 1 or (args.max_clusters is not None and args.max_clusters < 1) or args.lds_degrees < 3
             or args.exploration_steps < 1 or args.birth_plots < 0
             or not math.isfinite(args.lds_step_size) or not 0 < args.lds_step_size <= 1
             or not 0 <= args.seed < 2**32):

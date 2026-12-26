@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from numbers import Integral
+import math
+from numbers import Integral, Real
 
 from ..config import HDPGPCConfig
 from ._results import Prediction, LatentState, UpdateResult, WarpPosterior, _snapshot
@@ -101,14 +102,29 @@ class HDPGPC:
             raise ValueError(f'grid must have shape {expected} (or a shared (points, 1) grid for fit)')
         return data, coordinates
 
-    def fit(self, X, *, grid=None, birth_diagnostic_limit=0) -> HDPGPC:
-        """Fit a fresh model; honor offline or explicitly configured online order."""
+    def fit(self, X, *, grid=None, birth_diagnostic_limit=0, temperatures=()) -> HDPGPC:
+        """Fit a fresh model, optionally proposing annealed split/merge refinements.
+
+        For a soft ergodic HMM, pass a nonincreasing schedule ending at 1.
+        An all-ones schedule provides a matched cold refinement control.
+        The empty schedule preserves ordinary offline or online inference.
+        """
         if (isinstance(birth_diagnostic_limit, bool)
                 or not isinstance(birth_diagnostic_limit, Integral)
                 or birth_diagnostic_limit < 0):
             raise ValueError('birth_diagnostic_limit must be a nonnegative integer')
         values, coordinates = self._inputs(X, grid, batch=True)
         inference = self._config.inference
+        temperatures = tuple(temperatures)
+        if temperatures:
+            if (len(temperatures) < 2 or any(isinstance(t, bool) or not isinstance(t, Real)
+                    or not math.isfinite(t) for t in temperatures) or temperatures[-1] != 1
+                    or any(t < u for t, u in zip(temperatures, temperatures[1:]))):
+                raise ValueError('temperatures must be nonincreasing and end at 1')
+            hdp = self._config.hdp
+            if (inference.schedule not in (None, 'offline') or inference.offline_strategy != 'split_merge'
+                    or inference.hard_assignments or not hdp.hmm_switch or hdp.transition_topology != 'ergodic'):
+                raise ValueError('Tempering requires offline split_merge with a soft ergodic HMM')
         if birth_diagnostic_limit and inference.schedule not in (None, 'offline'):
             raise ValueError('Birth diagnostics currently require offline inference')
         if inference.classify:
@@ -128,6 +144,7 @@ class HDPGPC:
             coordinates = np.repeat(grid[None], len(values), axis=0)
         config, self._noise_prior = resolve_noise_prior(self._config, values)
         backend = config.build_model(schedule=self._mode)
+        backend._temperatures = temperatures
         if options is not None:
             backend.deep_koopman = neural
         backend._birth_diagnostic_limit = int(birth_diagnostic_limit)
@@ -166,8 +183,19 @@ class HDPGPC:
         return deepcopy(getattr(self._backend, '_split_merge_history', []))
 
     @property
+    def tempering_history_(self):
+        """Annealing attempts with cold scores, acceptance and rejection reasons."""
+        self._require_fitted()
+        return deepcopy(getattr(self._backend, '_tempering_history', []))
+
+    @property
     def split_merge_convergence_(self):
-        """Stopping reason, final score change and assignment stability diagnostics."""
+        """Stopping reason, final score change and assignment stability diagnostics.
+
+        For a shared recurrent fit, ``gate['coupled_converged']`` also checks the
+        retained marginals against a fresh chain update. The structure search
+        can stop with a nonzero ``gate['assignment_residual']``.
+        """
         self._require_fitted()
         return deepcopy(getattr(self._backend, '_split_merge_convergence', {}))
 
@@ -182,6 +210,42 @@ class HDPGPC:
         """Direct solver update and fallback counts across the offline fit."""
         self._require_fitted()
         return deepcopy(getattr(self._backend, '_ordered_hdp_summary', {}))
+
+    @property
+    def persistence_gates_(self):
+        """Posterior of each regime's gate, P(redraw | x) = sigmoid(bias + weights.x).
+
+        None without a persistence gate. ``mean`` and ``covariance`` order the bias
+        first; ``weights`` is empty for constant gates. Rows follow cluster numbering.
+        ``redraw_probability`` holds sigmoid(E[bias + weights.x_t]) of every regime
+        for the transition that leaves frame t.
+        """
+        self._require_fitted()
+        gates = getattr(self._backend, '_gates', None)
+        if gates is None:
+            return None
+        return {'kind': self._config.hdp.persistence_gate,
+                'bias': _snapshot(gates.mean[:, 0]), 'weights': _snapshot(gates.mean[:, 1:]),
+                'mean': _snapshot(gates.mean), 'covariance': _snapshot(gates.covariance),
+                'redraw_probability': _snapshot((gates.log_leave - gates.log_stay).sigmoid())}
+
+    @property
+    def shared_path_(self):
+        """The latent path common to all clusters under shared-clock dynamics, otherwise None.
+
+        ``mean`` (frames, d) and ``covariance`` (frames, d, d) are smoothed given the
+        whole sequence. With the fitted factors held fixed, ``filtered_mean`` and
+        ``filtered_covariance`` exclude future frames and the outgoing edge.
+        ``lag_covariance[t]`` is Cov(x_t, x_{t-1}), zero for the first frame.
+        """
+        self._require_fitted()
+        path = getattr(self._backend.gpmodels[0][0], '_shared_path', None)
+        if path is None:
+            return None
+        return {'mean': _snapshot(path.means), 'covariance': _snapshot(path.covariances),
+                'filtered_mean': _snapshot(path.filtered_means),
+                'filtered_covariance': _snapshot(path.filtered_covariances),
+                'lag_covariance': _snapshot(path.lag)}
 
     def _include(self, grid, values):
         inference = self._config.inference
@@ -284,11 +348,14 @@ class HDPGPC:
         owner = backend.observation_policies[0]
         if hasattr(backend, 'deep_koopman'):
             deep = backend.deep_koopman
-            return dict(scope='shared', family='deep_koopman', C=_snapshot(owner.C),
+            result = dict(scope='shared', family='deep_koopman', C=_snapshot(owner.C),
                         Sigma=_snapshot(owner.Sigma), codes=_snapshot(deep.mean),
                         code_variance=_snapshot(deep.variance), history=deepcopy(deep.history),
                         reconstruction_entropy=deep.local_score,
                         network={k: _snapshot(v) for k, v in deep.net.state_dict().items()})
+            if 'beta_features' in deep.options:
+                result['beta_bernoulli'] = deep.net.summary()
+            return result
         if getattr(owner, 'family', None) == 'koopman':
             snapshot = backend.gpmodels[0][0].fixed_observation_model
             return {'scope': 'shared', 'family': 'koopman',
@@ -378,10 +445,16 @@ class HDPGPC:
         if neural is not None:
             # Spherical-radial cubature of the code Gaussian through the decoder.
             points = np.linalg.cholesky(len(means) * covariances[0]).T
-            samples = neural.net.reconstruct(means.T + np.vstack((points, -points)))
+            code_points = means.T + np.vstack((points, -points))
+            samples = neural.net.reconstruct(code_points)
             means = samples.mean(0)[:, None]
             centered = samples - means.T
             noise = np.diag(neural.net.noise.numpy())
+            if 'beta_features' in neural.options:
+                import torch
+                # Integrate conditional decoder uncertainty at the same cubature points.
+                a = torch.as_tensor(code_points, dtype=torch.float64)
+                noise += np.diag(neural.net.decoder_variance(a).mean(0).numpy())
             covariances = (centered.T @ centered / len(samples) + noise)[None]
             coordinates = self._default_grid()
         return Prediction(cluster, _snapshot(coordinates), _snapshot(means), _snapshot(covariances))

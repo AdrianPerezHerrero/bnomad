@@ -4,6 +4,9 @@ This experimental option trains a neural encoder and decoder inside offline
 split/merge inference. It shares one representation across regimes. The
 [affine Koopman model](koopman_autoencoder.md) remains the default.
 
+The [adaptive Koopman extension](adaptive_koopman.md) uses a Beta–Bernoulli
+prior for nonlinear features and supports an optional tempered search.
+
 ## Run a paired experiment
 
 From the repository root with the package installed from this checkout, run

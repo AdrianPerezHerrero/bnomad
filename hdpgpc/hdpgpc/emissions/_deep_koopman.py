@@ -19,6 +19,14 @@ from ._observation import ObservationPolicy
 def validate_options(options):
     required = {'grid', 'epochs', 'steps', 'rounds', 'samples', 'learning_rate',
                 'max_samples', 'sampling', 'seed', 'noise_floor'}
+    if isinstance(options, dict) and 'beta_features' in options:
+        required.update(('beta_features', 'beta_mass', 'slab_scale'))
+        if type(options['beta_features']) is not int or options['beta_features'] < 0:
+            raise ValueError('beta_features must be a nonnegative integer')
+        for key in ('beta_mass', 'slab_scale'):
+            value = options.get(key)
+            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f'{key} must be finite and positive')
     if not isinstance(options, dict) or set(options) != required:
         raise ValueError('Invalid Deep Koopman recipe')
     grid = np.asarray(options['grid'])
@@ -54,14 +62,23 @@ class DeepKoopmanInitialization(AffineGaussianObservation):
 
 def deep_koopman_observation(grid, *, components, epochs=100, steps=5, rounds=10,
                              samples=2, learning_rate=0.001, max_samples=400,
-                             sampling='uniform', random_state=0, noise_floor=1e-6):
-    """Build the code-space observation. Neural calibration happens during fit."""
+                             sampling='uniform', random_state=0, noise_floor=1e-6,
+                             beta_features=None, beta_mass=2., slab_scale=.3):
+    """Build a Gaussian code observation with an MLP or beta-process residual.
+
+    With beta_features >= 0, PCA and variational regression replace MLP
+    pretraining (epochs). Zero selects an affine Gaussian code control.
+    """
     if type(components) is not int or components < 1:
         raise ValueError('Deep Koopman requires positive integer components')
     grid = np.asarray(grid, dtype=float)
     options = dict(grid=grid[:, None] if grid.ndim == 1 else grid.copy(), epochs=epochs,
                    steps=steps, rounds=rounds, samples=samples, learning_rate=learning_rate,
                    max_samples=max_samples, sampling=sampling, seed=random_state, noise_floor=noise_floor)
+    if beta_features is not None:
+        options.update(beta_features=beta_features, beta_mass=beta_mass, slab_scale=slab_scale)
+    elif beta_mass != 2. or slab_scale != .3:
+        raise ValueError('Set beta_features to use the adaptive Koopman prior')
     validate_options(options)
     eye = np.eye(components)
     return DeepKoopmanInitialization(eye, eye, np.arange(components)[:, None],
@@ -158,6 +175,12 @@ class CodeNetwork(nn.Module):
 
 def code_targets(state):
     """Sum r_tk E[z_tk] and r_tk over the same retained observations as the LDS."""
+    if getattr(state, 'dynamics_clock', None) == 'shared-clock':
+        # All regimes emit from the same smoothed state at t. This includes
+        # the outgoing gate potential and the responsibility mass is one.
+        path = state.gpmodels[0][0]._shared_path
+        target = torch.as_tensor(path.means).to(state.deep_koopman.mean)
+        return target, target.new_ones((len(target), 1))
     target = torch.zeros_like(state.deep_koopman.mean)
     mass = target.new_zeros((len(target), 1))
     for k, gp in enumerate(state.gpmodels[0]):
@@ -180,8 +203,14 @@ class DeepKoopman:
         seed = options['seed']
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(seed)
-            self.net = CodeNetwork(self.y.shape[1], dim)
-        self.net.calibrate(self.y[self.indices], options, torch.Generator().manual_seed(seed))
+            generator = torch.Generator().manual_seed(seed)
+            if 'beta_features' in options:
+                from ._beta_koopman import AdaptiveCodeNetwork
+                self.net = AdaptiveCodeNetwork(self.y[self.indices], dim, options, generator)
+                self.net.update_posterior(self._evaluation_batches())
+            else:
+                self.net = CodeNetwork(self.y.shape[1], dim)
+                self.net.calibrate(self.y[self.indices], options, generator)
         self.history = []
         self._refresh()
 
@@ -189,13 +218,18 @@ class DeepKoopman:
         return torch.randn((self.options['samples'], count, self.net.location.out_features),
                            generator=torch.Generator().manual_seed(seed), dtype=torch.float64)
 
+    def _evaluation_batches(self):
+        # Reuse the same evaluation draws at every iteration for paired comparisons.
+        for i, batch in enumerate(self.y.split(256)):
+            yield batch, self._draw(len(batch), self.options['seed'] + 1 + i)
+
     @torch.no_grad()
     def _refresh(self):
-        # Reuse the same evaluation draws at every iteration for paired comparisons.
-        rows = [self.net.local_bound(batch, self._draw(len(batch), self.options['seed'] + 1 + i))
-                for i, batch in enumerate(self.y.split(256))]
+        rows = [self.net.local_bound(batch, eps) for batch, eps in self._evaluation_batches()]
         self.mean, self.variance, local = (torch.cat(items) for items in zip(*rows))
         self.local_score = float(local.sum())
+        if 'beta_features' in self.options:
+            self.local_score -= float(self.net.posterior.kl())
         if not math.isfinite(self.local_score):
             raise FloatingPointError('Nonfinite Deep Koopman reconstruction or entropy')
 
@@ -213,6 +247,8 @@ class DeepKoopman:
 
         candidate = copy(self)
         candidate.net = deepcopy(self.net)
+        if 'beta_features' in options:
+            candidate.net.select_encoder_features()
         optimizer = torch.optim.Adam(candidate.net.parameters(), lr=options['learning_rate'])
         seed = options['seed'] + (len(self.history) + 1) * 100000
         rng = torch.Generator().manual_seed(seed)
@@ -223,6 +259,8 @@ class DeepKoopman:
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
+        if 'beta_features' in options:
+            candidate.net.update_posterior(candidate._evaluation_batches())
         candidate._refresh()
         gain = candidate.local_score - self.local_score + float(
             cost(self.mean, self.variance, slice(None)) - cost(candidate.mean, candidate.variance, slice(None)))

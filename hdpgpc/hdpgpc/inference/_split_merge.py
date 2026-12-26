@@ -12,12 +12,13 @@ import math
 
 import torch
 
+from ..dynamics import _shared_state
 from ..model._clusters import copy_emission, synchronize_cluster_slots
 from . import _offline as legacy
 from ._birth_diagnostics import capture_seed, capture_refit
 from ._messages import assignment_messages, state_log_weights
 from ._assignments import from_labels, from_log_marginals
-from ..hdp import _topology
+from ..hdp import _recurrence, _topology
 from . import _ordered_messages, _proposal_search
 
 
@@ -164,26 +165,99 @@ def _warps(work, previous, sources):
     return y.unsqueeze(-1).expand(-1, -1, -1, work.M), offsets, y.new_zeros((work.T, work.M, work.n_outputs))
 
 
+def _fit_transitions(work, pair):
+    """Optimize the native HDP factors for these weighted transitions."""
+    count = work.M
+    work.transStateCount_last = work.hdp.transition_counts(pair)
+    work.reinit_global_params(count, work.transStateCount_last, work.startStateCount_last)
+    for _ in range(2):
+        work.transTheta, work.startTheta = work._calcThetaFull(
+            work.transStateCount_last, work.startStateCount_last, count + 1)
+        work.rho, work.omega = work.find_optimum_rhoOmega()
+    work.transTheta, work.startTheta = work._calcThetaFull(
+        work.transStateCount_last, work.startStateCount_last, count + 1)
+    work.trans_A = work.hdp.stored_log_transitions(count, work.transTheta)
+
+
+def _redraw_change(current, previous):
+    """Mean absolute change in self-redraw mass per transition, without cancellation."""
+    change = current[1:].diagonal(dim1=1, dim2=2) - previous[1:].diagonal(dim1=1, dim2=2)
+    return float(change.abs().sum()) / max(1, len(current) - 1)
+
+
+def _fit_gated_transitions(work, pair, rounds=50):
+    """Alternate gate, HDP rows and optional shared path at fixed assignments.
+
+    Start with every self-transition persisting, so that only label changes are
+    redraws. A self-transition moves to the HDP as far as its row supports it.
+    """
+    moments = _recurrence.all_moments(work)
+    coupled = _recurrence.coupled(work)
+    if coupled:
+        path = work.gpmodels[0][0]._shared_path
+    if work._gates is None:
+        work._gates = _recurrence.initial_gates(work)
+    redraws = pair.clone()
+    torch.diagonal(redraws, dim1=1, dim2=2).zero_()
+    _fit_transitions(work, redraws)
+    gates = work._gates
+    for iteration in range(1, rounds + 1):
+        weights_stable = gates.fit(moments, pair, work.trans_A)
+        previous, redraws = redraws, gates.redraws(pair, work.trans_A)
+        change = _redraw_change(redraws, previous)
+        if change:
+            _fit_transitions(work, redraws)
+        path_stable = True
+        if coupled:
+            updated = _shared_state.smooth(work.gpmodels[0], work._split_merge_y[:, :, 0], work.resp_last,
+                                           gate_potential=gates.path_potential(pair, redraws))
+            path_stable = _shared_state.close(path, updated)
+            path = updated
+            moments = [_recurrence.path_moments(path)] * work.M
+            gates.update_moments(moments)
+        # A new row or trajectory can move q(u) again. The counts and score
+        # retain the same explicit q(u), including when we hit the safety cap.
+        residual = _redraw_change(gates.redraws(pair, work.trans_A), redraws)
+        converged = weights_stable and path_stable and max(change, residual) <= _recurrence.TOLERANCE
+        if converged:
+            break
+    work._gate_convergence = dict(iterations=iteration, converged=converged,
+                                  redraw_change=change, redraw_residual=residual, path_stable=path_stable,
+                                  weights_stable=weights_stable)
+    if coupled:
+        _shared_state._publish(work, path, work.resp_last)
+        for k, gp in enumerate(work.gpmodels[0]):
+            work.q_last[:, k, 0] = _shared_state.observation_scores(gp, work._split_merge_y[:, :, 0])
+            work.q_lat_last[:, k, 0] = _shared_state.latent_scores(gp)
+    return redraws
+
+
+def _transition_table(state):
+    """Expected log transitions: one table, or one per step with a persistence gate."""
+    return state._gates.transitions(state.trans_A) if _recurrence.enabled(state) else state.trans_A
+
+
 def _score(work):
     """Optimize native HDP factors and score the entire batch, entropy once."""
     resp, pair, count = work.resp_last, work.respPair_last, work.M
+    gated = _recurrence.enabled(work)
     work.startStateCount_last = resp[0]
-    work.transStateCount_last = work.hdp.transition_counts(pair)
-    if work.hmm_switch:
-        work.reinit_global_params(count, work.transStateCount_last, work.startStateCount_last)
-        for _ in range(2):
-            work.transTheta, work.startTheta = work._calcThetaFull(
-                work.transStateCount_last, work.startStateCount_last, count + 1)
-            work.rho, work.omega = work.find_optimum_rhoOmega()
-        work.transTheta, work.startTheta = work._calcThetaFull(
-            work.transStateCount_last, work.startStateCount_last, count + 1)
-        work.trans_A = work.hdp.stored_log_transitions(count, work.transTheta)
+    redraws = pair
+    if gated:
+        redraws = _fit_gated_transitions(work, pair)
+    elif work.hmm_switch:
+        _fit_transitions(work, pair)
     else:
+        work.transStateCount_last = work.hdp.transition_counts(pair)
         work.startStateCount_last = resp.sum(0)
         work.hdp.update_iid_weights(resp)
         work.trans_A = work.hdp.iid_log_transitions(count)
+    if hasattr(work, 'deep_koopman'):
+        # E_q(a) log p(a|z) differs from scoring E[a] by a trace term.
+        tau = resp.new_tensor(work.gpmodels[0][0].fixed_observation_model.expected_precision)
+        work.q_last[:, :, 0] -= .5 * (work.deep_koopman.variance @ tau)[:, None]
     emission, other, parts = work.compute_q_elbo(
-        resp, pair, work.weight_mean(work.q_last, work.snr_last),
+        resp, redraws, work.weight_mean(work.q_last, work.snr_last),
         work.weight_mean(work.q_lat_last, work.snr_last), work.gpmodels, count,
         snr=work.snr_last, post=False, verb=False, return_components=True)
     entropy = torch.as_tensor(work.calcELBO_NonlinearTerms(
@@ -194,6 +268,9 @@ def _score(work):
         parts['reconstruction_entropy'] = work.deep_koopman.local_score
         emission = emission + work.deep_koopman.local_score
     work._split_merge_score = emission + other + entropy
+    if gated:
+        parts['gate'] = work._gates.elbo(pair, redraws)
+        work._split_merge_score = work._split_merge_score + parts['gate']
     work.elbo_last = work._split_merge_score - parts['lds'] + parts['lds_raw']
     parts['chain_entropy'] = entropy
     work._split_merge_parts = {key: float(value) for key, value in parts.items()}
@@ -221,6 +298,8 @@ def _stage(previous, resp, pair, sources, *, force=False, initial=False, birth_s
     work.transition_policies = deepcopy(previous.transition_policies)
     work.resp_last, work.respPair_last = resp, pair
     sources = [int(source) for source in sources]
+    if _recurrence.enabled(work) and previous._gates is not None:
+        work._gates = previous._gates.select(sources)
     # Advanced indexing already allocates independent score arrays.
     work.q_last = previous.q_last[:, sources]
     work.q_lat_last = previous.q_lat_last[:, sources]
@@ -253,7 +332,8 @@ def _stage(previous, resp, pair, sources, *, force=False, initial=False, birth_s
             changed_references = torch.where(work.f_ind_old != preferred)[0].tolist()
             print(f'Representative collision repaired: clusters={changed_references}; '
                   f'representatives={work.f_ind_old.tolist()}', flush=True)
-    pooled = work.observation_scope == 'shared' or bool(work.transition_policies)
+    shared_path = _shared_state.enabled(work)  # any change of label moves the path of every cluster
+    pooled = work.observation_scope == 'shared' or bool(work.transition_policies) or shared_path
     sampled_warp = work.warp and getattr(work.alignment, 'uses_posterior_flow', False)
     changed = [initial or force or pooled or sampled_warp
                or not previous.gpmodels[0][source].indexes
@@ -282,9 +362,19 @@ def _stage(previous, resp, pair, sources, *, force=False, initial=False, birth_s
                 if work.transition_policies:
                     work.transition_policies[output].attach(gp)
     work.y_w, work.x_w, work.liks = _warps(work, previous, sources)
+    if hasattr(work, 'deep_koopman'):
+        work.observation_policies[0].code_variance = work.deep_koopman.variance
+    if shared_path:
+        # Learn dynamics and decoder from a path conditioned on the inherited
+        # gate factors. The scoring pass then optimizes them for this proposal.
+        potential = None
+        if _recurrence.coupled(work) and work._gates is not None:
+            inherited = previous.trans_A[sources][:, sources]
+            potential = work._gates.path_potential(pair, work._gates.redraws(pair, inherited))
+        _shared_state.fit(work, resp, initial=initial, gate_potential=potential)
     for output, models in enumerate(work.gpmodels):
         for cluster, gp in enumerate(models):
-            if not changed[cluster]:
+            if shared_path or not changed[cluster]:
                 continue
             if initial and work.share_gp and output > 0:
                 gp = work.gpmodel_deepcopy(work.gpmodels[0][cluster])
@@ -304,10 +394,9 @@ def _stage(previous, resp, pair, sources, *, force=False, initial=False, birth_s
                 work, gp, work.q_last[:, cluster, output], work._split_merge_y, output, cluster
             ) + work.liks[:, cluster, output]
             work.snr_last[:, cluster, output] = work.compute_snr(observations[:, :, 0], gp)
-    if pooled:
-        if hasattr(work, 'deep_koopman'):
-            work.observation_policies[0].code_variance = work.deep_koopman.variance
-        work.update_shared_observation(resp)
+    if pooled and not _recurrence.coupled(work):
+        if not shared_path:
+            work.update_shared_observation(resp)
         for output, models in enumerate(work.gpmodels):
             for cluster, gp in enumerate(models):
                 observations = work.y_w[:, :, [output], cluster]
@@ -316,10 +405,6 @@ def _stage(previous, resp, pair, sources, *, force=False, initial=False, birth_s
                     gp.compute_sq_err_all(grids, observations), work._split_merge_y, output, cluster
                 ) + work.liks[:, cluster, output]
                 work.q_lat_last[:, cluster, output] = gp.compute_q_lat_all(grids)
-    if hasattr(work, 'deep_koopman'):
-        # E_q(a) log p(a|z) differs from scoring E[a] by a trace term.
-        tau = resp.new_tensor(work.gpmodels[0][0].fixed_observation_model.expected_precision)
-        work.q_last[:, :, 0] -= .5 * (work.deep_koopman.variance @ tau)[:, None]
     work.snr_norm = work.normalize_snr(work.snr_last)
     work.y_train = work.select_assigned_warp(work.y_w, resp)
     _score(work)
@@ -328,28 +413,80 @@ def _stage(previous, resp, pair, sources, *, force=False, initial=False, birth_s
     return work
 
 
+def _assignment_update(state, temperature=1.):
+    """Scale the entire chain log density, preserving coherent pair marginals."""
+    potential = (state.static_factor * state.weight_mean(state.q_last, state.snr_last)
+                 + state.dynamic_factor * state.weight_mean(state.q_lat_last, state.snr_last))
+    if getattr(state, 'dynamics_clock', 'cluster-clock') == 'physical-clock':
+        # Parallel physical chains contribute to the global objective,
+        # while assignments condition only the measurement likelihood.
+        potential = state.static_factor * state.weight_mean(state.q_last, state.snr_last)
+    evidence, _ = state.LogLik(potential)
+    start = (state.hdp.expected_log_start(state.M, state.startTheta) if state.hmm_switch
+             else state.hdp.expected_log_iid_weights(state.M))
+    transitions = _transition_table(state)
+    if temperature != 1.:
+        start, transitions, evidence = start / temperature, transitions / temperature, evidence / temperature
+    state.fmsg = None  # full batch, never the online tail-message cache
+    if _topology.enabled(state):
+        resp, pair, _ = _ordered_messages.marginals(start, transitions, evidence,
+                                           hard=state.hard_assignments, decode_path=False)
+    else:
+        alpha, beta, scales = assignment_messages(state, start, transitions, evidence)
+        log_pair = (None if state.hard_assignments else
+                    state.coupled_state_coef(alpha, beta, transitions, evidence, scales))
+        resp, pair = from_log_marginals(state, state_log_weights(alpha, beta, scales), log_pair)
+    return resp, pair
+
+
+def _tempered_proposal(state, temperatures, trace):
+    """Traverse the schedule without greedy rejection. Compare only after cooling."""
+    current = copy(state)
+    trace.update(accepted=False, baseline_score=float(state._split_merge_score), steps=[])
+    try:
+        for temperature in temperatures:
+            resp, pair = _assignment_update(current, temperature)
+            current = _stage(current, resp, pair, range(current.M), force=True)
+            if current is None:
+                trace.update(reason='empty component')
+                return state
+            trace['steps'].append(dict(temperature=temperature, score=float(current._split_merge_score)))
+        # The schedule ends at one. Give the cold branch several ordinary
+        # updates, keeping its best fully refitted, untempered iterate.
+        current = _refine(current, max(3, state.split_merge_refine_steps))
+    except (torch.linalg.LinAlgError, FloatingPointError) as error:
+        trace.update(reason=str(error))
+        return state
+    trace.update(proposal_score=float(current._split_merge_score))
+    if legacy._reallocation_improves(state._split_merge_score, current._split_merge_score):
+        trace.update(accepted=True)
+        return current
+    trace.update(reason='no cold score improvement')
+    return state
+
+
+def _assignment_residual(state, resp, pair):
+    return max(float((resp - state.resp_last).abs().max()),
+               float((pair - state.respPair_last).abs().max()))
+
+
 def _refine(state, steps, *, path_cache=None):
-    """Reuse native messages; keep the best fully scored iterate of this branch."""
+    """Keep the best scored iterate. Moving labels change the recurrent smoother.
+
+    After the requested parameter refinements, allow further coupled sweeps
+    only while the state or pair marginals still move. Each sweep refits a
+    private proposal so an empty cluster or a worse score cannot corrupt best.
+    """
     best = state
-    for _ in range(steps):
-        potential = (state.static_factor * state.weight_mean(state.q_last, state.snr_last)
-                     + state.dynamic_factor * state.weight_mean(state.q_lat_last, state.snr_last))
-        if getattr(state,'dynamics_clock','cluster-clock')=='physical-clock':
-            # Parallel physical chains contribute to the global objective,
-            # while assignments condition only the measurement likelihood.
-            potential=state.static_factor*state.weight_mean(state.q_last,state.snr_last)
-        evidence, _ = state.LogLik(potential)
-        start = (state.hdp.expected_log_start(state.M, state.startTheta) if state.hmm_switch
-                 else state.hdp.expected_log_iid_weights(state.M))
-        state.fmsg = None  # full batch, never the online tail-message cache
-        if _topology.enabled(state):
-            resp, pair, _ = _ordered_messages.marginals(start, state.trans_A, evidence,
-                                               hard=state.hard_assignments, decode_path=False)
-        else:
-            alpha, beta, scales = assignment_messages(state, start, state.trans_A, evidence)
-            log_pair = (None if state.hard_assignments else
-                        state.coupled_state_coef(alpha, beta, state.trans_A, evidence, scales))
-            resp, pair = from_log_marginals(state, state_log_weights(alpha, beta, scales), log_pair)
+    coupled = _recurrence.coupled(state)
+    limit = max(steps, 25) if coupled and steps else steps
+    converged = False
+    for iteration in range(limit):
+        resp, pair = _assignment_update(state)
+        # A parameter refit may move the messages even when its incoming
+        # assignments were stable. Check the outgoing update before stopping.
+        if (iteration >= steps or converged) and _assignment_residual(state, resp, pair) <= 1e-6:
+            break
         candidate = _stage(state, resp, pair, range(state.M), force=state.lds_update == 'conjugate_batch',
                            path_cache=path_cache)
         if candidate is None:
@@ -361,7 +498,7 @@ def _refine(state, steps, *, path_cache=None):
             state._split_merge_score, candidate._split_merge_score,
             reallocation_accepted=False, birth_accepted=False)
         state = candidate
-        if converged:
+        if converged and not coupled:
             break
     return best
 
@@ -529,6 +666,7 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False):
     state._warp_cache_full = {}
     state._flow_offline_posteriors = {}
     state._dtw_offline_references = {}
+    state._gates = None
     state.M = min(state.M, state.T, state.max_models or state.T)
     labels = torch.arange(state.T, device=state.device) * state.M // state.T
     resp, pair = from_labels(labels, state.M, state._split_merge_y)
@@ -543,6 +681,8 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False):
     state = _stage(state, resp, pair, range(state.M), initial=True, path_cache=path_cache)
     features, split_features = _merge_features(state)
     history, iteration, stable_iterations, stalled_iterations = [], 0, 0, 0
+    temperatures = getattr(self, '_temperatures', ())
+    tempering = []
     # A state that no longer changes repeats its whole pass once the selection does.
     stall_limit = _selection_period(state)
     visited = {_partition_key(state.resp_last, state.respPair_last if ordered else None, path_cache=path_cache): 0}
@@ -620,6 +760,14 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False):
             chosen['accepted'] = True
             if chosen_record is not None:
                 chosen_record['accepted'] = True
+        # Explore once before the first multi-state encoder update and once
+        # when structure search first fails to improve a later partition.
+        explored = False
+        if temperatures and best.M >= 2 and (not tempering or (len(tempering) == 1 and chosen is None)):
+            trace = dict(iteration=iteration + 1, states=best.M)
+            tempering.append(trace)
+            best = _tempered_proposal(best, temperatures, trace)
+            explored = trace['accepted']
         if hasattr(best, 'deep_koopman'):
             updated = _refresh_codes(best, path_cache)
             if updated._split_merge_y is not best._split_merge_y:
@@ -635,7 +783,7 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False):
                   if ordered else best.resp_last.argmax(1))
         best.resp_assigned = state.resp_assigned + [labels]
         best.q = state.q + [best.q_last]
-        stable_iterations, convergence = _convergence(state, best, chosen is not None, stable_iterations)
+        stable_iterations, convergence = _convergence(state, best, chosen is not None or explored, stable_iterations)
         # Rejected refinement and no accepted move keep this very state. The
         # pass is deterministic, so it repeats after a full proposal rotation.
         stalled_iterations = stalled_iterations + 1 if best is state else 0
@@ -666,6 +814,13 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False):
                 print(f'Stopping split/merge: {reason} at iteration {iteration}; '
                       + _stopping_fields(convergence), flush=True)
             break
+    if _recurrence.enabled(state):
+        gate = dict(state._gate_convergence)
+        if _recurrence.coupled(state):
+            residual = _assignment_residual(state, *_assignment_update(state))
+            gate.update(assignment_residual=residual, coupled_converged=gate['converged'] and residual <= 1e-6)
+        state._split_merge_convergence['gate'] = gate
+    state._tempering_history = tempering
     state._split_merge_history = history
     state._birth_diagnostics = records
     diagnostics = state.__dict__.pop('_ordered_hdp_fit_diagnostics', None)
