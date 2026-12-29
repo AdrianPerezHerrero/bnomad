@@ -232,6 +232,10 @@ class InferenceConfig:
     ordered_hdp_solver: Literal['quadrature', 'row_ratio'] = 'row_ratio'
     # Number of complete online prefix snapshots retained for diagnostics.
     online_history_limit: int | None = None
+    # Reverse a selected batch or shift the first round of family quotas.
+    proposal_order: Literal['standard', 'reverse', 'noise_first', 'dynamics_first'] = 'standard'
+    # Optional cheap structural screening. The retained posterior is still refined.
+    gate_screen_rounds: int | None = None
 
     def __post_init__(self):
         if self.offline_candidate_search == 'legacy':
@@ -406,6 +410,8 @@ class HDPGPCConfig:
                            or (f.name == 'offline_candidate_search' and self.inference.offline_candidate_search == 'combined')
                            # omitted 'quadrature' is how recipes saved before 2026-12 spell it
                            or (f.name == 'ordered_hdp_solver' and self.inference.ordered_hdp_solver == 'quadrature')
+                           or (f.name == 'gate_screen_rounds' and self.inference.gate_screen_rounds is None)
+                           or (f.name == 'proposal_order' and self.inference.proposal_order == 'standard')
                            or (f.name == 'proposal_family_weights' and tuple(self.inference.proposal_family_weights) == (1.,1.,1.))
                            or (f.name == 'birth_lds_kl_exponent' and self.inference.birth_lds_kl_exponent == 1.0)))
                        and not (name == 'hdp' and (

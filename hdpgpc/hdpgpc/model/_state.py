@@ -74,6 +74,8 @@ class ModelState:
         self.offline_strategy = options['offline_strategy']
         self.offline_candidate_search = options['offline_candidate_search']
         self.proposal_family_weights = options['proposal_family_weights']
+        self.proposal_order = config.inference.proposal_order
+        self.gate_screen_rounds = config.inference.gate_screen_rounds
         self.transition_topology = config.hdp.transition_topology
         self.ordered_hdp_solver = config.inference.ordered_hdp_solver
         self.persistence_gate = config.hdp.persistence_gate

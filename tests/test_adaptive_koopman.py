@@ -270,13 +270,15 @@ class AdaptiveRunnerTests(unittest.TestCase):
 
     def test_domain_defaults_and_legacy_aliases(self):
         args = self.options()
-        for record, sigma in [('worm1', 1.), ('13_30', .1)]:
+        for record, sigma, clock in [('worm1', 1., 'shared-clock'), ('13_30', .1, 'cluster-clock')]:
             cfg = self.config(args, record)
+            self.assertEqual(cfg.dynamics.clock, clock)
+            self.assertEqual(cfg.inference.offline_candidate_search, 'combined')
             self.assertEqual(cfg.noise_prior.base, 'd0')
             self.assertEqual(cfg.noise_prior.sigma, sigma)
             self.assertEqual(cfg.noise_prior.gamma, .1)
             self.assertEqual(cfg.hdp.hdp_hyp, 'max')
-            self.assertEqual(cfg.inference.n_explore_steps, 3)
+            self.assertEqual(cfg.inference.n_explore_steps, 12)
             self.assertEqual(cfg.inference.split_merge_refine_steps, 1)
             self.assertIsNone(cfg.hdp.max_models)
         args = self.options('--explore', '7', '--features', '8', '--mass', '1.2', '--slab', '.45')
@@ -285,6 +287,28 @@ class AdaptiveRunnerTests(unittest.TestCase):
         options = cfg.observation.deep_koopman
         self.assertEqual((options['beta_features'], options['beta_mass'], options['slab_scale']),
                          (8, 1.2, .45))
+
+    def test_default_clock_is_resolved_before_any_fit(self):
+        from contextlib import redirect_stderr
+        import io
+        from unittest.mock import patch
+        folder = lambda record, *flags: self.runner.fit_directory(self.options(*flags), record, 'affine').name
+        self.assertEqual(folder('worm1'), 'worm1-affine-s0-shared-clock-none')
+        # Default MoCap runs must not replace the earlier jump-clock runs.
+        self.assertEqual(folder('13_30'), '13_30-affine-s0-cluster-clock-none')
+        self.assertEqual(folder('13_30', '--dynamics-clock', 'cluster-clock-jump'), '13_30-affine-s0')
+        screen = ['--persistence-gate', 'recurrent', '--gate-screen-rounds', '2']
+        with patch.object(self.runner, 'run') as run, patch.object(self.runner, 'summarize'):
+            for flags in (['--records', 'worm1', '13_30', *screen],
+                          ['--records', 'worm1', '--gate-screen-rounds', '2'],
+                          ['--records', 'worm1', '13_30', '--persistence-gate', 'recurrent', '--arms', 'drift-gate'],
+                          ['--records', '13_30', 'worm1', '--transition-topology', 'left_to_right', '--arms', 'affine']):
+                with self.subTest(flags=flags), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    self.runner.main(flags)
+            run.assert_not_called()
+            self.runner.main(['--records', 'worm1', '--arms', 'affine', *screen])
+            self.runner.main(['--records', 'worm1', '13_30', '--arms', 'affine'])
+        self.assertEqual([call.args[0][0] for call in run.call_args_list], ['worm1', 'worm1', '13_30'])
 
     def test_model_flags_apply_to_every_arm(self):
         args = self.options('--sigma-prior', '.27', '--gamma-prior', '.06',

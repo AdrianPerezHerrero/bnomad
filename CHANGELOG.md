@@ -6,6 +6,8 @@
 - Added lag-oriented affine coordinates and optional [background modeling](docs/koopman_drift.md).
   Drift separation and background-dependent recurrence are experimental and
   have not been thoroughly tested.
+- Added proposal order controls, optional recurrent gate screening and a
+  final convergence check for shared-clock recurrent inference.
 - Added optional [Deep Koopman](docs/deep_koopman.md) for offline split/merge
   fits. The encoder learns Gaussian codes from the smoothed state trajectories.
   Use `--koopman-deep` to enable it and `--deep-steps 0` for the frozen control.
@@ -20,6 +22,10 @@
   to the MLP. A Beta–Bernoulli prior selects nonlinear features on top of a PCA
   decoder. Use `--deep-beta-features` with `--koopman-deep`, or `beta_features` in
   `deep_koopman_observation`. The MLP remains the default.
+- Changed the [adaptive Koopman runner defaults](docs/adaptive_koopman.md#runner-defaults)
+  to `combined` search with 12 exploration steps, the shared clock for worms and
+  `cluster-clock` for MoCap. Pass `--candidate-search dynamics --exploration-steps 3
+  --dynamics-clock cluster-clock-jump` to reproduce earlier default runs.
 - Added an optional tempered split/merge search, `fit(temperatures=...)`. A tempered
   branch replaces the current fit only if it improves the untempered score.
   `HDPGPC.tempering_history_` records the attempts.

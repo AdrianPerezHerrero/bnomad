@@ -48,7 +48,7 @@ PYTHONPATH="$PWD/hdpgpc" python -m hdpgpc.experiments.adaptive_koopman \
   --output-dir benchmarks/adaptive-recurrent
 ```
 
-In this runner, `--arms adaptive` enables the Beta–Bernoulli decoder and `adaptive-tempered` also enables the extra search proposals. The gate and clock are independent switches. For a matched comparison, repeat with `--persistence-gate constant` and the same prior settings. The constant gate keeps the learned intercept and drops the state-dependent slopes. Both gated modes require an ergodic HDP-HMM with zero sticky mass. The default remains `--persistence-gate none` and `--dynamics-clock cluster-clock-jump`.
+In this runner, `--arms adaptive` enables the Beta–Bernoulli decoder and `adaptive-tempered` also enables the extra search proposals. The gate and clock are independent switches. For a matched comparison, repeat with `--persistence-gate constant` and the same prior settings. The constant gate keeps the learned intercept and drops the state-dependent slopes. Both gated modes require an ergodic HDP-HMM with zero sticky mass. The gate defaults to `none`. The default clock [depends on the recording](#runner-defaults).
 
 The shared clock carries a single state $x_t$ across switches. Regime $i$ requests a redraw with probability $h_i(x_t)=\sigma(b_i+w_i^\top x_t)$. A redraw can return to $i$, so the actual exit probability is $h_i(x_t)(1-\pi_{ii})$ for HDP row $\pi_i$. The gate controls timing. The HDP row determines the destination.
 
@@ -103,14 +103,48 @@ Use the [Kato preparation instructions](celegans.md) and a local copy of [MoCap6
 export PYTHONPATH="$PWD/hdpgpc" OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 python -m hdpgpc.experiments.adaptive_koopman \
   --mocap-dir /path/to/mocap6 --seed 0 1 2 --workers 6 \
+  --dynamics-clock cluster-clock-jump --candidate-search dynamics --exploration-steps 3 \
   --output-dir benchmarks/adaptive
 
 python -m hdpgpc.experiments.adaptive_koopman \
   --records worm1 worm2 --arms adaptive adaptive-tempered \
+  --dynamics-clock cluster-clock-jump --candidate-search dynamics --exploration-steps 3 \
   --seed 0 --features 32 --workers 4 --output-dir benchmarks/adaptive-k32
 ```
 
-Use a separate output directory per set of hyperparameters. Runs are keyed by recording, arm and seed. Gated and shared-clock runs also include the clock, gate and applicable weight scale in their directory names. The runner writes the model recipe to `config.json` and the search schedule, metrics and diagnostics to `result.json` beside each fit. It saves labels, codes and neural weights in `fit.npz` and produces `runs.csv` and `summary.csv` for the whole directory. Use `--summary-only` to aggregate existing results. Each model sees one full recording. Only evaluation uses labels. MoCap6 uses standardized channels at 10 Hz. Worms use the identified neurons and exclude ambiguous frames and cross-gap switches from evaluation.
+The second line of each command restores the search settings and clock the pilot used, which were the runner defaults until 2026-12-29. Use a separate output directory per set of hyperparameters. Runs are keyed by recording, arm and seed. The directory names also include the clock, gate and applicable weight scale, except for ungated jump-clock runs. The runner writes the model recipe to `config.json` and the search schedule, metrics and diagnostics to `result.json` beside each fit. It saves labels, codes and neural weights in `fit.npz` and produces `runs.csv` and `summary.csv` for the whole directory. Use `--summary-only` to aggregate existing results. Each model sees one full recording. Only evaluation uses labels. MoCap6 uses standardized channels at 10 Hz. Worms use the identified neurons and exclude ambiguous frames and cross-gap switches from evaluation.
+
+## Runner defaults
+
+`hdpgpc.experiments.adaptive_koopman` uses `--candidate-search combined` with 12 exploration steps. Without `--dynamics-clock`, worms use the shared clock and MoCap recordings use `cluster-clock`. An explicit clock applies to every selected recording. The defaults come from an ablation on the six MoCap6 trials and five worms. Each recording was fitted in full and with the first or last 10% removed. All fits used native affine Koopman, five dimensions, hard assignments, the recurrent gate, the `more` preset and D0 multipliers of 1. Entries are mean ARI / homogeneity.
+
+| Search and steps (shared clock, two screening rounds) | MoCap6 | Worms |
+|---|---:|---:|
+| `dynamics`, 2 | .727 / .837 | .183 / .250 |
+| `dynamics`, 12 | .660 / .791 | .242 / .311 |
+| `combined`, 2 | .578 / .736 | .350 / .524 |
+| `combined`, 6 | .698 / .840 | .354 / .514 |
+| `combined`, 12 | .648 / .801 | .405 / .573 |
+| `combined`, 24 | .674 / .810 | .390 / .597 |
+
+| Clock (`combined`, 12 steps, full scoring) | MoCap6 | Worms |
+|---|---:|---:|
+| `shared-clock` | .590 / .744 | .376 / .573 |
+| `cluster-clock` | .682 / .769 | .066 / .159 |
+| `cluster-clock-jump` | .661 / .761 | .347 / .408 |
+
+On worms the shared clock has the highest homogeneity in every fit. On MoCap6 the advantage of `cluster-clock` is uneven, with a higher ARI on three of six recordings. The fitted score favours the shared clock on every MoCap6 recording, so do not use it to choose a clock.
+
+The other defaults differ from the ablation. The runner keeps soft assignments, no persistence gate, the `max` preset and gamma 0.1. Pass `--hard-assignments --persistence-gate recurrent --hdp-preset more --sigma-prior 1 --gamma-prior 1` to match it. For worms, add `--gate-screen-rounds 2` to shorten the search.
+
+As a check of the defaults themselves, one affine fit per full recording gave these mean ARI / homogeneity values. The former defaults were `dynamics`, 3 steps and `cluster-clock-jump`.
+
+| Runner defaults | MoCap6 | Worms |
+|---|---:|---:|
+| Former | .667 / .851 | .118 / .214 |
+| Current | .702 / .867 | .364 / .559 |
+
+The current worm fits took 11–13 minutes each and all stopped at the 20-iteration limit. Neural arms with soft assignments and the recurrent gate can take hours per worm.
 
 ## Overriding model settings
 

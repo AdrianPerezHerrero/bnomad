@@ -3,7 +3,9 @@
 This study uses the [paired synthetic generators](../synthetic_koopman/signals.py).
 See [the predictive energy findings](FINDINGS.md) for the initial experiments,
 [the drift pilot](DRIFT.md) for the opt-in package extension and lag-axis audit,
-and [the background gate grid](GATE.md) for the follow-up comparison.
+[the background gate grid](GATE.md) for the follow-up comparison, and
+[lag and proposal search](LAG_SEARCH.md) for the protocol and
+[paired results](LAG_RESULTS.md).
 
 ## Run
 

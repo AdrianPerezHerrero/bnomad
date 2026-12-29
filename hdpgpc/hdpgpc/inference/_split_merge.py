@@ -185,7 +185,7 @@ def _redraw_change(current, previous):
     return float(change.abs().sum()) / max(1, len(current) - 1)
 
 
-def _fit_gated_transitions(work, pair, rounds=50):
+def _fit_gated_transitions(work, pair, rounds=50, *, resume=False):
     """Alternate gate, HDP rows and optional shared path at fixed assignments.
 
     Start with every self-transition persisting, so that only label changes are
@@ -197,9 +197,15 @@ def _fit_gated_transitions(work, pair, rounds=50):
         path = work.gpmodels[0][0]._shared_path
     if work._gates is None:
         work._gates = _recurrence.initial_gates(work)
-    redraws = pair.clone()
-    torch.diagonal(redraws, dim1=1, dim2=2).zero_()
-    _fit_transitions(work, redraws)
+    if resume:
+        # Same assignments and same HDP rows. Recover the exact last q(u)
+        # rather than restarting the fixed point at zero self-redraw mass.
+        redraws = pair.clone()
+        redraws.diagonal(dim1=1, dim2=2).copy_(work._pending_redraws)
+    else:
+        redraws = pair.clone()
+        torch.diagonal(redraws, dim1=1, dim2=2).zero_()
+        _fit_transitions(work, redraws)
     gates = work._gates
     for iteration in range(1, rounds + 1):
         weights_stable = gates.fit(moments, pair, work.trans_A)
@@ -222,10 +228,12 @@ def _fit_gated_transitions(work, pair, rounds=50):
         converged = weights_stable and path_stable and max(change, residual) <= _recurrence.TOLERANCE
         if converged:
             break
-    work._gate_convergence = dict(iterations=iteration, converged=converged,
+    previous_rounds = work._gate_convergence['iterations'] if resume else 0
+    work._gate_convergence = dict(iterations=previous_rounds + iteration, converged=converged,
                                   redraw_change=change, redraw_residual=residual, path_stable=path_stable,
                                   weights_stable=weights_stable)
     if coupled:
+        work._pending_redraws = None if converged else redraws.diagonal(dim1=1, dim2=2).clone()
         _shared_state._publish(work, path, work.resp_last)
         for k, gp in enumerate(work.gpmodels[0]):
             work.q_last[:, k, 0] = _shared_state.observation_scores(gp, work._split_merge_y[:, :, 0])
@@ -238,14 +246,16 @@ def _transition_table(state):
     return state._gates.transitions(state.trans_A) if _recurrence.enabled(state) else state.trans_A
 
 
-def _score(work):
+def _score(work, *, resume_rounds=0):
     """Optimize native HDP factors and score the entire batch, entropy once."""
     resp, pair, count = work.resp_last, work.respPair_last, work.M
     gated = _recurrence.enabled(work)
     work.startStateCount_last = resp[0]
     redraws = pair
     if gated:
-        redraws = _fit_gated_transitions(work, pair)
+        redraws = (_fit_gated_transitions(work, pair, resume_rounds, resume=True)
+                   if resume_rounds else _fit_gated_transitions(
+                       work, pair, rounds=getattr(work, 'gate_screen_rounds', None) or 50))
     elif work.hmm_switch:
         _fit_transitions(work, pair)
     else:
@@ -488,7 +498,10 @@ def _refine(state, steps, *, path_cache=None):
     """
     best = state
     coupled = _recurrence.coupled(state)
-    limit = max(steps, 25) if coupled and steps else steps
+    # The opt-in screening budget spends only the requested refits during
+    # search. The final state is always checked with the full coupled updates.
+    screen = getattr(state, 'gate_screen_rounds', None) is not None
+    limit = max(steps, 25) if coupled and steps and not screen else steps
     converged = False
     for iteration in range(limit):
         resp, pair = _assignment_update(state)
@@ -647,6 +660,59 @@ def _refresh_codes(best, path_cache):
     return retained
 
 
+def _finish_coupled(state, path_cache, *, rounds=900, reassignments=25):
+    """Spend extra sweeps only on the winner. Keep score and published moments aligned."""
+    initial = state._gate_convergence.copy()
+    initial_score = float(state._split_merge_score)
+    extra = 0
+    updates = 0
+
+    def finish_factors(current):
+        nonlocal extra
+        if not current._gate_convergence['converged'] and rounds:
+            used = current._gate_convergence['iterations']
+            _score(current, resume_rounds=rounds)
+            extra += current._gate_convergence['iterations'] - used
+            if not math.isfinite(float(current._split_merge_score)):
+                raise FloatingPointError('Nonfinite score after recurrent refinement')
+
+    finish_factors(state)
+    while True:
+        resp, pair = _assignment_update(state)
+        residual = _assignment_residual(state, resp, pair)
+        if residual <= 1e-6:
+            stop = 'stable' if state._gate_convergence['converged'] else 'factor_limit'
+            break
+        if updates >= reassignments:
+            stop = 'reassignment_limit'
+            break
+        # A new gate can change the messages. Only retain occupied, improving
+        # refits, never force a label switch merely to pass a stopping test.
+        candidate = _stage(state, resp, pair, range(state.M), force=True, path_cache=path_cache)
+        if candidate is None:
+            stop = 'empty_cluster'
+            break
+        finish_factors(candidate)
+        if not legacy._reallocation_improves(state._split_merge_score, candidate._split_merge_score):
+            stop = 'no_score_gain'
+            break
+        state = candidate
+        updates += 1
+    state.__dict__.pop('_pending_redraws', None)
+    gate = state._gate_convergence
+    gate.update(assignment_residual=residual, coupled_converged=gate['converged'] and residual <= 1e-6,
+                search_converged=initial['converged'], search_iterations=initial['iterations'],
+                extra_rounds=extra, final_reassignments=updates, final_stop=stop,
+                final_score_change=float(state._split_merge_score) - initial_score)
+    state.train_elbo[-1] = state.elbo_last.detach().clone()
+    state.q[-1] = state.q_last
+    if updates:
+        state.resp_assigned[-1] = (_ordered_messages.posterior_path(
+            state.resp_last, state.respPair_last, cache=path_cache).clone()
+            if _topology.enabled(state) else state.resp_last.argmax(1))
+    return state
+
+
 def _merge_features(state):
     features = state._split_merge_y.reshape(state.T, -1)
     features = (features - features.mean(0)) / features.std(0, unbiased=False).clamp_min(1e-8)
@@ -710,7 +776,11 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False):
         visited.setdefault(_partition_key(baseline.resp_last, baseline.respPair_last if ordered else None,
                                          path_cache=path_cache), iteration)
         best, chosen, chosen_record = baseline, None, None
-        for description, resp, pair, sources in _moves(baseline, features, split_features, path_cache=path_cache):
+        proposals = _moves(baseline, features, split_features, path_cache=path_cache)
+        if getattr(state, 'proposal_order', 'standard') == 'reverse':
+            # Reverse only after selecting and deduplicating the finite batch.
+            proposals = reversed(list(proposals))
+        for description, resp, pair, sources in proposals:
             previous_iteration = visited.get(_partition_key(resp, pair if ordered else None, path_cache=path_cache))
             if previous_iteration is not None:
                 history.append(dict(description, iteration=iteration + 1, accepted=False,
@@ -833,11 +903,9 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False):
                       + _stopping_fields(convergence), flush=True)
             break
     if _recurrence.enabled(state):
-        gate = dict(state._gate_convergence)
         if _recurrence.coupled(state):
-            residual = _assignment_residual(state, *_assignment_update(state))
-            gate.update(assignment_residual=residual, coupled_converged=gate['converged'] and residual <= 1e-6)
-        state._split_merge_convergence['gate'] = gate
+            state = _finish_coupled(state, path_cache)
+        state._split_merge_convergence['gate'] = dict(state._gate_convergence)
     state._tempering_history = tempering
     state._split_merge_history = history
     state._birth_diagnostics = records

@@ -38,9 +38,15 @@ def load_record(record, args):
         return x, data['TrueZ'][lo:hi].astype(str), np.arange(len(x)) / 10.
 
 
+def record_clock(args, record):
+    """The requested clock, or the one that segments this domain best (docs/adaptive_koopman.md)."""
+    return args.dynamics_clock or ('shared-clock' if record.startswith('worm') else 'cluster-clock')
+
+
 def record_arguments(args, record, arm, count):
     """Resolve the domain defaults and keep each arm's options independent."""
     opts = argparse.Namespace(**vars(args))
+    opts.dynamics_clock = record_clock(args, record)
     opts.d0_sigma_prior = 1. if record.startswith('worm') else .1
     if opts.sigma_prior is None:
         opts.sigma_prior = opts.d0_sigma_prior
@@ -82,7 +88,8 @@ def configuration(x, args):
 def fit_directory(args, record, arm):
     """Resolve the output folder before a fit, including optional gate settings."""
     name = f'{record}-{arm}-s{args.seed}'
-    clock = args.dynamics_clock
+    clock = record_clock(args, record)
+    # Folders without a clock hold ungated jump-clock runs, the former default.
     if args.persistence_gate != 'none' or clock != 'cluster-clock-jump':
         name += f'-{clock}-{args.persistence_gate}'
         if args.persistence_gate == 'recurrent':
@@ -91,15 +98,19 @@ def fit_directory(args, record, arm):
         name += f'-l{args.drift_lag}-t{args.drift_threshold:g}'
     if arm == 'drift-gate':
         name += f'-d{args.drift_gate_components}-s{args.drift_gate_scale}'
+    if args.gate_screen_rounds is not None:
+        name += f'-screen{args.gate_screen_rounds}'
+    if args.proposal_order != 'standard':
+        name += f'-{args.proposal_order}'
     return args.output_dir / name
 
 
-def run(job):
+def run(job, *, record_data=None):
     record, arm, args = job
     torch.set_num_threads(1)
     torch.set_default_dtype(torch.float64)
     t0 = perf_counter()
-    x, ref, seconds = load_record(record, args)
+    x, ref, seconds = load_record(record, args) if record_data is None else record_data
     args = record_arguments(args, record, arm, len(x))
     config = configuration(x, args)
     schedule = tuple(args.temperatures) if arm.endswith('-tempered') else ()
@@ -119,7 +130,8 @@ def run(job):
                   constant_input=config.dynamics.constant_input, lds_degrees=config.dynamics.free_deg_MNIV,
                   offline_strategy=config.inference.offline_strategy,
                   candidate_search=config.inference.offline_candidate_search,
-                  explore=config.inference.n_explore_steps,
+                  gate_screen_rounds=config.inference.gate_screen_rounds,
+                  explore=config.inference.n_explore_steps, proposal_order=config.inference.proposal_order,
                   split_merge_refine_steps=config.inference.split_merge_refine_steps,
                   iterations=args.iterations, reference_states=len(np.unique(truth)),
                   states=len(np.unique(labels)), ari=adjusted_rand_score(truth, assignment),
@@ -173,6 +185,10 @@ def run(job):
     out = fit_directory(args, record, arm)
     out.mkdir(parents=True, exist_ok=True)
     save_switching_posteriors(model, out)
+    trace = [{k: v for k, v in row.items() if k in (
+        'iteration', 'kind', 'clusters', 'seed', 'candidate_family', 'accepted',
+        'reason', 'error', 'baseline_score', 'proposal_score')} for row in model.split_merge_history_]
+    (out / 'proposals.json').write_text(json.dumps(trace, indent=2, allow_nan=False) + '\n')
     (out / 'config.json').write_text(json.dumps(config.to_dict(), indent=2, allow_nan=False) + '\n')
     if args.trajectory_plots:
         from matplotlib import pyplot as plt
@@ -219,6 +235,16 @@ def summarize(output):
                'reference_switches', 'reconstruction_r2', 'signal_only_r2', 'active_features', 'active_links',
                'attempts', 'accepted']
     keys = ['domain', 'arm', 'dynamics_clock', 'persistence_gate', 'gate_weight_scale']
+    for key in ('candidate_search', 'explore'):
+        if key in runs:
+            runs[key] = runs[key].fillna('unknown')
+            keys.append(key)
+    if 'gate_screen_rounds' in runs:
+        runs['gate_screen_rounds'] = runs['gate_screen_rounds'].fillna(0)
+        keys.append('gate_screen_rounds')
+    if 'proposal_order' in runs:
+        runs['proposal_order'] = runs['proposal_order'].fillna('standard')
+        keys.append('proposal_order')
     if 'drift_lag' in runs:
         for key in ('drift_lag', 'drift_threshold'):
             runs[key] = runs[key].fillna(0)
@@ -236,9 +262,16 @@ def summarize(output):
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog=(
+        'Without --dynamics-clock, worms use shared-clock and MoCap uses cluster-clock.'))
     add_model_arguments(parser)
     _koopman.add_arguments(parser, select_deep=False)
+    parser.add_argument('--gate-screen-rounds', type=int,
+                        help='Opt into bounded gate updates during search and only the requested assignment '
+                             'refits. Finish coupled inference on the winner. Omit for standard search.')
+    parser.add_argument('--proposal-order', default='standard',
+                        choices=('standard', 'reverse', 'noise_first', 'dynamics_first'),
+                        help='Reverse the chosen batch or shift the starting family of combined search.')
     parser.add_argument('--schedule', choices=('offline',), default='offline')
     parser.add_argument('--offline-strategy', choices=('split_merge',), default='split_merge')
     parser.add_argument('--lds-update', choices=('conjugate_batch',), default='conjugate_batch')
@@ -282,9 +315,9 @@ def build_parser():
     parser.add_argument('--slab', dest='deep_slab_scale', type=float, default=.3,
                         help='Alias for --deep-slab-scale (0.3).')
     parser.add_argument('--temperatures', type=float, nargs='+', default=(3., 1.8, 1.25, 1.))
-    parser.set_defaults(iterations=20, max_clusters=None, exploration_steps=3,
-                        offline_candidate_search='dynamics', split_merge_refine_steps=1,
-                        dynamics_clock='cluster-clock-jump', constant_input=True, lds_degrees=5,
+    parser.set_defaults(iterations=20, max_clusters=None, exploration_steps=12,
+                        offline_candidate_search='combined', split_merge_refine_steps=1,
+                        dynamics_clock=None, constant_input=True, lds_degrees=5,
                         representation='koopman', sigma_mode='shared_diagonal', hmm_switch=True,
                         lds_step_size=.2, birth_plots=0, verbose='silent', d0_gamma_prior=.1)
     return parser
@@ -304,8 +337,12 @@ def main(argv=None):
         parser.error('--drift-lag requires at least two samples and a drift arm')
     if not 0 < args.drift_threshold <= 1:
         parser.error('--drift-threshold must lie in (0, 1]')
+    clocks = {record_clock(args, record) for record in args.records}
+    shared_gate = args.persistence_gate == 'recurrent' and clocks == {'shared-clock'}
+    if args.gate_screen_rounds is not None and not shared_gate:
+        parser.error('--gate-screen-rounds requires --persistence-gate recurrent --dynamics-clock shared-clock')
     if 'drift-gate' in args.arms:
-        if args.dynamics_clock != 'shared-clock' or args.persistence_gate != 'recurrent':
+        if not shared_gate:
             parser.error('drift-gate requires --persistence-gate recurrent --dynamics-clock shared-clock')
         if (not np.isfinite(args.drift_gate_scale) or args.drift_gate_scale <= 0
                 or args.drift_gate_components < 1):
@@ -322,9 +359,9 @@ def main(argv=None):
         if value is not None and (not np.isfinite(value) or value <= 0):
             parser.error(f"--{key.replace('_', '-')} must be finite and positive")
     seeds = [argparse.Namespace(**dict(vars(args), seed=s)) for s in dict.fromkeys(args.seed)]
-    for seed in seeds:
+    for seed, clock in product(seeds, sorted(clocks)):
         try:
-            validate_common(seed)
+            validate_common(argparse.Namespace(**dict(vars(seed), dynamics_clock=clock)))
         except ValueError as exc:
             parser.error(str(exc))
     jobs = product(dict.fromkeys(args.records), dict.fromkeys(args.arms), seeds)

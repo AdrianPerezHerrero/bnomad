@@ -113,13 +113,26 @@ the edge to \(t+1\). Smoothing includes it. Only the diagonal blocks change,
 so the solver remains block tridiagonal. The score counts the gate bound once.
 The cluster-specific clocks still supply moments to the gate without feedback.
 
-At fixed assignments the solver alternates gates, HDP rows and the shared
-path for up to 50 rounds. It checks both Gaussian means and covariances and
+During structural search at fixed assignments the solver alternates gates,
+HDP rows and the shared path for up to 50 rounds. It checks both Gaussian means and covariances and
 the absolute changes in self-redraw mass, including a check after the row
 and path updates. Shared recurrent refinement can continue beyond
 `split_merge_refine_steps` while state or pair marginals move by more than
 \(10^{-6}\), up to 25 total sweeps or the requested number if larger.
-The search keeps its best scored iterate. Check
+The search keeps its best scored iterate. For recurrent shared-clock fits,
+the final solver resumes an unfinished gate update for up to 900 more rounds
+from the retained trajectory, self-redraw probabilities and HDP rows. It
+then checks the outgoing assignment messages and allows up to 25 improving
+reassignments, with the same factor check on each refit. The outer stopping
+reason describes structural search before this final pass.
+
+The optional `gate_screen_rounds` sets the number of factor rounds during
+proposal scoring and limits assignment refits to `split_merge_refine_steps`.
+This can change the selected partition. Compare runs using the same screening
+budget. The final pass still uses the original tolerances. Gate diagnostics
+report `search_converged` for the pre-finalization factors, `extra_rounds`
+for continuation work including rejected refits, and `final_reassignments`
+for accepted updates. Check
 `model.split_merge_convergence_['gate']['coupled_converged']` and
 `assignment_residual` on that retained iterate. A score plateau alone
 does not establish convergence of the variational factors. The optional

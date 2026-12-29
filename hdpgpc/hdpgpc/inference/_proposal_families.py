@@ -157,11 +157,14 @@ def structural(state, resp, latent, snr, *, ordered=False):
     can_split = resp.shape[1] < min(len(resp), state.max_models or len(resp))
     candidates = pools(state, resp, latent, snr, ordered=ordered,
                        statistics_cache=statistics_cache) if can_split and budget else {}
-    chosen, split_log = select(candidates, split_budget, weights(state), iteration(state),
+    # Shift the starting phase only. Keep the rotation period and quotas intact.
+    phase = {'noise_first': 1, 'dynamics_first': 2}.get(getattr(state, 'proposal_order', None), 0)
+    offset = iteration(state) + phase
+    chosen, split_log = select(candidates, split_budget, weights(state), offset,
                                lambda item:partition_key(resp,item))
     # Unused split slots can examine additional unique merges.
     chosen_merges, merge_log = select(merges, budget-len(chosen), weights(state),
-        iteration(state)+split_budget, lambda item:item['clusters'])
+        offset+split_budget, lambda item:item['clusters'])
     record(state, split_log, merge_log)
     return ([('split', family, item) for family,item in chosen]
             + [('merge', family, item) for family,item in chosen_merges])

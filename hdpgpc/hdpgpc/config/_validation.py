@@ -44,6 +44,14 @@ def validate_inference(c):
         raise ValueError('ordered_hdp_solver must be quadrature or row_ratio')
     if c.offline_candidate_search not in ('score_guided', 'noise_aware', 'dynamics', 'combined'):
         raise ValueError('offline_candidate_search must be score_guided, noise_aware, dynamics or combined')
+    if c.proposal_order not in ('standard', 'reverse', 'noise_first', 'dynamics_first'):
+        raise ValueError('Unknown proposal_order')
+    if c.proposal_order != 'standard':
+        if c.offline_strategy != 'split_merge' or c.schedule != 'offline':
+            raise ValueError('proposal_order requires offline split_merge')
+        if c.proposal_order != 'reverse' and c.offline_candidate_search != 'combined':
+            raise ValueError('Changing family priority requires combined proposal search')
+    integer(c.gate_screen_rounds, 'gate_screen_rounds', 1, optional=True)
     weights = c.proposal_family_weights
     if (not isinstance(weights, (tuple, list)) or len(weights) != 3
             or any(isinstance(value, bool) or not isinstance(value, Real)
@@ -89,6 +97,9 @@ def validate(c, *, for_build=False):
     _observation_scope(c, policies)
     M = _hdp(c)
     _persistence_gate(c)
+    if c.inference.gate_screen_rounds is not None and (
+            c.hdp.persistence_gate != 'recurrent' or c.dynamics.clock != 'shared-clock'):
+        raise ValueError('gate_screen_rounds requires recurrent persistence and shared-clock')
     _outputs_and_flags(c, policies)
     validate_inference(c.inference)
     if not c.inference.hard_assignments and not c.dynamics.bayesian_params:
