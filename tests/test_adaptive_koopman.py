@@ -259,6 +259,15 @@ class AdaptiveRunnerTests(unittest.TestCase):
         cfg.validate(for_build=True)
         return cfg
 
+    def test_additional_worms_are_opt_in(self):
+        extra = ['worm3', 'worm4', 'worm5']
+        self.assertTrue(set(extra).isdisjoint(self.options().records))
+        for arm in ('deep', 'adaptive'):
+            args = self.options('--arms', arm, '--records', *extra)
+            self.assertEqual(args.records, extra)
+            for record in args.records:
+                self.assertIsNotNone(self.config(args, record, arm).observation.deep_koopman)
+
     def test_domain_defaults_and_legacy_aliases(self):
         args = self.options()
         for record, sigma in [('worm1', 1.), ('13_30', .1)]:

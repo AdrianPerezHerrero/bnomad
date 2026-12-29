@@ -1,5 +1,8 @@
 # Deep Koopman with probabilistic codes
 
+**Experimental.** The MLP and adaptive Beta–Bernoulli emissions have not been
+thoroughly tested. Compare them with the affine baseline on your data.
+
 This experimental option trains a neural encoder and decoder inside offline
 split/merge inference. It shares one representation across regimes. The
 [affine Koopman model](koopman_autoencoder.md) remains the default.
@@ -9,7 +12,7 @@ with [PCA or random initial weights](#controlling-initialization). The
 [adaptive Koopman extension](adaptive_koopman.md) replaces it with a
 Beta–Bernoulli prior over nonlinear features and always starts from PCA. Both
 use the same inference and failure handling, and support an optional
-[tempered search](adaptive_koopman.md#optional-tempered-search).
+[tempered search](adaptive_koopman.md#tempering).
 
 ## Run a paired experiment
 

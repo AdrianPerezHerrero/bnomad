@@ -86,6 +86,8 @@ def deep_koopman_observation(grid, *, components, epochs=100, steps=5, rounds=10
                              beta_features=None, beta_mass=2., slab_scale=.3):
     """Build a Gaussian code observation with an MLP or beta-process residual.
 
+    Both deep emission variants are experimental and have not been thoroughly tested.
+
     The MLP starts from PCA or from random weights (initialization='random') and
     is then pretrained. With beta_features >= 0, PCA and variational regression
     replace MLP pretraining (epochs). Zero selects an affine Gaussian code control.

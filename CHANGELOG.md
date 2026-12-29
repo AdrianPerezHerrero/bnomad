@@ -1,5 +1,8 @@
 # Unreleased
 
+- Extended [deep emission comparisons](tools/synthetic_koopman/README.md) with
+  paired synthetic data, moving windows and [domain pilots](tools/domain_pilots/README.md).
+  Deep and adaptive Koopman emissions are experimental and have not been thoroughly tested.
 - Added optional [Deep Koopman](docs/deep_koopman.md) for offline split/merge
   fits. The encoder learns Gaussian codes from the smoothed state trajectories.
   Use `--koopman-deep` to enable it and `--deep-steps 0` for the frozen control.

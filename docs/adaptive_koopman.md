@@ -1,5 +1,9 @@
 # Adaptive Koopman emissions and tempered split/merge search
 
+**Experimental.** Deep Koopman and the adaptive Beta–Bernoulli emission have
+not been thoroughly tested. The [paired experiments](../tools/synthetic_koopman/README.md)
+include affine controls and moving-window comparisons.
+
 This experimental extension uses the [Deep Koopman](deep_koopman.md) Gaussian code interface. It keeps the HDP, the linear regime dynamics, and the Gaussian smoother. A shared dictionary of nonlinear features lets the decoder model curvature that would otherwise require several local affine fits.
 
 ## Using the model
@@ -83,7 +87,7 @@ The observation variance contribution of each coefficient is $p[v+(1-p)m^2]$. It
 
 The encoder starts at whitened PCA. It learns an affine map and nonlinear corrections using ridges whose previous decoder posterior has at least one inclusion probability above 0.5. This threshold only selects encoder inputs and defines the reported active count. The decoder integrates all posterior weights. A near-zero posterior gives an approximately affine decoder.
 
-The encoder objective includes $E_q\log p(a_t\mid z_{tk},\Sigma)$ weighted by the retained responsibilities. Its code-dependent cost per dimension is $\tfrac12 E[\Sigma^{-1}](M_t(\mu_t^2+V_t)-2\mu_t\sum_k r_{tk}E[z_{tk}])$, with $M_t$ the retained responsibility mass. The smoothed states depend on the fitted regime operators. Encoder steps hold those moments fixed, then re-estimate the decoder posterior on the full sequence. Acceptance requires a positive fixed-moment gain and a nonnegative raw score change after refitting the partition. Common Monte Carlo draws reduce comparison noise. This is approximate alternating inference.
+The encoder objective includes $E_q\log p(a_t\mid z_{tk},\Sigma)$ weighted by the retained responsibilities. Its code-dependent cost per dimension is $\tfrac12 E[\Sigma^{-1}]\,(M_t(\mu_t^2+V_t)-2\mu_t\sum_k r_{tk}E[z_{tk}])$, with $M_t$ the retained responsibility mass. The smoothed states depend on the fitted regime operators. Encoder steps hold those moments fixed, then re-estimate the decoder posterior on the full sequence. Acceptance requires a positive fixed-moment gain and a nonnegative raw score change after refitting the partition. Common Monte Carlo draws reduce comparison noise. This is approximate alternating inference.
 
 ## Tempering
 

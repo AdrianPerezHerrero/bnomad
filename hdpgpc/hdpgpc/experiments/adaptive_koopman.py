@@ -198,9 +198,10 @@ def build_parser():
     parser.add_argument('--calibration-sampling', choices=('uniform', 'prefix'), default='uniform')
     parser.add_argument('--noise-floor', type=float, default=1e-6)
     parser.add_argument('--trajectory-plots', action=argparse.BooleanOptionalAction, default=False)
-    parser.add_argument('--records', nargs='+', default=RECORDS, choices=RECORDS)
+    parser.add_argument('--records', nargs='+', default=RECORDS, choices=RECORDS+('worm3', 'worm4', 'worm5'))
     parser.add_argument('--arms', nargs='+', default=ARMS, choices=ARMS,
-                        help='Select emissions and search controls. The default runs all six arms.')
+                        help='Select emissions and search controls. Deep and adaptive emissions are '
+                             'experimental and have not been thoroughly tested.')
     parser.add_argument('--mocap-dir', type=Path, default=Path('.bnomad/mocap6'))
     parser.add_argument('--worm-dir', type=Path, default=Path('.bnomad/celegans/data'))
     parser.add_argument('--output-dir', type=Path, default=Path('benchmarks/adaptive'))
