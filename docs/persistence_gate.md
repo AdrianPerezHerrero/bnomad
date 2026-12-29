@@ -44,6 +44,9 @@ gates = HDPGPC(config).fit(X).persistence_gates_   # bias, weights, covariance, 
 The runners save the same arrays in `persistence_gates.npz`. The reported
 `redraw_probability` is the plug-in estimate \(\sigma(E[\psi])\).
 Default gate settings are omitted from serialized recipes.
+The optional [Koopman background gate](koopman_drift.md#background-gate)
+adds slow variables to the recurrent logit and smooths them jointly with the signal.
+This option requires a drift-separated affine emission and the shared clock.
 
 ## Requirements
 

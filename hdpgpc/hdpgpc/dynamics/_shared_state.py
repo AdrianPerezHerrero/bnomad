@@ -13,6 +13,9 @@ which replaces the per-cluster latent scores in the messages and in the objectiv
 
 The clusters keep views of the path at their own frames, in the layout of the other
 clocks, for the shared emission update, results and plots.
+
+The optional background gate extends q(x) to q(x, r). Only the gate uses the
+joint state. Regime dynamics and signal measurements use the x marginal.
 """
 from __future__ import annotations
 
@@ -38,7 +41,10 @@ class SharedPath:
     lag: np.ndarray                   # Cov(x_t, x_{t-1}); zero for the first frame
     filtered_means: np.ndarray        # given the frames up to t
     filtered_covariances: np.ndarray
-    entropy: np.ndarray               # terms of the chain rule; only their sum has a meaning
+    entropy: np.ndarray               # path entropy, centered on ungated drift entropy if applicable
+    joint_means: np.ndarray | None = None  # optional [signal, gated drift] state
+    joint_covariances: np.ndarray | None = None
+    drift_log_density: float = 0.      # E log p(r|b) + ungated drift entropy
 
     def __deepcopy__(self, memo):
         return self  # never modified: proposals and clusters share it
@@ -64,11 +70,15 @@ def _symmetric(stack):
 
 def close(previous, current, tolerance=1e-7):
     """The two moments consumed by the outgoing gate must both settle."""
+    if current.joint_means is not None:
+        return (np.allclose(previous.joint_means, current.joint_means, atol=tolerance, rtol=tolerance)
+                and np.allclose(previous.joint_covariances, current.joint_covariances,
+                                atol=tolerance, rtol=tolerance))
     return (np.allclose(previous.means, current.means, atol=tolerance, rtol=tolerance)
             and np.allclose(previous.covariances, current.covariances, atol=tolerance, rtol=tolerance))
 
 
-def smooth(emissions, observations, weights, *, gate_potential=None):
+def smooth(emissions, observations, weights, *, gate_potential=None, drift_gate=None):
     """Exact q(x) for these label probabilities and current parameters.
 
     The joint precision of the path is block tridiagonal. Eliminating frames forwards
@@ -102,6 +112,9 @@ def smooth(emissions, observations, weights, *, gate_potential=None):
             ahead_information[:-1] -= entering * (moved.T @ b)
         diagonal[0] += prior_precision
         information[0] += prior_precision @ prior_mean
+        if drift_gate is not None:
+            diagonal, coupling, information, ahead, ahead_information = drift_gate.extend(
+                diagonal, coupling, information, ahead, ahead_information)
         if gate_potential is not None:
             # The outgoing switch is observed at t+1. Like the next dynamics
             # factor, include it in smoothing but exclude it from filtering at t.
@@ -132,10 +145,18 @@ def smooth(emissions, observations, weights, *, gate_potential=None):
     except np.linalg.LinAlgError as error:
         raise torch.linalg.LinAlgError(f'Shared latent path: {error}') from error
     filtered_means = np.einsum('tij,tj->ti', filtered_covariances, reduced_information - ahead_information)
-    entropy = .5 * size * (1 + LOG2PI) - np.log(np.diagonal(factor, axis1=1, axis2=2)).sum(1)
+    entropy = .5 * means.shape[1] * (1 + LOG2PI) - np.log(np.diagonal(factor, axis1=1, axis2=2)).sum(1)
     if not (np.isfinite(means).all() and np.isfinite(covariances).all()):
         raise FloatingPointError('Nonfinite shared latent path')
-    return SharedPath(prior_mean, prior_covariance, means, _symmetric(covariances), lag,
+    covariances = _symmetric(covariances)
+    if drift_gate is not None:
+        # Only the signal block participates in the regime-specific LDS updates.
+        return SharedPath(prior_mean, prior_covariance, means[:, :size], covariances[:, :size, :size],
+                          lag[:, :size, :size], filtered_means[:, :size],
+                          _symmetric(filtered_covariances[:, :size, :size]), entropy - drift_gate.entropy,
+                          means, covariances, drift_gate.conditional_log_density(means, covariances, lag)
+                          + drift_gate.entropy.sum())
+    return SharedPath(prior_mean, prior_covariance, means, covariances, lag,
                       filtered_means, _symmetric(filtered_covariances), entropy)
 
 
@@ -226,10 +247,11 @@ def fit(state, resp, *, initial, gate_potential=None):
     for emission in emissions:
         emission.reinit_LDS(save_last=False, warm_start=not initial)
         emission.reinit_GP(save_last=False)
-    _publish(state, smooth(emissions, observations, resp, gate_potential=gate_potential), resp)
+    drift_gate = getattr(state, '_drift_gate', None)
+    _publish(state, smooth(emissions, observations, resp, gate_potential=gate_potential, drift_gate=drift_gate), resp)
     for k, emission in enumerate(emissions):
         for _ in emission.indexes:
             _trajectory.hold_lds_params(emission)  # one parameter slot per frame, as the native pass keeps
         _trajectory.bayesian_batch_params(emission, resp[:, k])
     state.update_shared_observation(resp)
-    _publish(state, smooth(emissions, observations, resp, gate_potential=gate_potential), resp)
+    _publish(state, smooth(emissions, observations, resp, gate_potential=gate_potential, drift_gate=drift_gate), resp)

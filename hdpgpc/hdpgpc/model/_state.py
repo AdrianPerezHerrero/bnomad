@@ -97,6 +97,8 @@ class ModelState:
         self.factor_analysis = config.observation.family in ('factor_analysis', 'koopman')
         if config.observation.deep_koopman is not None:
             self.requires_neural_codes = True
+        if config.observation.koopman_drift is not None:
+            self.drift_codes_ready = False
         self.factor_mean_precision = config.observation.factor_mean_precision
         self.factor_loading_precision = config.observation.factor_loading_precision
         self.observation_C_initial = options['C']

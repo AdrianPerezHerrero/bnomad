@@ -21,6 +21,7 @@ from hdpgpc.experiments.celegans.metrics import boundaries
 
 RECORDS = ('13_29', '13_30', '13_31', '14_06', '14_14', '14_20', 'worm1', 'worm2')
 ARMS = ('affine', 'deep', 'linear-code', 'adaptive', 'adaptive-cold', 'adaptive-tempered')
+DRIFT_ARMS = ('drift', 'drift-gate')
 
 
 def load_record(record, args):
@@ -45,8 +46,11 @@ def record_arguments(args, record, arm, count):
         opts.sigma_prior = opts.d0_sigma_prior
     if opts.calibration_samples is None:
         opts.calibration_samples = count
-    opts.koopman_deep = arm != 'affine'
-    if arm == 'affine':
+    opts.separate_drift = arm in DRIFT_ARMS
+    if arm != 'drift-gate':
+        opts.drift_gate_scale = 0.
+    opts.koopman_deep = arm != 'affine' and not opts.separate_drift
+    if not opts.koopman_deep:
         for key in list(vars(opts)):
             if key.startswith('deep_'):
                 delattr(opts, key)
@@ -73,6 +77,21 @@ def configuration(x, args):
     init = _koopman.initialize(x[..., None], grid, args, args.components)
     cfg = _affine.make_config(args, init, dynamic=True)
     return _koopman.configure(cfg, init, args)
+
+
+def fit_directory(args, record, arm):
+    """Resolve the output folder before a fit, including optional gate settings."""
+    name = f'{record}-{arm}-s{args.seed}'
+    clock = args.dynamics_clock
+    if args.persistence_gate != 'none' or clock != 'cluster-clock-jump':
+        name += f'-{clock}-{args.persistence_gate}'
+        if args.persistence_gate == 'recurrent':
+            name += f'-w{args.gate_weight_scale}'
+    if arm in DRIFT_ARMS and args.drift_lag is not None:
+        name += f'-l{args.drift_lag}-t{args.drift_threshold:g}'
+    if arm == 'drift-gate':
+        name += f'-d{args.drift_gate_components}-s{args.drift_gate_scale}'
+    return args.output_dir / name
 
 
 def run(job):
@@ -108,9 +127,40 @@ def run(job):
                   convergence=model.split_merge_convergence_,
                   score=float(model._backend._split_merge_score), temperatures=schedule)
     obs = model.observation_parameters_
-    if arm == 'affine':
+    extra = {}
+    if not args.koopman_deep:
         codes = (x - obs['offset']) @ obs['encoder']
         recon = codes @ obs['C'].T + obs['offset']
+        axes = model.koopman_axes_
+        extra.update(encoder=obs['encoder'], decoder=obs['C'], offset=obs['offset'],
+                     axis_rotation=axes['rotation'], axis_lag=axes['lag'])
+        if axes['gates'] is not None and axes['gates']['kind'] == 'recurrent':
+            extra.update(axis_gate_weights=axes['gates']['weights'])
+        if args.separate_drift:
+            drift = model.drift_path_
+            result['signal_only_r2'] = 1 - float(np.sum((x-recon)**2) / np.sum((x-x.mean(0))**2))
+            recon += drift['contribution']
+            result.update(drift_persistence=drift['persistence'],
+                          drift_log_likelihood=drift['log_likelihood'])
+            extra.update(drift=drift['mean'], drift_variance=drift['variance'],
+                         background=drift['contribution'], lag=obs['lag'])
+            if args.drift_lag is not None:
+                result.update(drift_lag=args.drift_lag, drift_threshold=args.drift_threshold,
+                              drift_axes=int(np.count_nonzero(drift['stationary_variance'])))
+                extra.update(long_lag=obs['long_lag'], drift_axes=drift['stationary_variance'] > 0)
+            path = model.shared_path_
+            if path is not None:
+                extra.update(signal=path['mean'] @ obs['C'].T)
+            if arm == 'drift-gate':
+                gates = axes['gates']
+                index = gates['drift_indices']
+                logit = drift['mean'][:-1, index] @ gates['drift_weights'].T
+                active = logit[np.arange(len(logit)), labels[:-1]]
+                result.update(drift_gate_scale=args.drift_gate_scale,
+                              drift_gate_components=args.drift_gate_components,
+                              drift_gate_used=len(index),
+                              drift_logit_rms=float(np.sqrt(np.mean(active**2))))
+                extra.update(drift_logit=logit, joint_covariance=drift['joint_covariance'])
     else:
         codes = obs['codes']
         recon = model._backend.deep_koopman.net.reconstruct(codes)
@@ -120,12 +170,7 @@ def run(job):
                           slab=args.deep_slab_scale, **obs['beta_bernoulli'])
     result.update(reconstruction_r2=1 - float(np.sum((x-recon)**2) / np.sum((x-x.mean(0))**2)),
                   tempered=model.tempering_history_, seconds=perf_counter()-t0)
-    name = f'{record}-{arm}-s{args.seed}'
-    if args.persistence_gate != 'none' or args.dynamics_clock == 'shared-clock':
-        name += f'-{args.dynamics_clock}-{args.persistence_gate}'
-        if args.persistence_gate == 'recurrent':
-            name += f'-w{args.gate_weight_scale}'
-    out = args.output_dir / name
+    out = fit_directory(args, record, arm)
     out.mkdir(parents=True, exist_ok=True)
     save_switching_posteriors(model, out)
     (out / 'config.json').write_text(json.dumps(config.to_dict(), indent=2, allow_nan=False) + '\n')
@@ -135,7 +180,7 @@ def run(job):
         fig = plot_latent_trajectories(model, times=seconds, title=f'{record} {arm}', time_label='Time (s)')
         fig.savefig(out / 'latent_trajectories.png')
         plt.close(fig)
-    np.savez_compressed(out / 'fit.npz', labels=labels, codes=codes,
+    np.savez_compressed(out / 'fit.npz', labels=labels, codes=codes, **extra,
                         **{f'network_{k}': v for k, v in obs.get('network', {}).items()})
     (out / 'result.json').write_text(json.dumps(result, indent=2, allow_nan=False) + '\n')
     gate = result['convergence'].get('gate', {})
@@ -171,9 +216,17 @@ def summarize(output):
     runs = pd.DataFrame(rows)
     runs.to_csv(output / 'runs.csv', index=False)
     metrics = ['ari', 'f1_1s', 'homogeneity', 'completeness', 'states', 'switches',
-               'reference_switches', 'reconstruction_r2', 'active_features', 'active_links',
+               'reference_switches', 'reconstruction_r2', 'signal_only_r2', 'active_features', 'active_links',
                'attempts', 'accepted']
     keys = ['domain', 'arm', 'dynamics_clock', 'persistence_gate', 'gate_weight_scale']
+    if 'drift_lag' in runs:
+        for key in ('drift_lag', 'drift_threshold'):
+            runs[key] = runs[key].fillna(0)
+            keys.append(key)
+    if 'drift_gate_scale' in runs:
+        for key in ('drift_gate_scale', 'drift_gate_components'):
+            runs[key] = runs[key].fillna(0)
+            keys.append(key)
     grouped = runs.groupby(keys + ['record'])[[k for k in metrics if k in runs]].mean()
     summary = grouped.groupby(keys).mean()
     summary.insert(0, 'records', grouped.groupby(keys).size())
@@ -199,9 +252,21 @@ def build_parser():
     parser.add_argument('--noise-floor', type=float, default=1e-6)
     parser.add_argument('--trajectory-plots', action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument('--records', nargs='+', default=RECORDS, choices=RECORDS+('worm3', 'worm4', 'worm5'))
-    parser.add_argument('--arms', nargs='+', default=ARMS, choices=ARMS,
-                        help='Select emissions and search controls. Deep and adaptive emissions are '
-                             'experimental and have not been thoroughly tested.')
+    parser.add_argument('--arms', nargs='+', default=ARMS, choices=ARMS+DRIFT_ARMS,
+                        help='Select emissions and search controls. Deep and adaptive emissions and '
+                             'the optional background models are experimental and have not been thoroughly tested.')
+    parser.add_argument('--drift-timescale', type=float,
+                        help='Background AR(1) time constant in samples for --arms drift.')
+    parser.add_argument('--drift-lag', type=int,
+                        help='Background keeps only directions still correlated after this many samples. '
+                             'Choose it above typical regime visits and below the decay of the drift. '
+                             'Default: the one-step rule.')
+    parser.add_argument('--drift-threshold', type=float, default=.5,
+                        help='Smallest autocorrelation at --drift-lag that counts as background.')
+    parser.add_argument('--drift-gate-scale', type=float, default=.5,
+                        help='Gaussian prior SD of background slopes for drift-gate.')
+    parser.add_argument('--drift-gate-components', type=int, default=3,
+                        help='Maximum number of slow background axes used by drift-gate.')
     parser.add_argument('--mocap-dir', type=Path, default=Path('.bnomad/mocap6'))
     parser.add_argument('--worm-dir', type=Path, default=Path('.bnomad/celegans/data'))
     parser.add_argument('--output-dir', type=Path, default=Path('benchmarks/adaptive'))
@@ -232,6 +297,19 @@ def main(argv=None):
         return summarize(args.output_dir)
     if args.deep_beta_features < 1:
         parser.error('Use --arms linear-code for the zero-feature control')
+    if args.drift_timescale is not None and (not set(DRIFT_ARMS).intersection(args.arms)
+            or not np.isfinite(args.drift_timescale) or args.drift_timescale <= 0):
+        parser.error('--drift-timescale requires a positive time constant and a drift arm')
+    if args.drift_lag is not None and (not set(DRIFT_ARMS).intersection(args.arms) or args.drift_lag < 2):
+        parser.error('--drift-lag requires at least two samples and a drift arm')
+    if not 0 < args.drift_threshold <= 1:
+        parser.error('--drift-threshold must lie in (0, 1]')
+    if 'drift-gate' in args.arms:
+        if args.dynamics_clock != 'shared-clock' or args.persistence_gate != 'recurrent':
+            parser.error('drift-gate requires --persistence-gate recurrent --dynamics-clock shared-clock')
+        if (not np.isfinite(args.drift_gate_scale) or args.drift_gate_scale <= 0
+                or args.drift_gate_components < 1):
+            parser.error('drift-gate requires a positive scale and component count')
     if {'adaptive-tempered', 'adaptive-cold'}.intersection(args.arms):
         if args.hard_assignments or args.transition_topology != 'ergodic':
             parser.error('adaptive-tempered and adaptive-cold require soft assignments and ergodic topology')

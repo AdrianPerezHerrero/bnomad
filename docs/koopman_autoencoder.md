@@ -1,6 +1,8 @@
 # Affine Koopman emission
 
 For the optional variational neural code, see [Deep Koopman](deep_koopman.md).
+For a lag-oriented view of the fitted axes and an optional shared background process,
+see [Interpreting affine Koopman coordinates and separating drift](koopman_drift.md).
 
 This experimental family learns one affine representation across regimes.
 Each regime has its own linear evolution operator by default. The shared

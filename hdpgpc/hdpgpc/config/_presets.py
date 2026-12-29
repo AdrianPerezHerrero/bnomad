@@ -1,5 +1,6 @@
 """Named LDS policy bundles built from the existing typed configuration fields."""
 
+from copy import deepcopy
 from dataclasses import replace
 import math
 from numbers import Real
@@ -145,7 +146,8 @@ def with_fixed_observation_model(config: HDPGPCConfig, model, *,
              else np.asarray(sigma_policy.value, dtype=np.float64).copy())
     observation = replace(
         config.observation, scope='cluster', family='linear', C=None, Sigma=None,
-        koopman_basis=None, koopman_steps=KOOPMAN_STEPS, koopman_freeze_rotation=False, deep_koopman=None,
+        koopman_basis=None, koopman_steps=KOOPMAN_STEPS, koopman_freeze_rotation=False,
+        koopman_drift=None, deep_koopman=None,
         C_policy=MatrixPolicyConfig(mode='fixed', value=model.C.copy()),
         Sigma_policy=replace(sigma_policy, value=sigma),
         pca_grid=None, pca_mean=None, pca_variances=None,
@@ -213,7 +215,8 @@ def with_mfa_emission(config: HDPGPCConfig, initialization, *, dynamic=False,
 
 
 def with_koopman_emission(config: HDPGPCConfig, initialization, *, steps=KOOPMAN_STEPS,
-                          mean_precision=1., loading_precision=1., freeze_rotation=False) -> HDPGPCConfig:
+                          mean_precision=1., loading_precision=1., freeze_rotation=False,
+                          drift_gate_scale=0., drift_gate_components=3) -> HDPGPCConfig:
     """Learn a shared affine Koopman autoencoder inside native LDS inference.
 
     Pass the result of estimate_koopman_observation. The shared posterior has
@@ -221,15 +224,29 @@ def with_koopman_emission(config: HDPGPCConfig, initialization, *, steps=KOOPMAN
     The local linear operators use the same dynamics policies as dynamic MFA.
     Set freeze_rotation=True to keep the calibrated subspace and loading
     mean fixed while updating the intercept, noise and posterior uncertainty.
+    Drift-separated calibrations always fix the signal axes. The raw grid
+    and background model are carried by the observation configuration.
+    A positive drift_gate_scale adds at most drift_gate_components slow
+    background coordinates to a shared-clock recurrent gate. The scale is
+    the Gaussian prior standard deviation in whitened background coordinates.
     """
     from ..emissions._koopman import KoopmanInitialization
     if not isinstance(initialization, KoopmanInitialization):
         raise TypeError('Initialize with estimate_koopman_observation')
+    if (isinstance(drift_gate_scale, bool) or not isinstance(drift_gate_scale, Real)
+            or not math.isfinite(drift_gate_scale) or drift_gate_scale < 0):
+        raise ValueError('drift_gate_scale must be finite and nonnegative')
+    drift = deepcopy(initialization.drift)
+    if drift_gate_scale:
+        if drift is None:
+            raise ValueError('drift_gate_scale requires separate_drift=True')
+        drift.update(gate_scale=float(drift_gate_scale), gate_components=drift_gate_components)
     base = with_mfa_emission(config, initialization, dynamic=True, shared=True,
                              mean_precision=mean_precision, loading_precision=loading_precision)
     return replace(base, observation=replace(base.observation, family='koopman',
                     koopman_basis=initialization.basis.copy(), koopman_steps=steps,
-                    koopman_freeze_rotation=freeze_rotation))
+                    koopman_freeze_rotation=freeze_rotation or initialization.drift is not None,
+                    koopman_drift=drift))
 
 
 def with_deep_koopman_emission(config: HDPGPCConfig, initialization) -> HDPGPCConfig:

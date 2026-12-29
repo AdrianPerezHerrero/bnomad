@@ -137,6 +137,18 @@ def _affine_observation(c, policies):
     koopman = obs.family == 'koopman'
     factor_analysis = obs.family == 'factor_analysis' or koopman
     boolean(obs.koopman_freeze_rotation, 'koopman_freeze_rotation')
+    if obs.koopman_drift is not None:
+        from ..emissions._koopman_drift import validate
+        if i.schedule not in (None, 'offline') or i.offline_strategy != 'split_merge':
+            raise ValueError('Koopman drift requires offline split_merge')
+        if (not koopman or not obs.koopman_freeze_rotation or obs.fixed_grid is None
+                or not np.array_equal(obs.koopman_basis, np.eye(len(obs.fixed_grid)))
+                or np.any(obs.fixed_offset)):
+            raise ValueError('Koopman drift requires a fixed identity signal basis and zero initial offset')
+        validate(obs.koopman_drift, len(obs.fixed_grid))
+        if 'gate_scale' in obs.koopman_drift and (
+                d.clock != 'shared-clock' or c.hdp.persistence_gate != 'recurrent'):
+            raise ValueError('A drift gate requires shared-clock and a recurrent persistence gate')
     if not koopman and (obs.koopman_basis is not None or obs.koopman_steps != KOOPMAN_STEPS
                         or obs.koopman_freeze_rotation):
         raise ValueError('Koopman settings require the koopman observation family')

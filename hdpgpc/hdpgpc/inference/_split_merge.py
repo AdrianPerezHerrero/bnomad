@@ -210,7 +210,8 @@ def _fit_gated_transitions(work, pair, rounds=50):
         path_stable = True
         if coupled:
             updated = _shared_state.smooth(work.gpmodels[0], work._split_merge_y[:, :, 0], work.resp_last,
-                                           gate_potential=gates.path_potential(pair, redraws))
+                                           gate_potential=gates.path_potential(pair, redraws),
+                                           drift_gate=getattr(work, '_drift_gate', None))
             path_stable = _shared_state.close(path, updated)
             path = updated
             moments = [_recurrence.path_moments(path)] * work.M
@@ -273,6 +274,11 @@ def _score(work):
     if gated:
         parts['gate'] = work._gates.elbo(pair, redraws)
         work._split_merge_score = work._split_merge_score + parts['gate']
+    if getattr(work, '_drift_gate', None) is not None:
+        # Together with the centered joint entropy in q_lat_last this is
+        # H[q(x,r)] + E log p(r|b), conditional on background measurements.
+        parts['drift_conditional'] = work.gpmodels[0][0]._shared_path.drift_log_density
+        work._split_merge_score = work._split_merge_score + parts['drift_conditional']
     work.elbo_last = work._split_merge_score - parts['lds'] + parts['lds_raw']
     parts['chain_entropy'] = entropy
     work._split_merge_parts = {key: float(value) for key, value in parts.items()}
@@ -652,6 +658,8 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False):
     """Separate offline optimizer; preserve the public state/score/plot layouts."""
     if getattr(self, 'requires_neural_codes', False) and not hasattr(self, 'deep_koopman'):
         raise ValueError('Deep Koopman must be initialized via HDPGPC(config).fit(raw_observations)')
+    if not getattr(self, 'drift_codes_ready', True):
+        raise ValueError('Koopman drift must be initialized via HDPGPC(config).fit(raw_observations)')
     state = copy(self)
     ordered = _topology.enabled(state)
     path_cache = _ordered_messages.PathCache() if ordered else None

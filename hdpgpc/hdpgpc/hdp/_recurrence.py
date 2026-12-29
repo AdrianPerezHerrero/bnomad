@@ -13,6 +13,8 @@ which is the control for the effect of the latent state.
 The logistic terms use the Polya-Gamma bound, whose optimum is the Jaakkola-Jordan
 bound. The Gaussian weight posterior also supplies a quadratic potential for the
 shared latent path. Cluster-specific clocks only supply moments to the gate.
+With a background gate the latent vector in this module includes selected slow
+coordinates after the signal, with a separate prior scale on their slopes.
 """
 from __future__ import annotations
 
@@ -49,6 +51,8 @@ def _binary_entropy(p):
 
 
 def path_moments(path):
+    if getattr(path, 'joint_means', None) is not None:
+        return _augmented(torch.as_tensor(path.joint_means), torch.as_tensor(path.joint_covariances))
     return _augmented(torch.as_tensor(path.means), torch.as_tensor(path.covariances))
 
 
@@ -89,11 +93,13 @@ class PersistenceGates:
         self.log_leave = self.log_stay = None
 
     @classmethod
-    def prior(cls, count, deviations, weight_scale, recurrent):
+    def prior(cls, count, deviations, weight_scale, recurrent, drift_gate=None):
         """b_i ~ N(0, BIAS_SCALE^2); w_i ~ N(0, weight_scale^2) per latent prior deviation."""
         scales = deviations.new_full((1,), BIAS_SCALE)
         if recurrent:
             scales = torch.cat((scales, weight_scale / deviations))
+            if drift_gate is not None:
+                scales = torch.cat((scales, scales.new_full((len(drift_gate.indices),), drift_gate.scale)))
         return cls(scales.new_zeros((count, len(scales))),
                    torch.diag(scales.square()).repeat(count, 1, 1), scales.square().reciprocal())
 
@@ -236,7 +242,7 @@ def initial_gates(state):
     variance = torch.as_tensor(model.latent_covariance.copy()).diagonal()
     deviations = variance.sqrt().to(state._split_merge_y)
     return PersistenceGates.prior(state.M, deviations, state.gate_weight_scale,
-                                  state.persistence_gate == 'recurrent')
+                                  state.persistence_gate == 'recurrent', getattr(state, '_drift_gate', None))
 
 
 def all_moments(state):

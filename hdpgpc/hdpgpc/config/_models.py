@@ -126,6 +126,8 @@ class ObservationConfig:
     koopman_freeze_rotation: bool = False
     # Neural front end to the identity observation. The network is learned at fit time.
     deep_koopman: dict | None = None
+    # Optional sensor calibration for the disjoint switching and shared drift paths.
+    koopman_drift: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -327,7 +329,7 @@ NON_CONSTRUCTOR = {'alignment': {'policy', 'flow_inducing', 'flow_features',
                    'numerics': {'seed', 'num_threads', 'dtype', 'deterministic'},
                    'observation': {'C_policy', 'Sigma_policy',
                                    'family', 'factor_mean_precision', 'factor_loading_precision',
-                                   'koopman_basis', 'koopman_steps', 'koopman_freeze_rotation', 'deep_koopman',
+                                   'koopman_basis', 'koopman_steps', 'koopman_freeze_rotation', 'koopman_drift', 'deep_koopman',
                                    'pca_grid', 'pca_mean', 'pca_variances',
                                    'fixed_grid', 'fixed_offset', 'fixed_latent_covariance'},
                    'dynamics': {'A_policy', 'Gamma_policy'},
@@ -413,6 +415,8 @@ class HDPGPCConfig:
                                 and f.name in ('koopman_basis', 'koopman_steps'))
                        and not (name == 'observation' and f.name == 'koopman_freeze_rotation'
                                 and not self.observation.koopman_freeze_rotation)
+                       and not (name == 'observation' and f.name == 'koopman_drift'
+                                and self.observation.koopman_drift is None)
                        and not (name == 'observation' and f.name == 'deep_koopman'
                                 and self.observation.deep_koopman is None)
                        and not (name == 'dynamics' and (
@@ -480,6 +484,8 @@ def _initialization_options(config, *, schedule=None):
         raise ValueError('Unknown inference schedule')
     if config.observation.deep_koopman is not None and schedule != 'offline':
         raise ValueError('Deep Koopman requires offline split_merge')
+    if config.observation.koopman_drift is not None and schedule != 'offline':
+        raise ValueError('Koopman drift requires offline split_merge')
     if config.inference.online_history_limit is not None and schedule == 'offline':
         raise ValueError('online_history_limit requires an online schedule')
     if config.hdp.transition_topology == 'left_to_right' and schedule != 'offline':

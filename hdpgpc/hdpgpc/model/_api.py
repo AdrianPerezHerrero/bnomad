@@ -65,6 +65,8 @@ class HDPGPC:
 
     def _default_grid(self):
         import numpy as np
+        if self._config.observation.koopman_drift is not None:
+            return self._config.observation.koopman_drift['grid']
         if self._config.observation.deep_koopman is not None:
             return self._config.observation.deep_koopman['grid']
         if self._config.observation.fixed_grid is not None:
@@ -132,6 +134,16 @@ class HDPGPC:
         self._mode = inference.schedule or 'offline'
         from ..model_selection._noise_base import resolve_noise_prior
         options = self._config.observation.deep_koopman
+        drift = self._config.observation.koopman_drift
+        background = None
+        if drift is not None:
+            import numpy as np
+            from ..emissions._koopman_drift import DriftPath
+            if coordinates.shape[1:] != drift['grid'].shape or not np.all(coordinates == drift['grid']):
+                raise ValueError('Koopman drift requires its configured raw observation grid')
+            background = DriftPath(values[:, :, 0], drift)
+            values = background.signal[..., None]
+            coordinates = np.repeat(self._config.observation.fixed_grid[None], len(values), axis=0)
         if options is not None:
             import numpy as np
             from ..emissions._deep_koopman import DeepKoopman
@@ -144,6 +156,11 @@ class HDPGPC:
             coordinates = np.repeat(grid[None], len(values), axis=0)
         config, self._noise_prior = resolve_noise_prior(self._config, values)
         backend = config.build_model(schedule=self._mode)
+        if background is not None:
+            backend.drift_codes_ready = True
+            if background.gate is not None:
+                backend._drift_gate = background.gate
+        self._drift = background
         backend._temperatures = temperatures
         if options is not None:
             backend.deep_koopman = neural
@@ -155,6 +172,8 @@ class HDPGPC:
         try:
             if self._mode == 'offline':
                 backend.offline.fit(coordinates, values, it_limit=inference.it_limit, warp=inference.warp)
+                if background is not None and background.gate is not None:
+                    background.retain(backend.gpmodels[0][0]._shared_path)
             else:
                 if backend.reduce_outputs:
                     # Select once on the fit batch, then keep the same channels
@@ -218,14 +237,20 @@ class HDPGPC:
         None without a persistence gate. ``mean`` and ``covariance`` order the bias
         first; ``weights`` is empty for constant gates. Rows follow cluster numbering.
         ``redraw_probability`` holds sigmoid(E[bias + weights.x_t]) of every regime
-        for the transition that leaves frame t.
+        for the transition that leaves frame t. With a drift gate, the logit
+        also includes drift_weights times the selected background states.
+        The full mean and covariance order bias, signal, then drift.
         """
         self._require_fitted()
         gates = getattr(self._backend, '_gates', None)
         if gates is None:
             return None
-        return {'kind': self._config.hdp.persistence_gate,
-                'bias': _snapshot(gates.mean[:, 0]), 'weights': _snapshot(gates.mean[:, 1:]),
+        background = getattr(self._backend, '_drift_gate', None)
+        stop = gates.mean.shape[1] - (len(background.indices) if background is not None else 0)
+        extra = {} if background is None else dict(drift_indices=_snapshot(background.indices),
+                                                   drift_weights=_snapshot(gates.mean[:, stop:]))
+        return {'kind': self._config.hdp.persistence_gate, **extra,
+                'bias': _snapshot(gates.mean[:, 0]), 'weights': _snapshot(gates.mean[:, 1:stop]),
                 'mean': _snapshot(gates.mean), 'covariance': _snapshot(gates.covariance),
                 'redraw_probability': _snapshot((gates.log_leave - gates.log_stay).sigmoid())}
 
@@ -246,6 +271,71 @@ class HDPGPC:
                 'filtered_mean': _snapshot(path.filtered_means),
                 'filtered_covariance': _snapshot(path.filtered_covariances),
                 'lag_covariance': _snapshot(path.lag)}
+
+    @property
+    def drift_path_(self):
+        """Shared background posterior, optionally coupled through the recurrent gate.
+
+        Variance contains the marginal variances. With a drift gate,
+        joint_covariance covers the signal followed by gate_indices in order.
+        The log likelihood is for the ungated background. The observation-space
+        contribution excludes the common offset. signal_codes are the measured
+        coordinates passed to inference. shared_path_ holds their latent smoother.
+        """
+        self._require_fitted()
+        drift = getattr(self, '_drift', None)
+        if drift is None:
+            return None
+        o = drift.options
+        extra = {} if drift.gate is None else dict(gate_indices=drift.gate.indices.copy(),
+                                                    joint_covariance=drift.joint_covariance.copy())
+        return dict(mean=drift.mean.copy(), variance=drift.variance.copy(),
+                    contribution=drift.mean @ o['decoder'][:, drift.dim:].T,
+                    signal_codes=drift.signal.copy(), persistence=o['persistence'],
+                    stationary_variance=o['variance'].copy(), log_likelihood=drift.loglik, **extra)
+
+    @property
+    def koopman_axes_(self):
+        """A consistent, detached lag-oriented view of an offline affine fit.
+
+        Columns follow descending symmetric lag-one covariance of the observed
+        codes. The dominant sensor loading fixes each sign. Repeated eigenvalues
+        identify a subspace only. The fitted model and its labels are unchanged.
+        """
+        import numpy as np
+        from ..emissions._koopman_drift import orient
+        from ..dynamics._shared_state import _dynamics
+        self._require_fitted()
+        if self._config.observation.family != 'koopman':
+            return None
+        data = getattr(self._backend, '_split_merge_y', None)
+        if data is None or len(data) < 2:
+            raise ValueError('Lag axes require at least two offline split_merge observations')
+        obs = self.observation_parameters_
+        inner = obs.get('signal_parameters', obs)
+        codes = (_snapshot(data[:, :, 0]) - inner['offset']) @ inner['encoder']
+        lag, rotation = orient(codes - codes.mean(0), obs['C'])
+        path = self.shared_path_
+        if path is not None:
+            path = {key: _snapshot(value @ rotation if value.ndim == 2 else
+                                   rotation.T @ value @ rotation) for key, value in path.items()}
+        operators = {}
+        for k in self.cluster_ids_:
+            A, b, noise = _dynamics(self._backend.gpmodels[0][int(k)])
+            operators[int(k)] = dict(A=_snapshot(rotation.T @ A @ rotation),
+                                     b=_snapshot(b @ rotation),
+                                     Gamma=_snapshot(rotation.T @ noise @ rotation))
+        gates = self.persistence_gates_
+        if gates is not None and gates['kind'] == 'recurrent':
+            augmented = np.eye(gates['mean'].shape[1])
+            augmented[1:1+len(rotation), 1:1+len(rotation)] = rotation
+            gates['weights'] = _snapshot(gates['weights'] @ rotation)
+            gates['mean'] = _snapshot(gates['mean'] @ augmented)
+            gates['covariance'] = _snapshot(augmented.T @ gates['covariance'] @ augmented)
+        return dict(rotation=_snapshot(rotation), lag=_snapshot(lag),
+                    encoder=_snapshot(obs['encoder'] @ rotation), C=_snapshot(obs['C'] @ rotation),
+                    offset=_snapshot(obs['offset']), codes=_snapshot(codes @ rotation),
+                    dynamics=operators, shared_path=path, gates=gates)
 
     def _include(self, grid, values):
         inference = self._config.inference
@@ -358,7 +448,7 @@ class HDPGPC:
             return result
         if getattr(owner, 'family', None) == 'koopman':
             snapshot = backend.gpmodels[0][0].fixed_observation_model
-            return {'scope': 'shared', 'family': 'koopman',
+            params = {'scope': 'shared', 'family': 'koopman',
                     'C': _snapshot(owner.C), 'Sigma': _snapshot(owner.Sigma),
                     'offset': _snapshot(snapshot.offset), 'posterior': snapshot.state_dict(),
                     'encoder': _snapshot(owner.encoder), 'rotation': _snapshot(owner.rotation),
@@ -366,6 +456,8 @@ class HDPGPC:
                     # Absent from policies pickled before the stationary update.
                     'last_iterations': getattr(owner, 'last_iterations', None),
                     'last_gradient': getattr(owner, 'last_gradient', None)}
+            drift = getattr(self, '_drift', None)
+            return params if drift is None else drift.parameters(params)
         if getattr(backend, 'factor_analysis', False):
             return {'scope': 'shared', 'family': 'factor_analysis',
                     'C': _snapshot(owner.C), 'Sigma': _snapshot(owner.Sigma),
@@ -425,6 +517,11 @@ class HDPGPC:
                                if fixed_grid is not None
                                else models[0].x_basis)
         neural = getattr(self._backend, 'deep_koopman', None)
+        drift = getattr(self, '_drift', None)
+        if drift is not None and grid is not None:
+            if not np.array_equal(_data(grid, 'grid').reshape(-1, 1), self._default_grid()):
+                raise ValueError('Koopman drift predictions require the original grid')
+            grid = None
         if neural is not None and grid is not None:
             if not np.array_equal(_data(grid, 'grid').reshape(-1, 1), self._default_grid()):
                 raise ValueError('Deep Koopman predictions require the original grid')
@@ -442,6 +539,14 @@ class HDPGPC:
         if (means.shape != (len(coordinates), len(models)) or
                 covariances.shape != (len(models), len(coordinates), len(coordinates))):
             raise ValueError('Prediction moments do not match the requested grid')
+        if drift is not None:
+            from ..dynamics import _clock
+            if _clock.enabled(models[0]):
+                index = -1 if observation_index is None else observation_index
+            else:
+                index = int(models[0].indexes[-1])
+            raw, cov = drift.moments(means[:, 0], covariances[0], index)
+            means, covariances, coordinates = raw[:, None], cov[None], self._default_grid()
         if neural is not None:
             # Spherical-radial cubature of the code Gaussian through the decoder.
             points = np.linalg.cholesky(len(means) * covariances[0]).T

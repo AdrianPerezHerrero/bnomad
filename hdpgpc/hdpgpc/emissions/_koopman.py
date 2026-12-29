@@ -20,12 +20,30 @@ _MAX_RADIUS = np.pi
 class KoopmanInitialization(AffineGaussianObservation):
     basis: np.ndarray
     indices: tuple[int, ...]
+    drift: dict | None = None
 
 
 def estimate_koopman_observation(observations, grid, *, components, max_samples=400,
                                  sampling='uniform', random_state=0, noise_floor=1e-6,
-                                 whitening_components=None):
-    """Initialize a whitened subspace and residual noise without labels or temporal pairs."""
+                                 whitening_components=None, separate_drift=False, drift_timescale=None,
+                                 drift_lag=None, drift_threshold=.5):
+    """Initialize a whitened affine Koopman observation.
+
+    Background separation and its optional recurrent gate are experimental
+    and have not been thoroughly tested.
+
+    With separate_drift=True, supply a single ordered, regularly sampled record.
+    Learn separate signal and background coordinates from adjacent calibration pairs.
+    Only the signal (components dimensions) is available to switching dynamics.
+    The drift time constant is in samples and defaults to sqrt(calibration rows).
+
+    Set drift_lag, in samples, to call background only the directions still
+    correlated above drift_threshold after that delay. Choose it above typical
+    regime visits and below the time in which the drift itself decorrelates. The
+    signal is then taken from the rest by sensor variance predictable one step ahead.
+    This rule looks at 2 * components whitened directions unless whitening_components
+    says otherwise, and matches the time constant to the measured decay.
+    """
     # Reuse the PCA sampler and sign convention. Keep extra directions available
     # to the M-step, including when the number of features is small.
     values = np.asarray(observations, dtype=float)
@@ -35,11 +53,25 @@ def estimate_koopman_observation(observations, grid, *, components, max_samples=
             or components > values.shape[1] or type(max_samples) is not int
             or min(max_samples, len(values)) <= components):
         raise ValueError('Koopman requires positive components within the feature and calibration rank')
+    if type(separate_drift) is not bool:
+        raise ValueError('separate_drift must be boolean')
     if whitening_components is None:
-        whitening_components = max(64, components)
+        # A long lag leaves few independent pairs. Search a small leading subspace.
+        whitening_components = (max(64, components + int(separate_drift)) if drift_lag is None
+                                else max(components + 1, 2*components))
     if type(whitening_components) is not int or whitening_components < components:
         raise ValueError('whitening_components must be at least components')
     rank = min(whitening_components, values.shape[1], max_samples - 1, len(values) - 1)
+    if drift_timescale is not None and not separate_drift:
+        raise ValueError('drift_timescale requires separate_drift=True')
+    if drift_lag is not None and not separate_drift:
+        raise ValueError('drift_lag requires separate_drift=True')
+    if separate_drift:
+        from ._koopman_drift import calibrate
+        if sampling not in ('uniform', 'prefix'):
+            raise ValueError('sampling must be uniform or prefix')
+        return calibrate(values, grid, components, max_samples, rank, sampling, random_state,
+                         noise_floor, drift_timescale, drift_lag, drift_threshold)
     grid, indices, mean, centered, singular, directions = _calibration_svd(
         values, grid, rank, max_samples, random_state, sampling, noise_floor, full_rank=True)
     scales = singular[:rank] / np.sqrt(len(indices) - 1)

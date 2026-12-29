@@ -85,7 +85,10 @@ def initialize(values, grid, args, components):
             max_samples=args.calibration_samples, sampling=args.calibration_sampling or 'uniform',
             random_state=args.seed, noise_floor=args.noise_floor,
             **{k[5:]: v for k, v in vars(args).items() if k.startswith('deep_')})
-    return estimate_koopman_observation(values, grid, components=components,
+    drift = getattr(args, 'separate_drift', False)
+    return estimate_koopman_observation(values, grid, components=components, separate_drift=drift,
+        **{k: getattr(args, k) for k in ('drift_timescale', 'drift_lag', 'drift_threshold')
+           if drift and getattr(args, k, None) is not None},
         max_samples=args.calibration_samples, sampling=args.calibration_sampling or 'uniform',
         random_state=args.seed, noise_floor=args.noise_floor,
         whitening_components=getattr(args, 'koopman_rank', None))
@@ -98,7 +101,9 @@ def configure(config, decoder, args):
         from ..config import with_deep_koopman_emission
         learned = with_deep_koopman_emission(config, scaled)
     else:
-        learned = with_koopman_emission(config, scaled, steps=getattr(args, 'koopman_steps', KOOPMAN_STEPS))
+        learned = with_koopman_emission(config, scaled, steps=getattr(args, 'koopman_steps', KOOPMAN_STEPS),
+            drift_gate_scale=getattr(args, 'drift_gate_scale', 0.),
+            drift_gate_components=getattr(args, 'drift_gate_components', 3))
     return replace(learned, dynamics=replace(learned.dynamics,
         A_policy=config.dynamics.A_policy, Gamma_policy=config.dynamics.Gamma_policy))
 
@@ -128,6 +133,13 @@ def save_fit(model, values, directory, metadata):
         return neural.net, None, codes
     codes = (values[:, :, 0] - fitted['offset']) @ fitted['encoder']
     reconstruction = codes @ fitted['C'].T + fitted['offset']
+    extra = {}
+    if 'signal_parameters' in fitted:
+        drift = model.drift_path_
+        reconstruction += drift['contribution']
+        extra.update(drift=drift['mean'], drift_variance=drift['variance'],
+                     background=drift['contribution'], lag=fitted['lag'])
+        metadata.update(drift_persistence=drift['persistence'], drift_log_likelihood=drift['log_likelihood'])
     residual = np.sum((values[:, :, 0] - reconstruction)**2)
     total = np.sum((values[:, :, 0] - values[:, :, 0].mean(0))**2)
     r2 = float(1 - residual / total) if total > 0 else None
@@ -135,11 +147,13 @@ def save_fit(model, values, directory, metadata):
                     koopman_updates=fitted['updates'], koopman_last_gain=fitted['last_gain'],
                     koopman_last_iterations=fitted['last_iterations'],
                     koopman_last_gradient=fitted['last_gradient'],
-                    whitening_dimension=len(fitted['rotation']), decoder_is_fixed=False,
+                    whitening_dimension=len(fitted.get('lag', fitted['rotation'])),
+                    decoder_is_fixed=False,  # The intercept is learned even with frozen axes.
                     reconstruction_r2_in_sample=r2)
-    np.savez_compressed(directory / 'koopman.npz', codes=codes, reconstruction=reconstruction,
+    posterior = fitted.get('signal_parameters', fitted)['posterior']
+    np.savez_compressed(directory / 'koopman.npz', codes=codes, reconstruction=reconstruction, **extra,
         **{key: fitted[key] for key in ('encoder', 'C', 'Sigma', 'offset', 'rotation', 'updates', 'last_gain')},
-        **{key: fitted['posterior'][key] for key in (
+        **{key: posterior[key] for key in (
             'column_covariance', 'expected_precision', 'expected_log_precision')})
     print(f"Koopman shared updates={fitted['updates']}, reconstruction R²={r2}, "
           f"last update gain={fitted['last_gain']:.6g} after {fitted['last_iterations']} steps, "
