@@ -10,7 +10,7 @@ from sklearn.metrics import adjusted_rand_score, homogeneity_completeness_v_meas
 from sklearn.metrics.cluster import contingency_matrix
 
 from .. import HDPGPC
-from ..population import PopulationConfig, calibration_data
+from ..population import RUN_SEARCHES, PopulationConfig, calibration_data
 from ._calms21_metrics import boundary_matches, cuts
 from ._arguments import ExplicitValue, add_model_arguments
 from .adaptive_koopman import configuration
@@ -68,7 +68,7 @@ def mocap(directory):
                 [row['subj_uid'] for row in metadata], data['TrueZ'].reshape(-1))
 
 
-def parser():
+def parser(*, ablation=False):
     cli = argparse.ArgumentParser(description=__doc__)
     add_model_arguments(cli)
     cli.add_argument('--mocap-dir', type=Path, help='Use all MoCap6 sequences instead of synthetic data')
@@ -96,7 +96,16 @@ def parser():
     cli.add_argument('--alignment-trials', type=int, default=2)
     cli.add_argument('--record-effects', action='store_true', help='Treat each visit as its own patient')
     cli.add_argument('--center-records', action='store_true', help='Center each recording before pooled scaling')
-    cli.add_argument('--scenario', choices=SCENARIOS, default='all')
+    cli.add_argument('--run-trials', type=int, default=3, help='Additional candidate refits per search invocation')
+    cli.add_argument('--cut-min', type=int, default=5, help='Minimum moved window in frames')
+    cli.add_argument('--cut-points', type=int, default=16, help='Coarse intervals per run before local refinement')
+    if not ablation:
+        cli.add_argument('--scenario', choices=SCENARIOS, default='all')
+        cli.add_argument('--run-search', choices=RUN_SEARCHES, default='off')
+        cli.add_argument('--run-screen', choices=('global', 'gate'), default='global')
+        cli.add_argument('--run-schedule', choices=('each', 'final'), default='final')
+    else:
+        cli.set_defaults(run_search='off', run_screen='global', run_schedule='final')
     cli.set_defaults(dynamics_clock='shared-clock', constant_input=True, lds_degrees=5,
                      schedule='offline', offline_strategy='split_merge', lds_update='conjugate_batch',
                      lds_step_size=.2, sigma_mode='shared_diagonal', representation='koopman',
@@ -109,6 +118,13 @@ def parser():
 def dataset(args):
     records, patients, truth = (synthetic(args.seed, scenario=args.scenario) if args.mocap_dir is None
                                 else mocap(args.mocap_dir))
+    if getattr(args, 'order', None):
+        order = list(map(int, args.order))
+        if sorted(order) != list(range(len(records))):
+            raise ValueError('Each order must be a permutation of zero-based record indices')
+        parts = np.split(truth, np.cumsum(list(map(len, records)))[:-1])
+        truth = np.concatenate([parts[i] for i in order])
+        records, patients = [records[i] for i in order], [patients[i] for i in order]
     if args.record_effects:
         patients = list(range(len(records)))
     if args.center_records:
@@ -125,7 +141,9 @@ def population_options(args):
         gate_bias_scale=args.gate_bias_scale, local_dynamics=args.local_dynamics,
         operator_precision=args.operator_precision,
         offset_precision=args.offset_precision, learn_precision=args.learn_precision,
-        warmup_steps=args.warmup_steps, alignment_trials=args.alignment_trials, window_size=args.window_size)
+        warmup_steps=args.warmup_steps, alignment_trials=args.alignment_trials, window_size=args.window_size,
+        run_search=args.run_search, run_screen=args.run_screen, run_schedule=args.run_schedule,
+        run_trials=args.run_trials, cut_min=args.cut_min, cut_points=args.cut_points)
 
 
 def fit(args, records, patients):
@@ -172,7 +190,7 @@ def save(args, model, patients, truth):
     report = dict(summary=summary, arguments=vars(args), convergence=model.split_merge_convergence_,
                   record_ari=per_record, effective_warmup=result['warmup_steps'],
                   score_parts=result['score_parts'], alignment=result['alignment_history'],
-                  search=model.split_merge_history_)
+                  search=model.split_merge_history_, run_history=result['run_history'])
     (args.output_dir / 'report.json').write_text(json.dumps(report, indent=2, default=str) + '\n')
     return summary
 

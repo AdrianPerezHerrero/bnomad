@@ -802,6 +802,7 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False):
     if layout is not None:
         options = layout.options
         state._alignment_history = []
+        state._run_history = []
         warmup = options.warmup_steps if options.local_dynamics != 'none' else 0
         state._warmup_steps = warmup if it_limit is None else min(warmup, max(0, it_limit - 1))
         state._personal_active = options.local_dynamics != 'none' and state._warmup_steps == 0
@@ -911,6 +912,12 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False):
             aligned = align(best, options.alignment_trials)
             explored = explored or aligned is not best
             best = aligned
+        if (layout is not None and options.run_search != 'off' and options.run_schedule == 'each'
+                and iteration >= state._warmup_steps):
+            from ._run_search import search
+            moved = search(best, options)
+            explored = explored or moved is not best
+            best = moved
         if hasattr(best, 'deep_koopman'):
             updated = _refresh_codes(best, path_cache)
             if updated._split_merge_y is not best._split_merge_y:
@@ -962,6 +969,9 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False):
         if _recurrence.coupled(state):
             state = _finish_coupled(state, path_cache)
         state._split_merge_convergence['gate'] = dict(state._gate_convergence)
+    if layout is not None and options.run_search != 'off' and options.run_schedule == 'final':
+        from ._run_search import search
+        state = search(state, options)
     state._tempering_history = tempering
     state._split_merge_history = history
     state._birth_diagnostics = records

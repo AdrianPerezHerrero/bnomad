@@ -1,11 +1,14 @@
 """Experimental patient effects for joint, offline shared-clock Koopman fits."""
 
+from copy import deepcopy
 from dataclasses import dataclass
 from math import isfinite
 from numbers import Real
 
 import numpy as np
 import torch
+
+RUN_SEARCHES = ('off', 'refine', 'runs', 'cuts', 'cut_regroup', 'runs_cuts')
 
 
 @dataclass(frozen=True)
@@ -21,6 +24,9 @@ class PopulationConfig:
     warmup_steps reserves initial search passes for population dynamics.
     alignment_trials bounds extra fully scored patient moves per pass.
     window_size enables one further joint split per pass across patients.
+    run_search optionally refits hard run proposals after the ordinary search
+    ('final') or during each post-warmup pass ('each'). run_trials bounds
+    refits per search stage. run_screen controls the cost of cuts.
     """
 
     baseline_scale: float = 1.
@@ -34,8 +40,25 @@ class PopulationConfig:
     warmup_steps: int = 2
     alignment_trials: int = 2
     window_size: int | None = None
+    run_search: str = 'off'
+    run_schedule: str = 'final'
+    run_screen: str = 'global'
+    run_trials: int = 3
+    cut_min: int = 5
+    cut_points: int = 16
 
     def __post_init__(self):
+        if self.run_search not in RUN_SEARCHES:
+            raise ValueError(f'run_search must be one of {RUN_SEARCHES}')
+        if self.run_schedule not in ('each', 'final'):
+            raise ValueError("run_schedule must be 'each' or 'final'")
+        if self.run_screen not in ('global', 'gate'):
+            raise ValueError("run_screen must be 'global' or 'gate'")
+        for key, minimum in (('run_trials', 1), ('cut_min', 1), ('cut_points', 2)):
+            if type(getattr(self, key)) is not int or getattr(self, key) < minimum:
+                raise ValueError(f'{key} must be an integer of at least {minimum}')
+        if self.run_search == 'runs_cuts' and self.run_trials < 2:
+            raise ValueError('runs_cuts needs at least two run_trials')
         if self.baseline_scope not in ('patient', 'record'):
             raise ValueError("baseline_scope must be 'patient' or 'record'")
         if self.window_size is not None and (type(self.window_size) is not int or self.window_size < 4):
@@ -107,6 +130,10 @@ def calibration_data(records, *, patient_ids=None, population=None):
 
 def _validate(config, options):
     obs, inf, hdp = config.observation, config.inference, config.hdp
+    if options.run_search != 'off' and not inf.hard_assignments:
+        raise ValueError('Run search requires hard_assignments')
+    if options.run_screen == 'gate' and hdp.persistence_gate != 'recurrent':
+        raise ValueError("run_screen='gate' requires a recurrent persistence gate")
     if options.gate_bias_scale and hdp.persistence_gate == 'none':
         raise ValueError('gate_bias_scale requires a recurrent or constant persistence gate')
     if options.local_dynamics != 'none':
@@ -215,4 +242,5 @@ def _results(state):
                 patient_theta=None if theta is None else array(theta),
                 patient_counts=None if theta is None else array(state._patient_counts),
                 warmup_steps=state._warmup_steps, alignment_history=list(state._alignment_history),
+                run_history=deepcopy(state._run_history),
                 score=float(state._split_merge_score), score_parts=dict(state._split_merge_parts))

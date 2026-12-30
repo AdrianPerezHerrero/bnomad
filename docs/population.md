@@ -14,6 +14,9 @@ who contributed to the fit is part of the training population.
 
 ## Quick start
 
+For the [run and cut ablations](population_runs.md), including the MoCap6
+command and interactive exercise viewer, use the separate comparison runner.
+
 From the checkout root, this example uses the local virtual environment
 and the built-in synthetic generator. No benchmark files are required.
 
@@ -202,6 +205,9 @@ It does not establish a rigorous marginal likelihood or an exact joint ELBO.
 | `--warmup-steps 2` | Hold back personal dynamics through the first two passes. The effective count leaves at least one personal pass. |
 | `--alignment-trials 2` | Cap additional patient matching trials per pass once personal dynamics are active. Zero disables matching. |
 | `--window-size 24` | Add at most one cross-patient split per pass. Omit for ordinary search. |
+| `--run-search runs_cuts --run-trials 2` | Try a whole-run regrouping followed by a cut and regrouping. Defaults to off and requires hard assignments. |
+| `--run-screen gate` | Screen cuts with the fitted recurrent chain. The default uses the empirical switching rate. |
+| `--run-schedule each` | Try the moves after each post-warmup pass. The default tries them once the standard fit finishes. |
 | `--no-hard-assignments` | Use soft chain marginals. The Python API also accepts a nonincreasing `temperatures` schedule ending at 1 for soft fits. |
 
 For a pooled control use

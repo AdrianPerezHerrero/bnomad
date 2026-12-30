@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Exercise subdivisions</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;padding:24px;max-width:1450px;background:#f3f6f7;color:#183346;font:15px system-ui}
+h1{font-size:27px;margin:6px 0 16px}small{color:#4d6474;letter-spacing:1px}header,.row{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+a{color:#006961}select,button{font:inherit;color:inherit;border:1px solid #bacbd4;background:white;padding:7px;border-radius:6px;max-width:100%}
+button{cursor:pointer}label{font-size:14px}main{background:white;border:1px solid #dfe7ea;border-radius:12px;padding:17px}
+#event{flex:1;min-width:220px}#chart{overflow:auto}svg{display:block;width:100%;min-width:900px;cursor:crosshair}
+text{font:13px system-ui;fill:#324c5e}.rule{color:#b84120}.line{color:#18648b}p{line-height:1.55;margin:10px 0}
+#readout{font-variant-numeric:tabular-nums;background:#eef5f5;padding:8px 12px;border-radius:5px}
+</style>
+<header><small id="case"></small><a href="exercises.csv">Exercise counts (CSV)</a></header>
+<h1>Where does the search split an activity?</h1>
+<main>
+<div class="row">
+<label>Reference fit <select id="ref"></select></label>
+<label>Comparison <select id="trial"></select></label>
+<label>Recording <select id="record"></select></label>
+<label><input type="checkbox" id="finer" checked> More segments only</label>
+</div>
+<p class="row"><button id="prev" aria-label="Previous exercise">←</button><select id="event" aria-label="Exercise"></select>
+<button id="next" aria-label="Next exercise">→</button><label><input id="wide" type="checkbox"> Whole recording</label></p>
+<p id="info"></p>
+<p><strong class="rule">Orange lines</strong> mark internal comparison boundaries. <strong class="line">Blue dashes</strong>
+mark reference-fit boundaries. The gray band locates the selected activity. Hover for frame values.</p>
+<div id="readout"></div><div id="chart"></div>
+<p>State numbers belong to each fit. Colors align states by maximum overlap across the population.
+Sensor traces show within-record standard deviations. Motion is the length of the change in these standardized channels per frame.
+A finer partition may reflect a repeated movement or a shifted boundary. Inspect the neighboring activity before interpreting it.</p>
+</main>
+<script>
+const data=/*DATA*/;
+const el=id=>document.getElementById(id);
+function options(id,values) {
+  el(id).replaceChildren(...values.map(([value,label])=>new Option(label,value)));
+}
+const text=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+const palette=['#126e75','#80569d','#c35331','#2d659e','#ab721a','#ab406f','#538333','#495189','#007eae','#735e49'];
+const color=i=>palette[i] || 'hsl('+Math.round((i*137.5)%360)+' 45% 37%)';
+const time=t=>data.fps?(t/data.fps).toFixed(1)+' s':t+' frames';
+let events=[];
+function refresh() {
+  const a=el('ref').value,b=el('trial').value,rec=el('record').value;
+  events=data.bouts.filter(e=>(!rec||rec===e.record)&&(!el('finer').checked||e[b]>e[a]));
+  events.sort((x,y)=>(y[b]-y[a])-(x[b]-x[a])||y[b]-x[b]);
+  options('event',events.map((e,i)=>[i,(i+1)+' / '+events.length+'   ·   '+e.record+'   ·   '+e.exercise+'   ·   '+time(e.start)+'   ·   '+e[a]+' → '+e[b]+' segments']));
+  draw();
+}
+function draw() {
+  const e=events[el('event').selectedIndex], chart=el('chart');
+  chart.replaceChildren();
+  el('readout').textContent='';
+  if (!e) {
+    el('info').textContent='No matching activities. Clear “More segments only” or choose another fit.';
+    return;
+  }
+  const r=data.records.find(d=>d.name===e.record),a=el('ref').value,b=el('trial').value;
+  const lo=el('wide').checked?0:Math.max(0,e.start-10),hi=el('wide').checked?r.y.length:Math.min(r.y.length,e.stop+10);
+  const x=t=>166+1000*(t-lo)/(hi-lo), bottom=190+32*r.traces.length;
+  const numbers=(z)=>z.slice(e.start,e.stop).flatMap((v,i)=>i&&v!==z[e.start+i-1]?[e.start+i]:[]);
+  el('info').textContent=e.record+'   /   '+e.exercise+'   ·   Frames '+e.start+'–'+(e.stop-1)+'   ·   '+e[a]+' → '+e[b]+
+    ' segments   ·   Comparison boundaries at frames '+(numbers(r.z[b]).join(', ')||'none');
+  let s='<svg viewBox="0 0 1190 '+(bottom+38)+'"><rect fill="#edf1f3" x="'+x(e.start)+'" y="0" width="'+(x(e.stop)-x(e.start))+'" height="'+bottom+'"/>';
+  function label(x,y,t,attrs='') {s+='<text x="'+x+'" y="'+y+'" '+attrs+'>'+text(t)+'</text>';}
+  function line(x1,y1,x2,y2,c,extra='') {s+='<line x1="'+x1+'" x2="'+x2+'" y1="'+y1+'" y2="'+y2+'" stroke="'+c+'" '+extra+'/>';}
+  function bar(z,y,name,action,colors) {
+    label(4,y+18,name);
+    for(let i=lo,j;i<hi;i=j) {
+      for(j=i+1;j<hi&&z[j]===z[i];j++) {}
+      const v=z[i],w=x(j)-x(i),title=action?data.actions[v]:v;
+      const fill=action?(i===e.start?'#263f52':'#637888'):color(colors?colors[v]:v);
+      s+='<rect x="'+x(i)+'" y="'+y+'" width="'+w+'" height="26" fill="'+fill+'" stroke="white" stroke-width=".7"/>';
+      if(w>String(title).length*7+6) label(x(i)+w/2,y+18,title,'text-anchor="middle" style="fill:white"');
+    }
+  }
+  bar(r.y,6,'Annotation',true);
+  bar(r.z[a],38,a,false);
+  bar(r.z[b],70,b,false,data.colors[a][b]);
+  function trace(values,y,scale,name,c) {
+    label(4,y+4,name);
+    line(x(lo),y,x(hi),y,'#ced9dc');
+    const points=values.slice(lo,hi).map((v,i)=>x(lo+i+.5)+','+(y-v*scale)).join(' ');
+    s+='<polyline fill="none" stroke="'+c+'" stroke-width="1.7" points="'+points+'"/>';
+  }
+  trace(r.speed,145,38/Math.max(1,...r.speed),'Motion','#4b5864');
+  r.traces.forEach((v,i)=>trace(v,180+i*32,14/Math.max(1,...v.map(Math.abs)),data.channels[i],'#00746f'));
+  for(const t of numbers(r.z[b])) line(x(t),96,x(t),bottom,'#dc5927','stroke-width="1.7"');
+  for(const t of numbers(r.z[a])) line(x(t),64,x(t),bottom,'#1a6296','stroke-width="1.5" stroke-dasharray="4,4"');
+  const step=Math.max(1,Math.ceil((hi-lo)/10));
+  for(let t=lo;t<hi;t+=step) label(x(t),bottom+20,time(t),'text-anchor="middle"');
+  line(x(lo),0,x(lo),bottom,'#132f46','id="cursor"');
+  chart.innerHTML=s+'</svg>';
+  const svg=chart.firstChild;
+  function show(k) {
+    el('cursor').setAttribute('transform','translate('+(x(k+.5)-x(lo))+',0)');
+    el('readout').textContent='Frame '+k+(data.fps?'   ·   '+time(k):'')+'   ·   '+data.actions[r.y[k]]+
+      '   ·   '+a+'  '+r.z[a][k]+'   ·   '+b+'  '+r.z[b][k]+'   ·   Motion '+r.speed[k].toFixed(2);
+  }
+  svg.onpointermove=ev=>{
+    const rect=svg.getBoundingClientRect(), fraction=((ev.clientX-rect.left)*1190/rect.width-166)/1000;
+    show(Math.max(lo,Math.min(hi-1,Math.floor(lo+fraction*(hi-lo)))));
+  };
+  show(numbers(r.z[b])[0]??e.start);
+}
+el('case').textContent=data.case;
+for(const name of ['ref','trial']) options(name,data.arms.map(a=>[a,a]));
+options('record',[['','All recordings'],...data.records.map(r=>[r.name,r.name])]);
+const requested=new URLSearchParams(location.search).get('arm');
+el('trial').value=[requested,'cut_regroup','runs_cuts',data.arms.at(-1)].find(a=>data.arms.includes(a));
+el('ref').value=['runs','refine','baseline'].find(a=>a!==el('trial').value&&data.arms.includes(a))||data.arms[0];
+for(const id of ['record','ref','trial','finer']) el(id).onchange=refresh;
+for(const id of ['event','wide']) el(id).onchange=draw;
+for(const [id,delta] of [['prev',-1],['next',1]]) el(id).onclick=()=>{
+  if(events.length) {el('event').selectedIndex=(el('event').selectedIndex+delta+events.length)%events.length;draw();}
+};
+refresh();
+if(!events.length){el('finer').checked=false;refresh();}
+</script></html>

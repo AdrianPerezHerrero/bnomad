@@ -71,6 +71,7 @@ namespaces = false
 
 [tool.setuptools.package-data]
 "hdpgpc.examples" = ["configurations/*.yaml", "reference_offline.json"]
+"hdpgpc.experiments" = ["_population_view.html"]
 
 [tool.pytest.ini_options]
 minversion = "8.0"
