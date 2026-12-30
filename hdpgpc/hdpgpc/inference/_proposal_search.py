@@ -161,7 +161,9 @@ def initialize(state, observations):
         # noise screen. GP paths use a fixed waveform frame instead of comparing
         # cluster-specific learned C matrices or latent rotations.
         codes = geometry.codes if geometry is not None else observations.reshape(len(observations), -1)
-        state._offline_dynamics_features = _dynamics_proposals.features(codes)
+        layout = getattr(state, '_population', None)
+        state._offline_dynamics_features = _dynamics_proposals.features(
+            codes, sections=None if layout is None else layout.slices)
         if state.dynamic_factor != 0:
             available.append('dynamics')
         state.offline_search_diagnostics.update(active=True,
@@ -273,6 +275,9 @@ def latent_window(state, resp, parent, included, latent_scores):
         if len(indexes) > 1:
             retained[torch.as_tensor(indexes[1:], device=included.device, dtype=torch.long)] = True
         eligible &= retained[included]
+    layout = getattr(state, '_population', None)
+    if layout is not None:
+        eligible &= ~torch.isin(included, torch.as_tensor(layout.starts))
     rows = included[eligible]
     if len(rows) < 2:
         return None
@@ -286,6 +291,12 @@ def latent_window(state, resp, parent, included, latent_scores):
     cumulative_score = torch.cat((scores.new_zeros(1), (weights * scores).cumsum(0)))
     means = ((cumulative_score[length:] - cumulative_score[:-length])
              / (cumulative_weight[length:] - cumulative_weight[:-length]))
+    if layout is not None:
+        record = torch.searchsorted(torch.as_tensor(layout.starts), rows, right=True)
+        same = record[length-1:] == record[:len(means)]
+        if not same.any():
+            return None
+        means = means.masked_fill(~same, torch.inf)
     start = int(means.argmin())
     mean = (weights * scores).sum() / weights.sum()
     gap = mean - means[start]

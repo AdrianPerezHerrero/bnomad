@@ -79,6 +79,20 @@ def close(previous, current, tolerance=1e-7):
 
 
 def smooth(emissions, observations, weights, *, gate_potential=None, drift_gate=None):
+    """Each record starts at the same prior. Gate potentials index outgoing edges."""
+    layout = getattr(emissions[0], '_population', None)
+    if layout is None:
+        return _smooth(emissions, observations, weights, gate_potential=gate_potential, drift_gate=drift_gate)
+    parts = []
+    for person, s in zip(layout.patient_index, layout.slices):
+        potential = None if gate_potential is None else tuple(v[s.start:s.stop - 1] for v in gate_potential)
+        parts.append(_smooth(emissions, observations[s], weights[s], person=person, gate_potential=potential))
+    joined = {n: np.concatenate([getattr(q, n) for q in parts]) for n in (
+        'means', 'covariances', 'lag', 'filtered_means', 'filtered_covariances', 'entropy')}
+    return SharedPath(parts[0].prior_mean, parts[0].prior_covariance, **joined)
+
+
+def _smooth(emissions, observations, weights, *, person=None, gate_potential=None, drift_gate=None):
     """Exact q(x) for these label probabilities and current parameters.
 
     The joint precision of the path is block tridiagonal. Eliminating frames forwards
@@ -103,6 +117,9 @@ def smooth(emissions, observations, weights, *, gate_potential=None, drift_gate=
             diagonal += w[:, None, None] * _array(precision)
             information += w[:, None] * _array(encode(values)).T
             A, b, Gamma = _dynamics(emission)
+            if person is not None and getattr(emission, '_local', None) is not None:
+                D = emission._local['D'][person]
+                A, b = A + D[:, :-1], b + D[:, -1]
             noise = _symmetric(np.linalg.inv(Gamma))
             moved, entering = noise @ A, w[1:, None]
             diagonal[1:] += entering[:, None] * noise
@@ -169,18 +186,26 @@ def _expected_log_normal(residual, covariance, noise):
 
 
 def latent_scores(emission):
-    """Every frame's transition into it under this cluster's dynamics, plus the path entropy.
-
-    The first frame has no transition: all clusters share its prior.
-    """
+    """Expected transition score and entropy, with a prior at every record start."""
     path = emission._shared_path
     A, b, Gamma = _dynamics(emission)
+    layout = getattr(emission, '_population', None)
+    sections = (slice(0, len(path.means)),) if layout is None else layout.slices
+    local = getattr(emission, '_local', None)
     scores = np.empty(len(path.means))
-    scores[:1] = _expected_log_normal(path.means[:1] - path.prior_mean, path.covariances[:1], path.prior_covariance)
-    crossed = A @ _transpose(path.lag[1:])
-    scores[1:] = _expected_log_normal(
-        path.means[1:] - path.means[:-1] @ A.T - b,
-        path.covariances[1:] - crossed - _transpose(crossed) + A @ path.covariances[:-1] @ A.T, Gamma)
+    for s in sections:
+        start = slice(s.start, s.start + 1)
+        prev, curr = slice(s.start, s.stop - 1), slice(s.start + 1, s.stop)
+        scores[start] = _expected_log_normal(path.means[start] - path.prior_mean,
+                                             path.covariances[start], path.prior_covariance)
+        F, c = A, b
+        if local is not None:
+            D = local['D'][layout.person[s.start]]
+            F, c = A + D[:, :-1], b + D[:, -1]
+        crossed = F @ _transpose(path.lag[curr])
+        scores[curr] = _expected_log_normal(
+            path.means[curr] - path.means[prev] @ F.T - c,
+            path.covariances[curr] - crossed - _transpose(crossed) + F @ path.covariances[prev] @ F.T, Gamma)
     return torch.as_tensor(scores + path.entropy)
 
 
@@ -206,11 +231,26 @@ def statistics(emission, first, stop, *, resp=None):
                 torch.as_tensor(np.einsum('t,tij->ij', w, path.covariances[rows])))
 
     transitions = observations = None
-    entering, w = indexes[indexes > 0], weights[indexes > 0]
+    layout = getattr(emission, '_population', None)
+    moved = indexes > 0 if layout is None else ~np.isin(indexes, layout.starts)
+    entering, w = indexes[moved], weights[moved]
     transition_roots, observation_roots = np.sqrt(w).tolist(), np.sqrt(weights).tolist()
     if len(entering):
         (y, yy), (x, xx) = moments(entering, w), moments(entering - 1, w)
-        transitions = (float(w.sum()), y, x, yy, xx, torch.as_tensor(np.einsum('t,tij->ij', w, path.lag[entering])))
+        yx = torch.as_tensor(np.einsum('t,tij->ij', w, path.lag[entering]))
+        q = getattr(emission, '_local', None)
+        if q is not None:       # the population explains what is left of each person's deviation
+            y, yy, yx = y.clone(), yy + torch.as_tensor(q['prior']), yx.clone()
+            person = layout.person[entering]
+            for p in np.unique(person):
+                t, D = np.flatnonzero(person == p), torch.as_tensor(q['D'][p])
+                M, c = D[:, :-1], D[:, -1:]
+                y[:, t] -= M @ x[:, t] + c * torch.as_tensor(np.sqrt(w[t]))[None]
+                blocks = (path.lag[entering[t]], path.covariances[entering[t] - 1])
+                lag, before = (torch.as_tensor(np.einsum('t,tij->ij', w[t], v)) for v in blocks)
+                yy = yy - M @ lag.T - lag @ M.T + M @ before @ M.T
+                yx -= M @ before
+        transitions = (float(w.sum()), y, x, yy, xx, yx)
     if len(indexes) and getattr(emission, 'observation_policy', None) is None:
         x, xx = moments(indexes, weights)
         positions = {index: position for position, index in enumerate(emission.indexes)}
@@ -245,10 +285,20 @@ def fit(state, resp, *, initial, gate_potential=None):
     from . import _trajectory
     emissions, observations = state.gpmodels[0], state._split_merge_y[:, :, 0]
     for emission in emissions:
+        if hasattr(state, '_population'):
+            emission._population = state._population
         emission.reinit_LDS(save_last=False, warm_start=not initial)
         emission.reinit_GP(save_last=False)
     drift_gate = getattr(state, '_drift_gate', None)
-    _publish(state, smooth(emissions, observations, resp, gate_potential=gate_potential, drift_gate=drift_gate), resp)
+    path = smooth(emissions, observations, resp, gate_potential=gate_potential, drift_gate=drift_gate)
+    if hasattr(state, '_population') and state._population.options.baseline_scale:
+        from ..population import _update_baselines
+        _update_baselines(state, path)
+        observations = state._split_merge_y[:, :, 0]
+    _publish(state, path, resp)
+    if getattr(state, '_personal_active', False):
+        from ._population import fit_local
+        fit_local(state, emissions, _array(resp))
     for k, emission in enumerate(emissions):
         for _ in emission.indexes:
             _trajectory.hold_lds_params(emission)  # one parameter slot per frame, as the native pass keeps

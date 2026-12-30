@@ -297,8 +297,12 @@ class HDPVariational:
             if float(resp[0, 0]) < 1.-1e-8:
                 return -np.inf
             return _topology.linear_terms(self._state, self.transition_counts(respPair))
-        startStateCount = resp[0]
-        transStateCount = self.transition_counts(respPair)
+        layout = getattr(self._state, '_population', None)
+        startStateCount = resp[0] if layout is None else resp[layout.starts].sum(0)
+        if layout is not None and layout.options.transition_concentration is not None:
+            transStateCount = self._state.transStateCount_last  # population tables, counted once
+        else:
+            transStateCount = self.transition_counts(respPair)
         M = resp.shape[1]
 
         # Augment suff stats to be sure have 0 in final column,
@@ -419,7 +423,8 @@ class HDPVariational:
         if not self._state.hmm_switch:
             return state_entropy_terms(resp).sum()
         Htable = self.calc_Htable(respPair[1:])
-        Hstart = self.calc_Hstart(resp[:1])
+        layout = getattr(self._state, '_population', None)
+        Hstart = self.calc_Hstart(resp[:1] if layout is None else resp[layout.starts])
         Lentropy = Htable.sum() + Hstart.sum()
         return Lentropy
 

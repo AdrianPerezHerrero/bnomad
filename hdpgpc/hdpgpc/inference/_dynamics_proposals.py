@@ -20,7 +20,7 @@ class TransitionStatistics:
     prefix_mass: torch.Tensor
 
 
-def features(codes, components=8):
+def features(codes, components=8, *, sections=None):
     """Fixed lag-informed basis, independent of variance-only signal screening.
 
     Lag one and lag two retain temporal directions whose appearances have the
@@ -34,7 +34,13 @@ def features(codes, components=8):
         gram = values.new_zeros((dimension, dimension))
         for lag in (1, 2):
             if len(values) > lag:
-                cross = values[lag:].T @ values[:-lag] / (len(values) - lag)
+                if sections is None:
+                    cross = values[lag:].T @ values[:-lag] / (len(values) - lag)
+                else:
+                    count = sum(max(0, s.stop - s.start - lag) for s in sections)
+                    if not count:
+                        continue
+                    cross = sum(values[s][lag:].T @ values[s][:-lag] for s in sections) / count
                 gram += cross @ cross.T + cross.T @ cross
         _, basis = torch.linalg.eigh(.5 * (gram + gram.T))
         values = values @ basis[:, -components:]
@@ -61,6 +67,10 @@ def statistics(state, resp, parent, values):
     if getattr(state, 'dynamics_clock', 'cluster-clock') in ('physical-clock', 'cluster-clock-jump', 'shared-clock'):
         adjacent = target - source == 1
         source, target = source[adjacent], target[adjacent]
+    layout = getattr(state, '_population', None)
+    if layout is not None:
+        same = ~torch.isin(target, torch.as_tensor(layout.starts, device=target.device))
+        source, target = source[same], target[same]
     if len(target) < 4:
         return None
     weights = resp[source, parent] * resp[target, parent]
@@ -136,13 +146,20 @@ def candidates(state, resp, values, *, ordered=False, statistics_cache=None):
             stats = statistics_cache[parent]
         if stats is None:
             continue
-        offsets = torch.linspace(1, len(members) - 2, min(17, len(members)-2),
-                                 device=members.device).round().long().unique()
-        intervals = [(int(members[offset]), len(resp) - 1) for offset in offsets]
-        if not ordered:
-            for width in sorted({max(3, len(members)//4), max(3, len(members)//2)}):
-                intervals += [(int(members[offset]), int(members[min(int(offset)+width, len(members)-1)]))
-                              for offset in offsets if int(offset)+width < len(members)]
+        layout = getattr(state, '_population', None)
+        sections = (slice(0, len(resp)),) if layout is None else layout.slices
+        intervals = []
+        for s in sections:
+            local = members if layout is None else members[(members >= s.start) & (members < s.stop)]
+            if len(local) < 3:
+                continue
+            offsets = torch.linspace(1, len(local) - 2, min(17, len(local)-2),
+                                     device=members.device).round().long().unique()
+            intervals += [(int(local[offset]), s.stop - 1) for offset in offsets]
+            if not ordered:
+                for width in sorted({max(3, len(local)//4), max(3, len(local)//2)}):
+                    intervals += [(int(local[offset]), int(local[int(offset)+width]))
+                                  for offset in offsets if int(offset)+width < len(local)]
         seen = set()
         for start, stop in intervals:
             inside = interval(stats, start, stop)

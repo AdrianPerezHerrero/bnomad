@@ -167,8 +167,16 @@ def _warps(work, previous, sources):
 
 def _fit_transitions(work, pair):
     """Optimize the native HDP factors for these weighted transitions."""
+    layout = getattr(work, '_population', None)
+    if layout is not None and layout.options.transition_concentration is not None:
+        from ..population import _fit_rows
+        return _fit_rows(work, pair, _fit_global)
+    _fit_global(work, work.hdp.transition_counts(pair))
+
+
+def _fit_global(work, counts):
     count = work.M
-    work.transStateCount_last = work.hdp.transition_counts(pair)
+    work.transStateCount_last = counts
     work.reinit_global_params(count, work.transStateCount_last, work.startStateCount_last)
     for _ in range(2):
         work.transTheta, work.startTheta = work._calcThetaFull(
@@ -220,7 +228,7 @@ def _fit_gated_transitions(work, pair, rounds=50, *, resume=False):
                                            drift_gate=getattr(work, '_drift_gate', None))
             path_stable = _shared_state.close(path, updated)
             path = updated
-            moments = [_recurrence.path_moments(path)] * work.M
+            moments = _recurrence.all_moments(work, path=path)
             gates.update_moments(moments)
         # A new row or trajectory can move q(u) again. The counts and score
         # retain the same explicit q(u), including when we hit the safety cap.
@@ -250,7 +258,8 @@ def _score(work, *, resume_rounds=0):
     """Optimize native HDP factors and score the entire batch, entropy once."""
     resp, pair, count = work.resp_last, work.respPair_last, work.M
     gated = _recurrence.enabled(work)
-    work.startStateCount_last = resp[0]
+    layout = getattr(work, '_population', None)
+    work.startStateCount_last = resp[0] if layout is None else resp[layout.starts].sum(0)
     redraws = pair
     if gated:
         redraws = (_fit_gated_transitions(work, pair, resume_rounds, resume=True)
@@ -289,6 +298,19 @@ def _score(work, *, resume_rounds=0):
         # H[q(x,r)] + E log p(r|b), conditional on background measurements.
         parts['drift_conditional'] = work.gpmodels[0][0]._shared_path.drift_log_density
         work._split_merge_score = work._split_merge_score + parts['drift_conditional']
+    if layout is not None:
+        from ..population import _baseline_cost
+        from ..dynamics._population import cost
+        adjustments = {}
+        if layout.options.transition_concentration is not None:
+            adjustments['patient_rows'] = work._row_correction
+        if layout.options.baseline_scale:
+            adjustments['patient_baselines'] = -_baseline_cost(work)
+        if work._personal_active:
+            ratio = float(parts['lds_raw'] / parts['lds']) if float(parts['lds']) else 1.
+            adjustments['patient_dynamics'] = -cost(work, ratio)
+        parts.update(adjustments)
+        work._split_merge_score = work._split_merge_score + sum(adjustments.values())
     work.elbo_last = work._split_merge_score - parts['lds'] + parts['lds_raw']
     parts['chain_entropy'] = entropy
     work._split_merge_parts = {key: float(value) for key, value in parts.items()}
@@ -314,6 +336,9 @@ def _stage(previous, resp, pair, sources, *, force=False, initial=False, birth_s
     work.M = resp.shape[1]
     work.observation_policies = deepcopy(previous.observation_policies)
     work.transition_policies = deepcopy(previous.transition_policies)
+    if hasattr(work, '_population'):
+        pair = pair.clone()
+        pair[work._population.starts] = 0.
     work.resp_last, work.respPair_last = resp, pair
     sources = [int(source) for source in sources]
     if _recurrence.enabled(work) and previous._gates is not None:
@@ -388,7 +413,7 @@ def _stage(previous, resp, pair, sources, *, force=False, initial=False, birth_s
         # gate factors. The scoring pass then optimizes them for this proposal.
         potential = None
         if _recurrence.coupled(work) and work._gates is not None:
-            inherited = previous.trans_A[sources][:, sources]
+            inherited = previous.trans_A[..., sources, :][..., sources]
             potential = work._gates.path_potential(pair, work._gates.redraws(pair, inherited))
         _shared_state.fit(work, resp, initial=initial, gate_potential=potential)
     for output, models in enumerate(work.gpmodels):
@@ -451,10 +476,18 @@ def _assignment_update(state, temperature=1.):
         resp, pair, _ = _ordered_messages.marginals(start, transitions, evidence,
                                            hard=state.hard_assignments, decode_path=False)
     else:
-        alpha, beta, scales = assignment_messages(state, start, transitions, evidence)
-        log_pair = (None if state.hard_assignments else
-                    state.coupled_state_coef(alpha, beta, transitions, evidence, scales))
-        resp, pair = from_log_marginals(state, state_log_weights(alpha, beta, scales), log_pair)
+        layout = getattr(state, '_population', None)
+        sections = (slice(0, len(evidence)),) if layout is None else layout.slices
+        parts = []
+        for s in sections:
+            table = transitions[s.start:s.stop - 1] if transitions.ndim == 3 else transitions
+            alpha, beta, scales = assignment_messages(state, start, table, evidence[s])
+            log_pair = (None if state.hard_assignments else
+                        state.coupled_state_coef(alpha, beta, table, evidence[s], scales))
+            parts.append(from_log_marginals(state, state_log_weights(alpha, beta, scales), log_pair))
+        resp, pair = parts[0] if len(parts) == 1 else (torch.cat(values) for values in zip(*parts))
+        if layout is not None:
+            pair[layout.starts] = 0.
     return resp, pair
 
 
@@ -528,6 +561,10 @@ def _refine(state, steps, *, path_cache=None):
 def _moves(state, features, split_features=None, *, path_cache=None):
     """Rank cheap group splits and close-cluster merges; never fit here."""
     from ._proposal_quotas import canonical_name
+    layout = getattr(state, '_population', None)
+    if layout is not None and layout.options.window_size and state.n_explore_steps:
+        from ._population_search import shared_split
+        yield from shared_split(state, layout.options.window_size)
     if canonical_name(getattr(state, 'offline_candidate_search', 'combined')) in ('combined', 'dynamics'):
         yield from _family_moves(state, path_cache=path_cache)
         return
@@ -761,6 +798,13 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False):
         state = copy(state)
         state.gpmodels = [[state.gpmodel_deepcopy(gp) for gp in output] for output in state.gpmodels]
         state.redefine_default(state.x_train, state._split_merge_y, resp)
+    layout = getattr(state, '_population', None)
+    if layout is not None:
+        options = layout.options
+        state._alignment_history = []
+        warmup = options.warmup_steps if options.local_dynamics != 'none' else 0
+        state._warmup_steps = warmup if it_limit is None else min(warmup, max(0, it_limit - 1))
+        state._personal_active = options.local_dynamics != 'none' and state._warmup_steps == 0
     _proposal_search.initialize(state, state._split_merge_y)
     state = _stage(state, resp, pair, range(state.M), initial=True, path_cache=path_cache)
     features, split_features = _merge_features(state)
@@ -772,6 +816,12 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False):
     visited = {_partition_key(state.resp_last, state.respPair_last if ordered else None, path_cache=path_cache): 0}
     while True:
         state._proposal_iteration = iteration
+        if layout is not None and iteration and iteration == state._warmup_steps:
+            # Switch objectives once, before making any more comparisons.
+            state._personal_active = True
+            state = _stage(state, state.resp_last, state.respPair_last, range(state.M), force=True)
+            stable_iterations, stalled_iterations = 0, 0
+            visited.clear()
         baseline = _refine(state, state.split_merge_refine_steps, path_cache=path_cache)
         visited.setdefault(_partition_key(baseline.resp_last, baseline.respPair_last if ordered else None,
                                          path_cache=path_cache), iteration)
@@ -856,6 +906,11 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False):
             tempering.append(trace)
             best = _tempered_proposal(best, temperatures, trace)
             explored = trace['accepted']
+        if layout is not None and best._personal_active and best.M > 1 and options.alignment_trials:
+            from ._population_search import align
+            aligned = align(best, options.alignment_trials)
+            explored = explored or aligned is not best
+            best = aligned
         if hasattr(best, 'deep_koopman'):
             updated = _refresh_codes(best, path_cache)
             if updated._split_merge_y is not best._split_merge_y:
@@ -891,8 +946,9 @@ def fit(self, x_trains, y_trains, it_limit=None, warp=False):
                   + _stopping_fields(convergence,
                   f'stable iterations={stable_iterations}/{convergence["patience"]}',
                   f'stalled iterations={stalled_iterations}/{stall_limit}'), flush=True)
-        stable = stable_iterations >= convergence['patience']
-        stalled = stalled_iterations >= stall_limit
+        warming = layout is not None and iteration <= state._warmup_steps
+        stable = stable_iterations >= convergence['patience'] and not warming
+        stalled = stalled_iterations >= stall_limit and not warming
         state = best
         if stable or stalled or (it_limit is not None and iteration >= it_limit):
             reason = ('stable_assignments_and_small_score_change' if stable

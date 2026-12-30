@@ -24,6 +24,7 @@
 - [LDS inference, PCA, inducing points, and prior calibration](lds_inference.md)
 - [Fast sigma/gamma prior screening](prior_screening.md)
 - [Cluster-clock and physical-clock latent evolution](dynamics_clocks.md)
+- [Population model for repeated records and shared regimes](population.md)
 - [Shared clock: one latent path for all clusters (switching LDS)](shared_clock.md)
 - [Optional constant input and latent equilibrium](latent_equilibrium.md)
 - [Fixed observation models and decoder contract](fixed_observation_models.md)

@@ -275,6 +275,8 @@ class KoopmanPolicy(SharedFactorAnalysisPolicy):
         scatter = (base.n0 * base.scale.diag() + error.square().sum(1)
                    + ((optimum @ latent_cov) * optimum).sum(1)
                    + ((delta @ base.m_r_cov) * delta).sum(1))
+        if hasattr(self, 'baseline_scatter'):
+            scatter = scatter + self.baseline_scatter
         slope = precision[1:, :1] / precision[0, 0]
         schur = precision[1:, 1:] - slope @ precision[:1, 1:]
 

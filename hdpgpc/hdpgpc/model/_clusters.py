@@ -358,6 +358,8 @@ def copy_emission(self, gpmodel, *, reset_trajectory, for_birth=False):
         gp_._sampling_trajectory = None if reset_trajectory else deepcopy(gpmodel._sampling_trajectory)
     if hasattr(gpmodel, '_clock_target_index'):
         gp_._clock_target_index = gpmodel._clock_target_index
+    if getattr(gpmodel, '_local', None) is not None and not for_birth:
+        gp_._local = gpmodel._local
     if hasattr(gpmodel, '_shared_path'):
         gp_._shared_path = gpmodel._shared_path
     # Branches that start a new path only need the initial state. The GP

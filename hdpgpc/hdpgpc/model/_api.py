@@ -111,6 +111,38 @@ class HDPGPC:
         An all-ones schedule provides a matched cold refinement control.
         The empty schedule preserves ordinary offline or online inference.
         """
+        return self._fit(X, grid, birth_diagnostic_limit, temperatures)
+
+    def fit_population(self, records, *, patient_ids=None, population=None, grid=None, temperatures=()) -> HDPGPC:
+        """Fit one shared regime dictionary to independent (frames, features) records.
+
+        Equal patient IDs pool personal parameters across visits. Omit IDs for
+        record-specific effects. Use population.calibration_data for initialization.
+        """
+        from ..population import _prepare, _validate
+        layout, raw, means = _prepare(records, patient_ids, population)
+        _validate(self._config, layout.options)
+        return self._fit(raw - means[layout.baseline_index], grid, 0, temperatures, (layout, raw, means))
+
+    @property
+    def population_(self):
+        """Detached population and patient parameters of the last joint fit."""
+        from ..population import _results
+        self._require_fitted()
+        if not hasattr(self._backend, '_population'):
+            raise RuntimeError('Call fit_population first')
+        return _results(self._backend)
+
+    @property
+    def record_labels_(self):
+        """Per-record labels in the same population-wide numbering."""
+        self._require_fitted()
+        if not hasattr(self._backend, '_population'):
+            raise RuntimeError('Call fit_population first')
+        labels = self.labels_
+        return tuple(labels[s].copy() for s in self._backend._population.slices)
+
+    def _fit(self, X, grid, birth_diagnostic_limit, temperatures, population=None):
         if (isinstance(birth_diagnostic_limit, bool)
                 or not isinstance(birth_diagnostic_limit, Integral)
                 or birth_diagnostic_limit < 0):
@@ -154,8 +186,16 @@ class HDPGPC:
             neural = DeepKoopman(values, len(grid), options)
             values = neural.mean.numpy()[..., None]
             coordinates = np.repeat(grid[None], len(values), axis=0)
-        config, self._noise_prior = resolve_noise_prior(self._config, values)
+        kwargs = {} if population is None else dict(sections=population[0].slices)
+        config, self._noise_prior = resolve_noise_prior(self._config, values, **kwargs)
         backend = config.build_model(schedule=self._mode)
+        if population is not None:
+            import torch
+            layout, raw, means = population
+            backend._population = layout
+            backend._population_raw = torch.as_tensor(raw)
+            backend._baseline_mean = torch.as_tensor(means)
+            backend._baseline_variance = torch.zeros_like(backend._baseline_mean)
         if background is not None:
             backend.drift_codes_ready = True
             if background.gate is not None:
@@ -240,6 +280,8 @@ class HDPGPC:
         for the transition that leaves frame t. With a drift gate, the logit
         also includes drift_weights times the selected background states.
         The full mean and covariance order bias, signal, then drift.
+        Population fits mark gaps between records with NaN probabilities.
+        Optional patient bias columns follow the slopes in patient order.
         """
         self._require_fitted()
         gates = getattr(self._backend, '_gates', None)
@@ -249,10 +291,16 @@ class HDPGPC:
         stop = gates.mean.shape[1] - (len(background.indices) if background is not None else 0)
         extra = {} if background is None else dict(drift_indices=_snapshot(background.indices),
                                                    drift_weights=_snapshot(gates.mean[:, stop:]))
+        if getattr(gates, 'patient_columns', None) is not None:
+            stop -= gates.patient_columns.shape[1]
+            extra['patient_bias'] = _snapshot(gates.mean[:, stop:])
+        probability = (gates.log_leave - gates.log_stay).sigmoid()
+        if hasattr(self._backend, '_population'):
+            probability[self._backend._population.starts[1:] - 1] = float('nan')
         return {'kind': self._config.hdp.persistence_gate, **extra,
                 'bias': _snapshot(gates.mean[:, 0]), 'weights': _snapshot(gates.mean[:, 1:stop]),
                 'mean': _snapshot(gates.mean), 'covariance': _snapshot(gates.covariance),
-                'redraw_probability': _snapshot((gates.log_leave - gates.log_stay).sigmoid())}
+                'redraw_probability': _snapshot(probability)}
 
     @property
     def shared_path_(self):
@@ -314,7 +362,13 @@ class HDPGPC:
         obs = self.observation_parameters_
         inner = obs.get('signal_parameters', obs)
         codes = (_snapshot(data[:, :, 0]) - inner['offset']) @ inner['encoder']
-        lag, rotation = orient(codes - codes.mean(0), obs['C'])
+        pairs = None
+        if hasattr(self._backend, '_population'):
+            rows = np.setdiff1d(np.arange(len(codes)), self._backend._population.starts)
+            if not len(rows):
+                raise ValueError('Lag axes need a record with at least two observations')
+            pairs = np.column_stack((rows - 1, rows))
+        lag, rotation = orient(codes - codes.mean(0), obs['C'], pairs)
         path = self.shared_path_
         if path is not None:
             path = {key: _snapshot(value @ rotation if value.ndim == 2 else
@@ -539,6 +593,10 @@ class HDPGPC:
         if (means.shape != (len(coordinates), len(models)) or
                 covariances.shape != (len(models), len(coordinates), len(coordinates))):
             raise ValueError('Prediction moments do not match the requested grid')
+        if hasattr(self._backend, '_population') and models[0].indexes:
+            group = self._backend._population.baseline_index[models[0].indexes[-1]]
+            means[:, 0] += _snapshot(self._backend._baseline_mean[group])
+            covariances[0] += np.diag(_snapshot(self._backend._baseline_variance[group]))
         if drift is not None:
             from ..dynamics import _clock
             if _clock.enabled(models[0]):

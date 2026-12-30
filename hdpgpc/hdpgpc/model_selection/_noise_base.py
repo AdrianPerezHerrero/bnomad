@@ -65,9 +65,10 @@ def regime_labels(codes, max_components):
     return best[2].predict(z), best[1]
 
 
-def increment_moments(codes, labels, trim):
+def increment_moments(codes, labels, trim, *, sections=None):
     """D0, D1 and the number of increments kept, from within-regime consecutive differences."""
-    diffs = [np.diff(codes[labels == j], axis=0) for j in np.unique(labels)]
+    sections = (slice(None),) if sections is None else sections
+    diffs = [np.diff(codes[s][labels[s] == j], axis=0) for s in sections for j in np.unique(labels[s])]
     diffs = [d for d in diffs if len(d)]
     if not diffs:
         raise ValueError("The 'd0' noise prior needs at least two rows in one regime")
@@ -85,7 +86,7 @@ def increment_moments(codes, labels, trim):
     return kept.T @ kept / len(kept), 0.5 * (D1 + D1.T), len(kept)
 
 
-def noise_bases(config, values):
+def noise_bases(config, values, *, sections=None):
     """Sigma_base and Gamma_hat from the observations a fit receives (rows x outputs x 1)."""
     from ..config._models import resolved_lds_policies
     prior = config.noise_prior
@@ -99,7 +100,7 @@ def noise_bases(config, values):
     pinv = np.linalg.pinv(C)
     codes = y @ pinv.T
     labels, components = regime_labels(codes, prior.max_components)
-    D0, D1, kept = increment_moments(codes, labels, prior.trim)
+    D0, D1, kept = increment_moments(codes, labels, prior.trim, sections=sections)
     D, d = C.shape
     Gamma, gamma_raised = psd_floor(D0 + 2 * D1, prior.floor * np.trace(D0) / d)
     Sigma = C @ D0 @ C.T
@@ -147,13 +148,13 @@ def apply_noise_bases(config, bases):
     return resolved
 
 
-def resolve_noise_prior(config, values):
+def resolve_noise_prior(config, values, *, sections=None):
     """The configuration a fit builds from, and what was resolved (None when the base is 'given')."""
     prior = config.noise_prior
     if prior.base == 'given':
         return config, None
     start = perf_counter()
-    bases, info = noise_bases(config, values)
+    bases, info = noise_bases(config, values) if sections is None else noise_bases(config, values, sections=sections)
     resolved = apply_noise_bases(config, bases)
     info.update(base=prior.base, sigma=float(prior.sigma), gamma=float(prior.gamma),
                 Sigma=prior.sigma * bases['Sigma'], Gamma=prior.gamma * bases['Gamma'],

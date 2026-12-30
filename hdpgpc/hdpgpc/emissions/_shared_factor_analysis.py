@@ -177,6 +177,8 @@ class SharedFactorAnalysisPolicy:
         error, delta = Y - mean @ U, mean-base.m_mean
         residual = (error.square().sum(1) + ((mean @ latent_cov)*mean).sum(1)
                     + ((delta @ base.m_r_cov)*delta).sum(1))
+        if hasattr(self, 'baseline_scatter'):
+            residual = residual + self.baseline_scatter
         scale = torch.diag((base.n0*base.scale.diag()+residual)/(base.n0+mass))
         self.prior = self._prior(intercepts) if online else base
         self.posterior = ConstrainedPairPosterior(mean, precision, base.n0+mass,

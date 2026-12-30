@@ -91,21 +91,29 @@ class PersistenceGates:
     def __init__(self, mean, covariance, precision):
         self.mean, self.covariance, self.precision = mean, covariance, precision
         self.log_leave = self.log_stay = None
+        self.patient_columns = None
 
     @classmethod
-    def prior(cls, count, deviations, weight_scale, recurrent, drift_gate=None):
+    def prior(cls, count, deviations, weight_scale, recurrent, drift_gate=None, layout=None):
         """b_i ~ N(0, BIAS_SCALE^2); w_i ~ N(0, weight_scale^2) per latent prior deviation."""
         scales = deviations.new_full((1,), BIAS_SCALE)
         if recurrent:
             scales = torch.cat((scales, weight_scale / deviations))
             if drift_gate is not None:
                 scales = torch.cat((scales, scales.new_full((len(drift_gate.indices),), drift_gate.scale)))
-        return cls(scales.new_zeros((count, len(scales))),
-                   torch.diag(scales.square()).repeat(count, 1, 1), scales.square().reciprocal())
+        columns = None
+        if layout is not None and layout.options.gate_bias_scale:
+            columns = torch.nn.functional.one_hot(torch.as_tensor(layout.person), len(layout.patients)).to(scales)
+            scales = torch.cat((scales, scales.new_full((columns.shape[1],), layout.options.gate_bias_scale)))
+        gates = cls(scales.new_zeros((count, len(scales))),
+                    torch.diag(scales.square()).repeat(count, 1, 1), scales.square().reciprocal())
+        gates.patient_columns = columns
+        return gates
 
     def select(self, sources):
         """Independent slots after a split, merge or reorder; children inherit their parent."""
         selected = PersistenceGates(self.mean[sources], self.covariance[sources], self.precision)
+        selected.patient_columns = self.patient_columns
         if self.log_leave is not None:
             selected.log_leave = self.log_leave[:, sources]
             selected.log_stay = self.log_stay[:, sources]
@@ -175,8 +183,10 @@ class PersistenceGates:
             stay = outgoing[:, cluster]
             leave = outgoing.sum(1) - stay
             rows = torch.where(leave + stay > 0)[0]
+            log_self = (log_transitions[cluster, cluster] if log_transitions.ndim == 2
+                        else log_transitions[rows, cluster, cluster])
             converged &= self._fit_cluster(cluster, augmented[rows, :width], second[rows, :width, :width],
-                                           leave[rows], stay[rows], log_transitions[cluster, cluster])
+                                           leave[rows], stay[rows], log_self)
         self.update_moments(moments)
         return converged
 
@@ -200,14 +210,19 @@ class PersistenceGates:
         mass = pair[1:].sum(2)
         weight = mass * self.omega
         second = self.covariance + self.mean[:, :, None] * self.mean[:, None, :]
-        precision = torch.einsum('tk,kij->tij', weight, second[:, 1:, 1:])
-        information = ((redraws[1:].sum(2) - mass / 2) @ self.mean[:, 1:]
-                       - weight @ second[:, 0, 1:])
+        extra = self.patient_columns
+        stop = second.shape[1] - (0 if extra is None else extra.shape[1])
+        precision = torch.einsum('tk,kij->tij', weight, second[:, 1:stop, 1:stop])
+        information = ((redraws[1:].sum(2) - mass / 2) @ self.mean[:, 1:stop]
+                       - weight @ second[:, 0, 1:stop])
+        if extra is not None:
+            # E[patient bias times slope] includes their posterior covariance.
+            information -= torch.einsum('tk,tp,kpi->ti', weight, extra[:-1], second[:, stop:, 1:stop])
         return precision, information
 
     def _self_redraw(self, log_transitions):
         """q(u=1) of a transition from each regime to itself, for every frame."""
-        return torch.sigmoid(self.log_leave - self.log_stay + log_transitions.diagonal())
+        return torch.sigmoid(self.log_leave - self.log_stay + log_transitions.diagonal(dim1=-2, dim2=-1))
 
     def redraws(self, pair, log_transitions):
         """The part of each transition drawn from the HDP row, as pair weights."""
@@ -242,15 +257,31 @@ def initial_gates(state):
     variance = torch.as_tensor(model.latent_covariance.copy()).diagonal()
     deviations = variance.sqrt().to(state._split_merge_y)
     return PersistenceGates.prior(state.M, deviations, state.gate_weight_scale,
-                                  state.persistence_gate == 'recurrent', getattr(state, '_drift_gate', None))
+                                  state.persistence_gate == 'recurrent', getattr(state, '_drift_gate', None),
+                                  getattr(state, '_population', None))
 
 
-def all_moments(state):
+def _with_patients(state, moments):
+    """Append deterministic patient indicators to a shared Gaussian feature vector."""
+    layout = getattr(state, '_population', None)
+    if layout is None or not layout.options.gate_bias_scale:
+        return moments
+    mean, second = moments
+    columns = torch.nn.functional.one_hot(torch.as_tensor(layout.person), len(layout.patients)).to(mean)
+    full = torch.cat((mean, columns), 1)
+    block = full[:, :, None] * full[:, None, :]
+    block[:, :mean.shape[1], :mean.shape[1]] = second
+    return full, block
+
+
+def all_moments(state, *, path=None):
     """Latent moments of every regime; a constant gate only needs the leading one."""
     observations = state._split_merge_y[:, :, 0]
     if state.persistence_gate == 'constant':
         ones = observations.new_ones((len(observations), 1))
-        return [(ones, ones[:, :, None])] * state.M
+        return [_with_patients(state, (ones, ones[:, :, None]))] * state.M
     if coupled(state):
-        return [latent_moments(state.gpmodels[0][0], observations)] * state.M
+        if path is None:
+            path = state.gpmodels[0][0]._shared_path
+        return [_with_patients(state, path_moments(path))] * state.M
     return [latent_moments(gp, observations) for gp in state.gpmodels[0]]
